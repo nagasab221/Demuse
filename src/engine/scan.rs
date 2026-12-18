@@ -1,0 +1,104 @@
+//! A quick first look at thousands of addresses: which ones accept a
+//! connection at all? Most entries on public proxy lists are dead, and a dead
+//! one costs a thread several seconds. Here one thread waits on hundreds at
+//! once, so only the living go on to a real test.
+
+use crate::net::ProxyAddr;
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+/// Calls `answer(address, alive)` for each address, in no fixed order, until
+/// it returns false or the list ends.
+pub(super) fn scan(list: &[ProxyAddr], at_once: usize, timeout: Duration, mut answer: impl FnMut(ProxyAddr, bool) -> bool) {
+    let mut waiting: Vec<(OwnedFd, ProxyAddr, Instant)> = Vec::new();
+    let mut rest = list.iter();
+    let mut polls: Vec<libc::pollfd> = Vec::new();
+    loop {
+        // Open new ones in small batches: a burst would choke a home router.
+        for a in rest.by_ref().take(at_once.saturating_sub(waiting.len()).min(40)) {
+            match begin(a.addr) {
+                Some(fd) => waiting.push((fd, *a, Instant::now())),
+                None if !answer(*a, false) => return,
+                None => {}
+            }
+        }
+        if waiting.is_empty() {
+            return;
+        }
+        polls.clear();
+        polls.extend(waiting.iter().map(|w| libc::pollfd { fd: w.0.as_raw_fd(), events: libc::POLLOUT, revents: 0 }));
+        unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, 40) };
+        for i in (0..waiting.len()).rev() {
+            let ready = polls[i].revents != 0;
+            if !ready && waiting[i].2.elapsed() < timeout {
+                continue;
+            }
+            let (fd, a, _) = waiting.swap_remove(i);
+            if !answer(a, ready && connected(&fd)) {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Starts connecting without waiting for the result.
+fn begin(addr: SocketAddr) -> Option<OwnedFd> {
+    let SocketAddr::V4(v4) = addr else { return None };
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return None;
+        }
+        let fd = OwnedFd::from_raw_fd(fd);
+        let sa = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: v4.port().to_be(),
+            sin_addr: libc::in_addr { s_addr: u32::from(*v4.ip()).to_be() },
+            sin_zero: [0; 8],
+        };
+        let r = libc::connect(fd.as_raw_fd(), (&raw const sa).cast(), size_of::<libc::sockaddr_in>() as libc::socklen_t);
+        (r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINPROGRESS)).then_some(fd)
+    }
+}
+
+fn connected(fd: &OwnedFd) -> bool {
+    let mut err: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    let r = unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut err).cast(), &mut len) };
+    r == 0 && err == 0
+}
+
+/// Lets this process hold more than the usual 1024 connections and files.
+pub(super) fn raise_file_limit() {
+    unsafe {
+        let mut l: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 {
+            l.rlim_cur = l.rlim_max.min(8192);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::Scheme;
+    use std::net::TcpListener;
+
+    #[test]
+    fn tells_the_living_from_the_dead() {
+        let up = TcpListener::bind("127.0.0.1:0").unwrap();
+        let down = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let list: Vec<ProxyAddr> =
+            [up.local_addr().unwrap(), down].map(|addr| ProxyAddr { scheme: Scheme::Http, addr }).to_vec();
+        let mut seen = vec![];
+        scan(&list, 10, Duration::from_secs(1), |a, ok| {
+            seen.push((a, ok));
+            true
+        });
+        seen.sort_by_key(|s| !s.1);
+        assert_eq!(seen, vec![(list[0], true), (list[1], false)]);
+    }
+}

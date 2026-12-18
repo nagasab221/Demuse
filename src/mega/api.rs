@@ -1,0 +1,228 @@
+//! MEGA's JSON API: listing what a link holds and asking for download URLs.
+//!
+//! These calls always go over the user's own connection. They don't count
+//! towards MEGA's transfer limit, and no key is ever part of them.
+
+use super::crypto::{b64, decrypt_name, unwrap_key, FileKey};
+use super::link::Link;
+use crate::net::{self, NetError, Patience, Url};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
+
+pub const API: &str = "https://g.api.mega.co.nz";
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ApiError {
+    Cancelled,
+    /// Worth trying again later: no connection, MEGA busy.
+    Temporary(String),
+    /// Trying again won't help: deleted, blocked, wrong key.
+    Permanent(String),
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            ApiError::Cancelled => write!(f, "Cancelled"),
+            ApiError::Temporary(s) | ApiError::Permanent(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+fn explain(code: i64) -> ApiError {
+    use ApiError::*;
+    match code {
+        -3 | -4 | -6 | -18 => Temporary("MEGA is busy".into()),
+        -2 | -14 => Permanent("The link or its key is wrong".into()),
+        -9 => Permanent("This no longer exists on MEGA".into()),
+        -11 => Permanent("MEGA denied access to this link".into()),
+        -16 => Permanent("MEGA has blocked this link".into()),
+        -17 | -24 => Temporary("MEGA's transfer limit is reached".into()),
+        c => Permanent(format!("MEGA refused this (error {c})")),
+    }
+}
+
+/// One file inside a link.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RemoteFile {
+    pub handle: String,
+    /// The folder link it belongs to; `None` for a single-file link.
+    pub folder: Option<String>,
+    pub name: String,
+    /// Folders between the link's root and the file.
+    pub path: Vec<String>,
+    pub size: u64,
+    pub key: FileKey,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Listing {
+    /// The folder's name, or the file's for a single-file link.
+    pub title: String,
+    pub is_folder: bool,
+    pub files: Vec<RemoteFile>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Api {
+    base: String,
+}
+
+impl Default for Api {
+    fn default() -> Self {
+        Api::at(API)
+    }
+}
+
+impl Api {
+    /// `base` is only ever something else in tests.
+    pub fn at(base: &str) -> Api {
+        Api { base: base.trim_end_matches('/').into() }
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    fn call(&self, folder: Option<&str>, cmd: Value, limit: usize, cancel: &AtomicBool) -> Result<Value, ApiError> {
+        static ID: AtomicU32 = AtomicU32::new(1);
+        let mut url = format!("{}/cs?id={}", self.base, ID.fetch_add(1, Ordering::Relaxed));
+        if let Some(f) = folder {
+            url += &format!("&n={f}");
+        }
+        let url = Url::parse(&url).ok_or_else(|| ApiError::Permanent("bad API address".into()))?;
+        let body = json!([cmd]).to_string();
+        let p = Patience { cancel, connect: Duration::from_secs(8), stall: Duration::from_secs(25) };
+        let mut last = ApiError::Temporary("MEGA is busy".into());
+        for attempt in 0..4u32 {
+            if attempt > 0 {
+                // 0.5, 1, 2 s, in slices so cancelling stays quick.
+                for _ in 0..(5 << (attempt - 1)) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ApiError::Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            let (head, data) = match net::fetch("POST", &url, Some(body.as_bytes()), limit, p) {
+                Ok(x) => x,
+                Err(NetError::Cancelled) => return Err(ApiError::Cancelled),
+                Err(NetError::Failed(e)) => {
+                    last = ApiError::Temporary(format!("Can't reach MEGA ({e})"));
+                    continue;
+                }
+            };
+            if head.status != 200 {
+                last = ApiError::Temporary(format!("MEGA answered with error {}", head.status));
+                continue;
+            }
+            let v: Value = serde_json::from_slice(&data)
+                .map_err(|_| ApiError::Temporary("MEGA sent an unreadable answer".into()))?;
+            // Errors come as -9, [-9] or [{"e":-9}].
+            let v = match v {
+                Value::Array(mut a) if !a.is_empty() => a.swap_remove(0),
+                v => v,
+            };
+            let code = v.as_i64().or_else(|| v.get("e").and_then(Value::as_i64)).filter(|c| *c < 0);
+            match code.map(explain) {
+                None => return Ok(v),
+                Some(ApiError::Temporary(e)) => last = ApiError::Temporary(e),
+                Some(e) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
+    /// What a link holds.
+    pub fn list(&self, link: &Link, cancel: &AtomicBool) -> Result<Listing, ApiError> {
+        match link {
+            Link::File { handle, key } => {
+                let key = FileKey::from_bytes(key).expect("32-byte key");
+                let v = self.call(None, json!({"a": "g", "p": handle, "ssl": 2}), 1 << 20, cancel)?;
+                let name = v["at"].as_str().and_then(b64).and_then(|a| decrypt_name(&a, &key.aes));
+                let (Some(size), Some(name)) = (v["s"].as_u64(), name) else { return Err(explain(-14)) };
+                let f = RemoteFile { handle: handle.clone(), folder: None, name: name.clone(), path: vec![], size, key };
+                Ok(Listing { title: name, is_folder: false, files: vec![f] })
+            }
+            Link::Folder { handle, key, sub } => {
+                let v = self.call(Some(handle), json!({"a": "f", "c": 1, "r": 1, "ca": 1}), 256 << 20, cancel)?;
+                let nodes = v["f"].as_array().ok_or_else(|| explain(-9))?;
+                build_listing(nodes, handle, key, sub.as_deref())
+            }
+        }
+    }
+
+    /// A fresh download URL; it works from any IP address for a few hours.
+    pub fn download_url(&self, handle: &str, folder: Option<&str>, cancel: &AtomicBool) -> Result<String, ApiError> {
+        let cmd = match folder {
+            Some(_) => json!({"a": "g", "g": 1, "n": handle, "ssl": 2}),
+            None => json!({"a": "g", "g": 1, "p": handle, "ssl": 2}),
+        };
+        let v = self.call(folder, cmd, 1 << 20, cancel)?;
+        match v["g"].as_str() {
+            Some(u) => Ok(u.to_string()),
+            None => Err(ApiError::Temporary("MEGA gave no download address".into())),
+        }
+    }
+}
+
+fn node_key(k: &str, folder_key: &[u8; 16], root: &str) -> Option<Vec<u8>> {
+    // "owner:key/owner:key"; the one for this share is listed under its root.
+    let pairs = || k.split('/').filter_map(|p| p.split_once(':'));
+    let (_, key) = pairs().find(|(o, _)| *o == root).or_else(|| pairs().next())?;
+    Some(unwrap_key(&b64(key)?, folder_key))
+}
+
+fn build_listing(nodes: &[Value], share: &str, key: &[u8; 16], sub: Option<&str>) -> Result<Listing, ApiError> {
+    // The share's root is the first node; its own handle differs from the link's.
+    let root = nodes.first().and_then(|n| n["h"].as_str()).ok_or_else(|| explain(-9))?.to_string();
+    let mut folders: HashMap<&str, (String, &str)> = HashMap::new();
+    for n in nodes.iter().filter(|n| n["t"] == 1) {
+        let (Some(h), Some(parent)) = (n["h"].as_str(), n["p"].as_str()) else { continue };
+        let name = node_key(n["k"].as_str().unwrap_or(""), key, &root)
+            .and_then(|k| <[u8; 16]>::try_from(k).ok())
+            .and_then(|k| decrypt_name(&b64(n["a"].as_str()?)?, &k));
+        folders.insert(h, (name.unwrap_or_else(|| "Unnamed folder".into()), parent));
+    }
+    let top = match sub {
+        Some(s) if folders.contains_key(s) => s,
+        _ => root.as_str(),
+    };
+    let one_file = sub.filter(|s| !folders.contains_key(s));
+    let title = folders.get(top).map(|f| f.0.clone()).unwrap_or_else(|| "MEGA folder".into());
+
+    let (mut files, mut unreadable) = (Vec::new(), 0);
+    'node: for n in nodes.iter().filter(|n| n["t"] == 0) {
+        let (Some(h), Some(size)) = (n["h"].as_str(), n["s"].as_u64()) else { continue };
+        if one_file.is_some_and(|f| f != h) {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut at = n["p"].as_str().unwrap_or("");
+        while at != top {
+            let Some((name, parent)) = folders.get(at) else {
+                continue 'node; // outside the chosen subfolder
+            };
+            path.push(name.clone());
+            at = parent;
+            if path.len() > 64 {
+                continue 'node;
+            }
+        }
+        path.reverse();
+        let fk = node_key(n["k"].as_str().unwrap_or(""), key, &root).and_then(|k| FileKey::from_bytes(&k));
+        let named = fk.and_then(|k| Some((k, decrypt_name(&b64(n["a"].as_str()?)?, &k.aes)?)));
+        let Some((key, name)) = named else {
+            unreadable += 1;
+            continue;
+        };
+        files.push(RemoteFile { handle: h.into(), folder: Some(share.into()), name, path, size, key });
+    }
+    if files.is_empty() {
+        return Err(if unreadable > 0 { explain(-14) } else { ApiError::Permanent("This folder is empty".into()) });
+    }
+    files.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
+    Ok(Listing { title, is_folder: true, files })
+}
