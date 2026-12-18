@@ -118,11 +118,12 @@ impl Blocks {
                 let r = &self.runs[i];
                 match r.end.saturating_sub(r.next) {
                     0 => false,
-                    // A lone last block is fetched a second time alongside,
-                    // once it has kept us waiting and nobody else is on it.
+                    // A lone last block is fetched again alongside each time it
+                    // has kept us waiting: it's small, and one dead proxy
+                    // shouldn't hold up a whole file.
                     1 => {
-                        now.duration_since(r.touched) > Duration::from_secs(6)
-                            && self.runs.iter().filter(|o| (o.next..o.end).contains(&r.next)).count() == 1
+                        let mut on_it = self.runs.iter().filter(|o| (o.next..o.end).contains(&r.next));
+                        on_it.clone().count() < 4 && on_it.all(|o| now.duration_since(o.touched) > Duration::from_secs(4))
                     }
                     _ => r.secs_left(now) > 3.0,
                 }
@@ -235,5 +236,19 @@ mod tests {
         assert!(b.claim(8, t).is_none());
         b.finish(twin.id, 3, t);
         assert!(b.complete());
+    }
+
+    #[test]
+    fn a_stuck_last_block_gets_more_helpers() {
+        let mut b = Blocks::new(100);
+        let t0 = Instant::now();
+        b.claim(1, t0).unwrap();
+        assert!(b.claim(1, t0).is_none());
+        for n in 1..4 {
+            let t = t0 + Duration::from_secs(5 * n);
+            assert!(b.claim(1, t).is_some());
+            assert!(b.claim(1, t).is_none(), "one at a time");
+        }
+        assert!(b.claim(1, t0 + Duration::from_secs(60)).is_none(), "four is enough");
     }
 }

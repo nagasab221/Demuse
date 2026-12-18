@@ -125,7 +125,9 @@ impl Pool {
         };
         // Keep trying new ones alongside the proven ones: free proxies die
         // quickly and their replacements should be ready before they do.
-        let a = if trials < MAX_TRIALS { best(State::Ready).or_else(|| best(State::Good)) } else { best(State::Good) }?;
+        // But a proven one that's sitting idle comes first.
+        let idle = self.map.values().any(|p| p.state == State::Good && p.conns == 0);
+        let a = if trials < MAX_TRIALS && !idle { best(State::Ready).or_else(|| best(State::Good)) } else { best(State::Good) }?;
         self.map.get_mut(&a)?.conns += 1;
         Some(a)
     }

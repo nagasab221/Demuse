@@ -1,0 +1,116 @@
+//! Debug builds only: scripted input and made-up data, so the window can be
+//! checked from screenshots without a real download.
+//!
+//! `DEMUSE_SCRIPT` holds `;`-separated steps: `wait MS`, `move X Y`,
+//! `click X Y`, `size W H`, `type TEXT`, `paste TEXT`, `key NAME`, `shot NAME` (a PPM in
+//! `DEMUSE_SHOTS`), `quit`. `DEMUSE_DEMO=1` fills the list with samples.
+
+use crate::engine::pool::State;
+use crate::engine::store::Status;
+use crate::engine::{ProxyRow, RouteView, Row, View};
+use crate::net::{ProxyAddr, Scheme};
+use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
+use std::time::{Duration, Instant};
+
+pub struct Script {
+    steps: std::vec::IntoIter<String>,
+    until: Instant,
+    shot: Option<String>,
+}
+
+impl Script {
+    pub fn from_env() -> Option<Script> {
+        let s = std::env::var("DEMUSE_SCRIPT").ok()?;
+        let steps: Vec<String> = s.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        Some(Script { steps: steps.into_iter(), until: Instant::now() + Duration::from_millis(700), shot: None })
+    }
+
+    pub fn step(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        ctx.request_repaint();
+        if let Some(name) = &self.shot {
+            let Some(image) = raw.events.iter().find_map(|e| if let Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }) else { return };
+            let mut out = format!("P6\n{} {}\n255\n", image.size[0], image.size[1]).into_bytes();
+            image.pixels.iter().for_each(|c| out.extend([c.r(), c.g(), c.b()]));
+            let dir = std::env::var("DEMUSE_SHOTS").unwrap_or("/tmp".into());
+            std::fs::write(format!("{dir}/{name}.ppm"), out).expect("screenshot");
+            self.shot = None;
+        }
+        if Instant::now() < self.until {
+            return;
+        }
+        let Some(step) = self.steps.next() else { return };
+        self.until = Instant::now() + Duration::from_millis(120);
+        let (cmd, rest) = step.split_once(' ').unwrap_or((&step, ""));
+        let mut xy = rest.split(' ').filter_map(|n| n.parse::<f32>().ok());
+        let mut at = || Pos2::new(xy.next().unwrap_or(0.0), xy.next().unwrap_or(0.0));
+        match cmd {
+            "wait" => self.until = Instant::now() + Duration::from_millis(rest.parse().unwrap_or(100)),
+            "move" => raw.events.push(Event::PointerMoved(at())),
+            "click" => {
+                let pos = at();
+                raw.events.push(Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                }
+            }
+            "size" => {
+                let size = at().to_vec2();
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
+            "type" => raw.events.push(Event::Text(rest.into())),
+            "paste" => raw.events.push(Event::Paste(rest.into())),
+            "key" => {
+                if let Some(key) = Key::from_name(rest) {
+                    for pressed in [true, false] {
+                        raw.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+                    }
+                }
+            }
+            "shot" => {
+                self.shot = Some(rest.into());
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
+            "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            _ => eprintln!("unknown step: {step}"),
+        }
+    }
+}
+
+pub fn demo(mut v: View) -> View {
+    const MB: u64 = 1 << 20;
+    let sample = [
+        ("Lecture 01 - Introduction.mp4", 812, 590, Status::Active, 702.0, None),
+        ("Lecture 02 - Anatomy of the orbit, eyelids and lacrimal system with clinical correlations (full recording).mp4", 1311, 208, Status::Active, 544.0, None),
+        ("Lecture 03 - Cornea.mp4", 940, 12, Status::Active, 0.0, None),
+        ("Slides week 1.pdf", 38, 38, Status::Checking, 0.0, None),
+        ("Dataset.tar.zst", 4200, 1900, Status::Failed, 0.0, Some("Not enough space: needs 2.25 GB, 1.10 GB free")),
+        ("Lecture 04 - Lens.mp4", 875, 310, Status::Paused, 0.0, None),
+    ];
+    v.rows = sample.iter().enumerate().map(|(i, s)| Row {
+        id: i as u64, name: s.0.into(), folder: "/tmp".into(), target: "/tmp/x".into(), size: s.1 * MB, done: s.2 * MB, status: s.3,
+        speed: s.4 * 1024.0, error: s.5.map(String::from), conns: if s.3 == Status::Active { 6 } else { 0 },
+    }).collect();
+    for i in 5..40u64 {
+        let done = i < 12;
+        v.rows.push(Row {
+            id: 100 + i, name: format!("Lecture {i:02} - Recording.mp4"), folder: "/tmp".into(), target: "/tmp/x".into(), size: (600 + i * 13) * MB,
+            done: if done { (600 + i * 13) * MB } else { 0 }, speed: 0.0, status: if done { Status::Done } else { Status::Queued }, error: None, conns: 0,
+        });
+    }
+    v.speed = 1_276_000.0;
+    v.history = (0..120).map(|i| 1.1e6 + ((i as f32) * 0.21).sin() * 2.4e5 + ((i as f32) * 0.07).cos() * 1.8e5).collect();
+    v.route = RouteView::Proxies { resets_in: Some(12_786) };
+    let states = [State::Good, State::Good, State::Good, State::Ready, State::Ready, State::Limited, State::Limited];
+    v.proxies = (0..28u8).map(|i| {
+        let s = states[(i as usize / 4).min(6)];
+        ProxyRow {
+            addr: ProxyAddr::parse(&format!("{}8.8.{i}.4:{}", if i % 5 == 1 { "socks5://" } else { "" }, 1080 + i as u16), Scheme::Http).unwrap(),
+            state: s, conns: if s == State::Good { (12 - i) as usize } else { (i == 13) as usize },
+            speed: if s == State::Good { 240_000.0 / (i + 1) as f64 } else { 0.0 }, bytes: if s == State::Good { (90 - i as u64 * 7) * MB } else { 0 },
+            wait: (s == State::Limited).then_some(3000 + i as u64 * 400),
+        }
+    }).collect();
+    v.finder.running = true;
+    (v.finder.tested, v.finder.total) = (5267, 14237);
+    v
+}

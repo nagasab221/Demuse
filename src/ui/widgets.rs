@@ -1,15 +1,9 @@
-//! The small set of components every screen is built from — the desktop
-//! counterpart of the Android app's `ui/components/Paper.kt`. Screens should
-//! compose these rather than reach for egui's defaults; that is what keeps
-//! the app looking like one thing.
-//!
-//! Interactive pieces animate: a hover fades its wash in and out, a press
-//! darkens it, tab underlines slide. Each animation is a few frames of
-//! `animate_*`, which only asks for repaints while something is moving — an
-//! idle window still costs nothing.
+//! The small set of components every screen is built from, taken over from
+//! PaperView and tightened up. Hovers and presses animate over a few frames;
+//! an idle window costs nothing.
 
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, Layout, Response, RichText, Sense, Stroke, StrokeKind, Ui,
+    self, Color32, CursorIcon, Response, RichText, Sense, Stroke, StrokeKind, Ui,
     Vec2, WidgetText,
 };
 
@@ -95,7 +89,7 @@ impl Btn {
         Btn {
             kind,
             enabled: true,
-            min: Vec2::new(0.0, 30.0),
+            min: Vec2::new(0.0, 24.0),
             radius: 4,
             sense: Sense::click(),
         }
@@ -130,7 +124,7 @@ pub fn button(ui: &mut Ui, text: impl Into<WidgetText>, b: Btn) -> Response {
     let pad = if b.kind == Kind::Inline {
         Vec2::new(6.0, 4.0)
     } else {
-        Vec2::new(11.0, 5.0)
+        Vec2::new(9.0, 3.0)
     };
     let size = (galley.size() + pad * 2.0).max(b.min);
     let sense = if b.enabled { b.sense } else { Sense::hover() };
@@ -200,32 +194,12 @@ pub fn button(ui: &mut Ui, text: impl Into<WidgetText>, b: Btn) -> Response {
     resp
 }
 
-/// A frameless accent-coloured text action.
-pub fn inline_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    button(
-        ui,
-        RichText::new(text).family(theme::medium()),
-        Btn::new(Kind::Inline).enabled(enabled).min(0.0, 26.0),
-    )
-}
-
-/// A quiet text button for toolbars; `on` marks the current choice.
-pub fn tool_button(ui: &mut Ui, text: &str, on: bool) -> Response {
-    let rt = RichText::new(text);
-    let rt = if on { rt.family(theme::medium()) } else { rt };
-    button(
-        ui,
-        rt,
-        Btn::new(if on { Kind::Selected } else { Kind::Quiet }).min(0.0, 30.0),
-    )
-}
-
 /// The primary action: solid accent.
 pub fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     button(
         ui,
         RichText::new(text).family(theme::medium()),
-        Btn::new(Kind::Primary).enabled(enabled).min(0.0, 32.0),
+        Btn::new(Kind::Primary).enabled(enabled).min(0.0, 27.0),
     )
 }
 
@@ -234,18 +208,8 @@ pub fn outlined_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     button(
         ui,
         text,
-        Btn::new(Kind::Outlined).enabled(enabled).min(0.0, 32.0),
+        Btn::new(Kind::Outlined).enabled(enabled).min(0.0, 27.0),
     )
-}
-
-/// A square glyph button with a tooltip; `on` tints it with the accent.
-pub fn icon_button(ui: &mut Ui, glyph: &str, tip: &str, on: bool) -> Response {
-    button(
-        ui,
-        RichText::new(glyph).size(16.0),
-        Btn::new(if on { Kind::Selected } else { Kind::Quiet }).min(32.0, 32.0),
-    )
-    .on_hover_text(tip)
 }
 
 // ── Structure ────────────────────────────────────────────────────────────────
@@ -262,42 +226,6 @@ pub fn hairline(ui: &mut Ui) {
     );
 }
 
-/// A section label: small, letterspaced, uppercase, over a rule.
-pub fn section_heading(ui: &mut Ui, text: &str, trailing: impl FnOnce(&mut Ui)) {
-    let p = pal(ui);
-    ui.add_space(26.0);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(text.to_uppercase())
-                .text_style(theme::label())
-                .extra_letter_spacing(1.2)
-                .color(p.muted),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), trailing);
-    });
-    ui.add_space(4.0);
-    hairline(ui);
-}
-
-/// Large editorial page heading.
-pub fn masthead(ui: &mut Ui, title: &str, subtitle: Option<&str>, actions: impl FnOnce(&mut Ui)) {
-    let p = pal(ui);
-    ui.add_space(22.0);
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(title)
-                    .text_style(theme::display())
-                    .color(p.ink),
-            );
-            if let Some(sub) = subtitle {
-                ui.label(RichText::new(sub).small().color(p.muted));
-            }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), actions);
-    });
-}
-
 /// A single-line text field on a hairline frame; the frame warms on focus.
 pub fn field(ui: &mut Ui, value: &mut String, hint: &str, password: bool, width: f32) -> Response {
     let p = pal(ui);
@@ -312,7 +240,7 @@ pub fn field(ui: &mut Ui, value: &mut String, hint: &str, password: bool, width:
         .fill(p.surface)
         .stroke(Stroke::new(1.0, p.hairline.lerp_to_gamma(p.accent, focus)))
         .corner_radius(4)
-        .inner_margin(egui::Margin::symmetric(10, 7))
+        .inner_margin(egui::Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.add(
                 egui::TextEdit::singleline(value)
@@ -326,143 +254,16 @@ pub fn field(ui: &mut Ui, value: &mut String, hint: &str, password: bool, width:
         .inner
 }
 
-/// A small caption above a field.
-pub fn field_label(ui: &mut Ui, text: &str) {
-    let p = pal(ui);
-    ui.label(RichText::new(text).small().color(p.muted));
-}
-
-/// A row: optional glyph, title, description, trailing content. A
-/// `clickable` row fades a wash in on hover and reports clicks.
-///
-/// The row's own click area is registered *before* its contents, so buttons
-/// inside it (a menu, a checkbox) get their clicks instead of the row.
-pub fn row(
-    ui: &mut Ui,
-    clickable: bool,
-    glyph: Option<&str>,
-    title: &str,
-    subtitle: Option<&str>,
-    trailing: impl FnOnce(&mut Ui),
-) -> Response {
-    row_impl(
-        ui,
-        clickable,
-        glyph.map(Lead::Glyph).unwrap_or(Lead::None),
-        title,
-        subtitle,
-        trailing,
-    )
-    .0
-}
-
-/// A row with an empty leading area of `lead` size (for a thumbnail, say);
-/// returns the row and where that area is.
-pub fn row_lead(
-    ui: &mut Ui,
-    clickable: bool,
-    lead: Vec2,
-    title: &str,
-    subtitle: Option<&str>,
-    trailing: impl FnOnce(&mut Ui),
-) -> (Response, egui::Rect) {
-    row_impl(ui, clickable, Lead::Space(lead), title, subtitle, trailing)
-}
-
-enum Lead<'a> {
-    None,
-    Glyph(&'a str),
-    Space(Vec2),
-}
-
-fn row_impl(
-    ui: &mut Ui,
-    clickable: bool,
-    lead: Lead<'_>,
-    title: &str,
-    subtitle: Option<&str>,
-    trailing: impl FnOnce(&mut Ui),
-) -> (Response, egui::Rect) {
-    let p = pal(ui);
-    let mut lead_rect = egui::Rect::NOTHING;
-    let width = ui.available_width();
-    // A slot under the content for the hover wash, painted behind the text.
-    let wash = ui.painter().add(egui::Shape::Noop);
-    let builder = egui::UiBuilder::new()
-        .id_salt(("row", title))
-        .layout(Layout::left_to_right(Align::Center))
-        .sense(if clickable {
-            Sense::click()
-        } else {
-            Sense::hover()
-        });
-    let resp = ui
-        .scope_builder(builder, |ui| {
-            ui.set_width(width);
-            ui.set_min_height(48.0);
-            ui.add_space(4.0);
-            match lead {
-                Lead::None => {}
-                Lead::Glyph(g) => {
-                    ui.add_sized(
-                        [24.0, 24.0],
-                        egui::Label::new(RichText::new(g).size(17.0).color(p.muted))
-                            .selectable(false),
-                    );
-                    ui.add_space(6.0);
-                }
-                Lead::Space(size) => {
-                    lead_rect = ui.allocate_exact_size(size, Sense::hover()).0;
-                    ui.add_space(10.0);
-                }
-            }
-            ui.vertical(|ui| {
-                ui.add_space(7.0);
-                ui.add(
-                    egui::Label::new(RichText::new(title).color(p.ink))
-                        .truncate()
-                        .selectable(false),
-                );
-                if let Some(sub) = subtitle {
-                    ui.add(
-                        egui::Label::new(RichText::new(sub).small().color(p.muted))
-                            .truncate()
-                            .selectable(false),
-                    );
-                }
-                ui.add_space(7.0);
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), trailing);
-        })
-        .response;
-    if clickable {
-        let hovering = resp.hovered() || resp.contains_pointer();
-        let t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("hover"), hovering, HOVER_FADE);
-        if t > 0.0 {
-            ui.painter().set(
-                wash,
-                egui::epaint::RectShape::filled(resp.rect, 4, p.hover().gamma_multiply(t)),
-            );
-        }
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-    }
-    (resp, lead_rect)
-}
-
 /// A square checkbox in the accent colour; the tick fades in.
 pub fn check(ui: &mut Ui, checked: bool) -> Response {
     let p = pal(ui);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
     let t = ui.ctx().animate_bool_with_time(resp.id, checked, 0.12);
     let hover = hover_t(ui, &resp, true);
-    let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+    let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0));
     let painter = ui.painter();
     if hover > 0.0 {
-        painter.circle_filled(rect.center(), 15.0, p.hover().gamma_multiply(hover));
+        painter.circle_filled(rect.center(), 11.0, p.hover().gamma_multiply(hover));
     }
     painter.rect(
         r,
@@ -474,11 +275,11 @@ pub fn check(ui: &mut Ui, checked: bool) -> Response {
     if t > 0.0 {
         // The tick, drawn rather than taken from a font.
         let c = p.on_accent.gamma_multiply(t);
-        let a = r.left_top() + egui::vec2(4.0, 9.5);
-        let b = r.left_top() + egui::vec2(7.5, 13.0);
-        let d = r.left_top() + egui::vec2(14.0, 5.5);
-        painter.line_segment([a, b], Stroke::new(2.0, c));
-        painter.line_segment([b, d], Stroke::new(2.0, c));
+        let a = r.left_top() + egui::vec2(3.2, 7.8);
+        let b = r.left_top() + egui::vec2(6.2, 10.8);
+        let d = r.left_top() + egui::vec2(11.8, 4.6);
+        painter.line_segment([a, b], Stroke::new(1.7, c));
+        painter.line_segment([b, d], Stroke::new(1.7, c));
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -486,64 +287,10 @@ pub fn check(ui: &mut Ui, checked: bool) -> Response {
     resp
 }
 
-/// Text tabs over a hairline. The selected one is in the accent, and its
-/// underline slides across when the selection changes.
-pub fn text_tabs(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
-    let p = pal(ui);
-    let mut clicked = None;
-    let mut spans: Vec<egui::Rangef> = Vec::with_capacity(labels.len());
-    let row = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 22.0;
-        for (i, label) in labels.iter().enumerate() {
-            let on = i == selected;
-            let galley = WidgetText::from(RichText::new(*label).family(theme::medium()).size(14.5))
-                .into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Extend),
-                    f32::INFINITY,
-                    egui::TextStyle::Body,
-                );
-            let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::click());
-            let t = hover_t(ui, &resp, !on);
-            let on_t = ui
-                .ctx()
-                .animate_bool_with_time(resp.id.with("on"), on, HOVER_FADE);
-            let color = p
-                .muted
-                .lerp_to_gamma(p.ink, t * 0.8)
-                .lerp_to_gamma(p.accent, on_t);
-            ui.painter().galley(rect.min, galley, color);
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
-                clicked = Some(i);
-            }
-            spans.push(rect.x_range());
-        }
-    });
-    // One underline, gliding between tabs.
-    if let Some(target) = spans.get(selected) {
-        let id = row.response.id.with("underline");
-        let left = ui
-            .ctx()
-            .animate_value_with_time(id.with("l"), target.min, 0.18);
-        let right = ui
-            .ctx()
-            .animate_value_with_time(id.with("r"), target.max, 0.18);
-        let y = row.response.rect.bottom() + 7.0;
-        ui.painter()
-            .hline(left..=right, y, Stroke::new(2.0, p.accent));
-    }
-    ui.add_space(6.0);
-    hairline(ui);
-    clicked
-}
-
 /// A pill switch in the accent colour; the knob slides.
 pub fn switch(ui: &mut Ui, on: &mut bool, enabled: bool) -> Response {
     let p = pal(ui);
-    let size = egui::vec2(38.0, 22.0);
+    let size = egui::vec2(32.0, 18.0);
     let (rect, mut resp) = ui.allocate_exact_size(
         size,
         if enabled {
@@ -565,7 +312,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool, enabled: bool) -> Response {
     let painter = ui.painter();
     painter.rect(
         rect,
-        11,
+        9,
         track,
         Stroke::new(
             1.0,
@@ -577,55 +324,17 @@ pub fn switch(ui: &mut Ui, on: &mut bool, enabled: bool) -> Response {
         ),
         StrokeKind::Inside,
     );
-    let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
+    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
     let knob = if enabled {
         p.muted.lerp_to_gamma(p.on_accent, t)
     } else {
         p.muted
     };
-    painter.circle_filled(egui::pos2(x, rect.center().y), 7.0, knob);
+    painter.circle_filled(egui::pos2(x, rect.center().y), 5.5, knob);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     resp
-}
-
-/// A choice among a few options, as rounded chips; returns the new index.
-pub fn choice_chips(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
-    let mut out = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for (i, label) in labels.iter().enumerate() {
-            let on = i == selected;
-            let kind = if on { Kind::Primary } else { Kind::Outlined };
-            if button(ui, *label, Btn::new(kind).radius(14).min(64.0, 28.0)).clicked() && !on {
-                out = Some(i);
-            }
-        }
-    });
-    out
-}
-
-/// Quiet empty state: a line of serif and a line of explanation.
-pub fn empty_state(ui: &mut Ui, title: &str, body: &str, action: Option<(&str, &mut bool)>) {
-    let p = pal(ui);
-    ui.add_space(56.0);
-    ui.vertical_centered(|ui| {
-        ui.label(
-            RichText::new(title)
-                .text_style(theme::headline())
-                .color(p.ink),
-        );
-        ui.add_space(6.0);
-        ui.label(RichText::new(body).color(p.muted));
-        if let Some((label, pressed)) = action {
-            ui.add_space(16.0);
-            if outlined_button(ui, label, true).clicked() {
-                *pressed = true;
-            }
-        }
-    });
-    ui.add_space(24.0);
 }
 
 /// A dialog in the house style: paper surface, hairline, generous margins.
@@ -638,47 +347,7 @@ pub fn modal(id: &str, ctx: &egui::Context) -> egui::Modal {
             .fill(p.surface)
             .stroke(Stroke::new(1.0, p.hairline))
             .corner_radius(8)
-            .inner_margin(egui::Margin::same(24)),
+            .inner_margin(egui::Margin::same(16)),
     )
 }
 
-/// Fades a freshly shown view in: call at the top of the area that changes,
-/// with a `key` that changes whenever its content does. Each `slot` tracks
-/// its own area, so a page and a tab inside it can fade independently.
-/// Starts from a faint version of the new view rather than from nothing, so
-/// a switch reads as a soft change instead of a blink.
-pub fn fade_in(ui: &mut Ui, slot: &str, key: impl std::hash::Hash + std::fmt::Debug) {
-    let id = egui::Id::new(("fade-in", slot, key));
-    let current = egui::Id::new(("fade-in-current", slot));
-    let now = ui.input(|i| i.time);
-    let previous = ui.ctx().data(|d| d.get_temp::<egui::Id>(current));
-    let started = match previous {
-        Some(prev) if prev == id => ui
-            .ctx()
-            .data(|d| d.get_temp::<f64>(id))
-            .unwrap_or(now - 1.0),
-        Some(prev) => {
-            // Switched: start this view's fade now.
-            ui.ctx().data_mut(|d| {
-                d.remove::<f64>(prev);
-                d.insert_temp(current, id);
-                d.insert_temp(id, now);
-            });
-            now
-        }
-        None => {
-            // First view ever shown: no fade.
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(current, id);
-                d.insert_temp(id, now - 1.0);
-            });
-            now - 1.0
-        }
-    };
-    let t = (((now - started) as f32) / 0.16).clamp(0.0, 1.0);
-    if t < 1.0 {
-        let eased = t * (2.0 - t);
-        ui.multiply_opacity(0.45 + 0.55 * eased);
-        ui.ctx().request_repaint();
-    }
-}

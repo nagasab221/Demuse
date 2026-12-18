@@ -314,6 +314,11 @@ impl Engine {
         added
     }
 
+    /// MEGA's ids of everything in the list that isn't finished.
+    pub fn handles(&self) -> HashSet<String> {
+        self.lock().items.iter().filter(|i| i.e.status != Status::Done).map(|i| i.e.handle.clone()).collect()
+    }
+
     /// Whether a file from this link is already complete in `dest`.
     pub fn already_have(listing: &Listing, f: &RemoteFile, dest: &Path) -> bool {
         [true, false].iter().any(|c| {
@@ -860,7 +865,9 @@ fn places(l: &Listing, f: &RemoteFile, dest: &Path, completed: bool) -> (PathBuf
         return (dest.into(), dest.into());
     }
     let base = dest.join(safe_name(&l.title));
-    let sub: PathBuf = f.path.iter().map(|p| safe_name(p)).collect();
+    // A share often holds just one folder named like itself; don't nest them.
+    let again = f.path.first() == Some(&l.title);
+    let sub: PathBuf = f.path.iter().skip(again as usize).map(|p| safe_name(p)).collect();
     let done = if completed { base.join("Completed") } else { base.clone() };
     (base.join(&sub), done.join(&sub))
 }
@@ -942,4 +949,26 @@ pub fn totals(rows: &[Row]) -> (u64, u64, HashMap<Status, usize>) {
         size += r.size;
     }
     (done, size, counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_named_like_its_share_isnt_nested() {
+        let file = |path: &[&str]| RemoteFile {
+            handle: "h".into(),
+            folder: None,
+            name: "a.bin".into(),
+            path: path.iter().map(|s| s.to_string()).collect(),
+            size: 1,
+            key: crate::mega::crypto::FileKey::from_bytes(&[0; 32]).unwrap(),
+        };
+        let l = Listing { title: "Share".into(), is_folder: true, files: vec![] };
+        let at = |path: &[&str]| places(&l, &file(path), Path::new("/d"), true);
+        assert_eq!(at(&["Share"]), ("/d/Share".into(), "/d/Share/Completed".into()));
+        assert_eq!(at(&["Share", "x"]), ("/d/Share/x".into(), "/d/Share/Completed/x".into()));
+        assert_eq!(at(&["x"]), ("/d/Share/x".into(), "/d/Share/Completed/x".into()));
+    }
 }

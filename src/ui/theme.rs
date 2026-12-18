@@ -1,13 +1,5 @@
-//! The PaperView look, shared with the Android app: paper-toned surfaces, a
-//! serif for anything that announces itself, a sans body, hairline rules
-//! instead of cards, and no drop shadows. Colour is kept for things that mean
-//! something — the active tab, a primary action, the current search hit.
-//!
-//! Skins, each with a light and a dark rendition. Paper, Slate and Ink are
-//! the Android app's `Theme.kt`, one for one. The colour skins (one per main
-//! hue) are desktop-only: each is made from a single OKLCH hue at fixed
-//! lightness steps, so they share Paper's quiet, tinted-paper character, and
-//! every text colour clears 4.5:1 contrast against what it sits on.
+//! The look, taken over from PaperView: paper-toned surfaces, hairline rules
+//! instead of cards, no shadows. Colour is kept for things that mean something.
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
@@ -155,8 +147,6 @@ pub struct Palette {
     pub hairline: Color32,
     pub accent: Color32,
     pub on_accent: Color32,
-    /// Behind the PDF pages, so white paper reads as paper.
-    pub viewport: Color32,
 }
 
 const fn hex(rgb: u32) -> Color32 {
@@ -174,7 +164,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xE3DDD2),
             accent: hex(0x8A5A2B),
             on_accent: hex(0xFFFDF9),
-            viewport: hex(0xCFC9BE),
         },
         (Skin::Paper, true) => Palette {
             dark,
@@ -185,7 +174,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x2E2A22),
             accent: hex(0xC9915A),
             on_accent: hex(0x1B1610),
-            viewport: hex(0x0F0D0A),
         },
         (Skin::Slate, false) => Palette {
             dark,
@@ -196,7 +184,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xDCE2E8),
             accent: hex(0x35678F),
             on_accent: hex(0xFFFFFF),
-            viewport: hex(0xC4CCD3),
         },
         (Skin::Slate, true) => Palette {
             dark,
@@ -207,7 +194,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x262D33),
             accent: hex(0x7FA9CC),
             on_accent: hex(0x0B1116),
-            viewport: hex(0x0A0D0F),
         },
         (Skin::Ink, false) => Palette {
             dark,
@@ -218,7 +204,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xDEDED6),
             accent: hex(0x0B0B0A),
             on_accent: hex(0xFBFBF8),
-            viewport: hex(0xC8C8C2),
         },
         (Skin::Ink, true) => Palette {
             dark,
@@ -229,7 +214,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x1F1F1D),
             accent: hex(0xF2F1EA),
             on_accent: hex(0x0A0A09),
-            viewport: hex(0x000000),
         },
         (Skin::Cherry, false) => Palette {
             dark,
@@ -240,7 +224,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xEBDBDA),
             accent: hex(0xAC3031),
             on_accent: hex(0xFFFDFC),
-            viewport: hex(0xD7C1BF),
         },
         (Skin::Cherry, true) => Palette {
             dark,
@@ -251,7 +234,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x2E2422),
             accent: hex(0xF28881),
             on_accent: hex(0x170C0B),
-            viewport: hex(0x070404),
         },
         (Skin::Apricot, false) => Palette {
             dark,
@@ -262,7 +244,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xEADDD5),
             accent: hex(0xA64B00),
             on_accent: hex(0xFFFDFB),
-            viewport: hex(0xD6C3B9),
         },
         (Skin::Apricot, true) => Palette {
             dark,
@@ -273,7 +254,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x2D2420),
             accent: hex(0xF29D6C),
             on_accent: hex(0x170D08),
-            viewport: hex(0x070403),
         },
         (Skin::Saffron, false) => Palette {
             dark,
@@ -284,7 +264,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xE5DFD3),
             accent: hex(0x896600),
             on_accent: hex(0xFFFEFA),
-            viewport: hex(0xCEC7B5),
         },
         (Skin::Saffron, true) => Palette {
             dark,
@@ -295,7 +274,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x2A261E),
             accent: hex(0xEBC669),
             on_accent: hex(0x130F06),
-            viewport: hex(0x060503),
         },
         (Skin::Forest, false) => Palette {
             dark,
@@ -306,7 +284,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xD8E3D9),
             accent: hex(0x197037),
             on_accent: hex(0xFBFFFC),
-            viewport: hex(0xBCCCBF),
         },
         (Skin::Forest, true) => Palette {
             dark,
@@ -317,7 +294,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x212922),
             accent: hex(0x79CA8B),
             on_accent: hex(0x09120B),
-            viewport: hex(0x040604),
         },
         (Skin::Lagoon, false) => Palette {
             dark,
@@ -328,7 +304,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xD3E4E3),
             accent: hex(0x007172),
             on_accent: hex(0xFAFFFF),
-            viewport: hex(0xB6CDCC),
         },
         (Skin::Lagoon, true) => Palette {
             dark,
@@ -339,7 +314,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x1D2929),
             accent: hex(0x5BC8C8),
             on_accent: hex(0x051212),
-            viewport: hex(0x030606),
         },
         (Skin::Cobalt, false) => Palette {
             dark,
@@ -350,7 +324,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xD9E0EC),
             accent: hex(0x1F53B8),
             on_accent: hex(0xFCFEFF),
-            viewport: hex(0xBFC8D8),
         },
         (Skin::Cobalt, true) => Palette {
             dark,
@@ -361,7 +334,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x22272E),
             accent: hex(0x84AEFA),
             on_accent: hex(0x0B0F18),
-            viewport: hex(0x040507),
         },
         (Skin::Lavender, false) => Palette {
             dark,
@@ -372,7 +344,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xE1DDEA),
             accent: hex(0x6C44A4),
             on_accent: hex(0xFEFDFF),
-            viewport: hex(0xC9C4D6),
         },
         (Skin::Lavender, true) => Palette {
             dark,
@@ -383,7 +354,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x27252D),
             accent: hex(0xBD9FF2),
             on_accent: hex(0x110D17),
-            viewport: hex(0x050507),
         },
         (Skin::Blossom, false) => Palette {
             dark,
@@ -394,7 +364,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0xEADBE1),
             accent: hex(0xA53C75),
             on_accent: hex(0xFFFCFE),
-            viewport: hex(0xD5C1C9),
         },
         (Skin::Blossom, true) => Palette {
             dark,
@@ -405,7 +374,6 @@ pub fn palette(skin: Skin, dark: bool) -> Palette {
             hairline: hex(0x2D2327),
             accent: hex(0xF197C2),
             on_accent: hex(0x160C11),
-            viewport: hex(0x070405),
         },
     }
 }
@@ -514,33 +482,6 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut serif_list = vec!["noto-serif".to_string(), "noto-sans".to_string()];
     serif_list.extend(fallbacks.iter().cloned());
     fonts.families.insert(serif(), serif_list);
-    // Book text needs real bold and italic faces, not synthesised ones.
-    for (family, file) in [
-        (
-            "serif-bold",
-            &include_bytes!("../../assets/fonts/NotoSerif-Bold.ttf")[..],
-        ),
-        (
-            "serif-italic",
-            &include_bytes!("../../assets/fonts/NotoSerif-Italic.ttf")[..],
-        ),
-        (
-            "serif-bolditalic",
-            &include_bytes!("../../assets/fonts/NotoSerif-BoldItalic.ttf")[..],
-        ),
-    ] {
-        fonts
-            .font_data
-            .insert(family.into(), FontData::from_static(file).into());
-        let mut list = vec![
-            family.to_string(),
-            "noto-serif".to_string(),
-            "noto-sans".to_string(),
-        ];
-        list.extend(fallbacks.iter().cloned());
-        fonts.families.insert(FontFamily::Name(family.into()), list);
-    }
-    super::reading::register(&mut fonts, &fallbacks);
     ctx.set_fonts(fonts);
 }
 
@@ -562,16 +503,16 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
             (headline(), FontId::new(22.0, serif())),
             (title(), FontId::new(17.0, serif())),
             (TextStyle::Heading, FontId::new(19.0, serif())),
-            (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
             (
                 TextStyle::Button,
-                FontId::new(14.0, FontFamily::Proportional),
+                FontId::new(12.5, FontFamily::Proportional),
             ),
             (
                 TextStyle::Small,
-                FontId::new(12.0, FontFamily::Proportional),
+                FontId::new(11.5, FontFamily::Proportional),
             ),
-            (label(), FontId::new(11.5, medium())),
+            (label(), FontId::new(10.5, medium())),
             (
                 TextStyle::Monospace,
                 FontId::new(13.0, FontFamily::Monospace),
@@ -580,11 +521,11 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
         .into();
 
         let s = &mut style.spacing;
-        s.item_spacing = egui::vec2(8.0, 6.0);
-        s.button_padding = egui::vec2(10.0, 5.0);
+        s.item_spacing = egui::vec2(6.0, 4.0);
+        s.button_padding = egui::vec2(8.0, 3.0);
         s.menu_margin = egui::Margin::symmetric(6, 6);
         s.window_margin = egui::Margin::same(18);
-        s.interact_size.y = 28.0;
+        s.interact_size.y = 24.0;
     });
     ctx.style_mut_of(theme, |style| {
         let v = &mut style.visuals;
