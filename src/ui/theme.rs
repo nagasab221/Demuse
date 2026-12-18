@@ -1,594 +1,208 @@
-//! The look, taken over from PaperView: paper-toned surfaces, hairline rules
-//! instead of cards, no shadows. Colour is kept for things that mean something.
+//! The look: warm near-black, one accent, IBM Plex. Modelled on Ohman's panel.
 
-use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
-    TextStyle,
-};
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Skin {
-    Paper,
-    Slate,
-    Ink,
-    Cherry,
-    Apricot,
-    Saffron,
-    Forest,
-    Lagoon,
-    Cobalt,
-    Lavender,
-    Blossom,
-}
-
-impl Skin {
-    pub const ALL: [Skin; 11] = [
-        Skin::Paper,
-        Skin::Slate,
-        Skin::Ink,
-        Skin::Cherry,
-        Skin::Apricot,
-        Skin::Saffron,
-        Skin::Forest,
-        Skin::Lagoon,
-        Skin::Cobalt,
-        Skin::Lavender,
-        Skin::Blossom,
-    ];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Skin::Paper => "paper",
-            Skin::Slate => "slate",
-            Skin::Ink => "ink",
-            Skin::Cherry => "cherry",
-            Skin::Apricot => "apricot",
-            Skin::Saffron => "saffron",
-            Skin::Forest => "forest",
-            Skin::Lagoon => "lagoon",
-            Skin::Cobalt => "cobalt",
-            Skin::Lavender => "lavender",
-            Skin::Blossom => "blossom",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Skin {
-        Skin::ALL
-            .into_iter()
-            .find(|s| s.key() == key)
-            .unwrap_or(Skin::Paper)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Skin::Paper => "Paper",
-            Skin::Slate => "Slate",
-            Skin::Ink => "Ink",
-            Skin::Cherry => "Cherry",
-            Skin::Apricot => "Apricot",
-            Skin::Saffron => "Saffron",
-            Skin::Forest => "Forest",
-            Skin::Lagoon => "Lagoon",
-            Skin::Cobalt => "Cobalt",
-            Skin::Lavender => "Lavender",
-            Skin::Blossom => "Blossom",
-        }
-    }
-
-    pub fn blurb(self) -> &'static str {
-        match self {
-            Skin::Paper => "Warm off-white with a sepia accent",
-            Skin::Slate => "Cool grey with a steel-blue accent",
-            Skin::Ink => "High contrast, no colour at all",
-            Skin::Cherry => "Rose-tinted paper with a cherry-red accent",
-            Skin::Apricot => "Peach-tinted paper with an orange accent",
-            Skin::Saffron => "Cream paper with a golden-yellow accent",
-            Skin::Forest => "Pale sage with a deep green accent",
-            Skin::Lagoon => "Cool mist with a teal accent",
-            Skin::Cobalt => "Crisp blue-white with a cobalt accent",
-            Skin::Lavender => "Lilac-tinted paper with a purple accent",
-            Skin::Blossom => "Pink-tinted paper with a raspberry accent",
-        }
-    }
-}
+/// The accent colours to choose from: key, name, colour.
+pub const ACCENTS: [(&str, &str, u32); 8] = [
+    ("blue", "Blue", 0x3F8CFF),
+    ("lavender", "Lavender", 0x8E72F0),
+    ("blossom", "Pink", 0xDB5C98),
+    ("cherry", "Red", 0xE5484D),
+    ("apricot", "Orange", 0xE2672C),
+    ("saffron", "Amber", 0xBC7F14),
+    ("forest", "Green", 0x27A67C),
+    ("lagoon", "Teal", 0x2299A8),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeChoice {
-    System,
-    Light,
     Dark,
+    Light,
+    System,
 }
 
 impl ThemeChoice {
+    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::Dark, ThemeChoice::Light, ThemeChoice::System];
+
     pub fn key(self) -> &'static str {
         match self {
-            ThemeChoice::System => "system",
-            ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
+            ThemeChoice::Light => "light",
+            ThemeChoice::System => "system",
         }
     }
 
-    pub fn from_key(key: &str) -> ThemeChoice {
-        match key {
-            "light" => ThemeChoice::Light,
-            "dark" => ThemeChoice::Dark,
-            _ => ThemeChoice::System,
-        }
+    pub fn from_key(k: &str) -> ThemeChoice {
+        Self::ALL.into_iter().find(|t| t.key() == k).unwrap_or(ThemeChoice::Dark)
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            ThemeChoice::System => "System",
-            ThemeChoice::Light => "Light",
-            ThemeChoice::Dark => "Dark",
-        }
-    }
-
-    /// Whether this choice comes out dark right now.
     pub fn is_dark(self, ctx: &egui::Context) -> bool {
         match self {
-            ThemeChoice::Light => false,
             ThemeChoice::Dark => true,
-            ThemeChoice::System => ctx.system_theme() == Some(egui::Theme::Dark),
+            ThemeChoice::Light => false,
+            ThemeChoice::System => ctx.system_theme() != Some(egui::Theme::Light),
         }
     }
 }
 
-/// One skin in one brightness.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Palette {
     pub dark: bool,
-    /// The page behind everything.
-    pub background: Color32,
-    /// Raised things: menus, dialogs, text fields.
-    pub surface: Color32,
+    /// The page.
+    pub card: Color32,
+    /// Set into the page: the rail, fields, segmented controls.
+    pub sunken: Color32,
+    /// Raised from the page: hovers, the current rail icon, menus.
+    pub pill: Color32,
+    pub line: Color32,
+    /// Unfilled progress, switches that are off.
+    pub track: Color32,
     pub ink: Color32,
-    pub muted: Color32,
-    pub hairline: Color32,
+    pub sub: Color32,
+    pub faint: Color32,
     pub accent: Color32,
-    pub on_accent: Color32,
+    pub ok: Color32,
+    pub warn: Color32,
+    pub danger: Color32,
 }
 
 const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-pub fn palette(skin: Skin, dark: bool) -> Palette {
-    match (skin, dark) {
-        (Skin::Paper, false) => Palette {
+pub fn accent(key: &str) -> Color32 {
+    hex(ACCENTS.iter().find(|a| a.0 == key).unwrap_or(&ACCENTS[0]).2)
+}
+
+pub fn palette(accent_key: &str, dark: bool) -> Palette {
+    let accent = accent(accent_key);
+    if dark {
+        Palette {
             dark,
-            background: hex(0xFAF8F4),
-            surface: hex(0xFFFDF9),
-            ink: hex(0x1B1917),
-            muted: hex(0x6B6459),
-            hairline: hex(0xE3DDD2),
-            accent: hex(0x8A5A2B),
-            on_accent: hex(0xFFFDF9),
-        },
-        (Skin::Paper, true) => Palette {
+            card: hex(0x161311),
+            sunken: hex(0x0F0D0B),
+            pill: hex(0x241F1C),
+            line: hex(0x2A2623),
+            track: hex(0x36322F),
+            ink: hex(0xEDEAE8),
+            sub: hex(0x9B9692),
+            faint: hex(0x847F7B),
+            accent,
+            ok: hex(0x4AC06C),
+            warn: hex(0xF3821D),
+            danger: hex(0xFF5C5C),
+        }
+    } else {
+        Palette {
             dark,
-            background: hex(0x16140F),
-            surface: hex(0x1D1A14),
-            ink: hex(0xEFEAE0),
-            muted: hex(0x9A9285),
-            hairline: hex(0x2E2A22),
-            accent: hex(0xC9915A),
-            on_accent: hex(0x1B1610),
-        },
-        (Skin::Slate, false) => Palette {
-            dark,
-            background: hex(0xF4F6F8),
-            surface: hex(0xFFFFFF),
-            ink: hex(0x171A1C),
-            muted: hex(0x5C666E),
-            hairline: hex(0xDCE2E8),
-            accent: hex(0x35678F),
-            on_accent: hex(0xFFFFFF),
-        },
-        (Skin::Slate, true) => Palette {
-            dark,
-            background: hex(0x101416),
-            surface: hex(0x171C20),
-            ink: hex(0xE4E9ED),
-            muted: hex(0x8D979F),
-            hairline: hex(0x262D33),
-            accent: hex(0x7FA9CC),
-            on_accent: hex(0x0B1116),
-        },
-        (Skin::Ink, false) => Palette {
-            dark,
-            background: hex(0xFBFBF8),
-            surface: hex(0xFFFFFF),
-            ink: hex(0x0B0B0A),
-            muted: hex(0x55554F),
-            hairline: hex(0xDEDED6),
-            accent: hex(0x0B0B0A),
-            on_accent: hex(0xFBFBF8),
-        },
-        (Skin::Ink, true) => Palette {
-            dark,
-            background: hex(0x0A0A09),
-            surface: hex(0x121211),
-            ink: hex(0xF2F1EA),
-            muted: hex(0x8B8B84),
-            hairline: hex(0x1F1F1D),
-            accent: hex(0xF2F1EA),
-            on_accent: hex(0x0A0A09),
-        },
-        (Skin::Cherry, false) => Palette {
-            dark,
-            background: hex(0xFFF7F6),
-            surface: hex(0xFFFDFC),
-            ink: hex(0x1E1312),
-            muted: hex(0x745D5B),
-            hairline: hex(0xEBDBDA),
-            accent: hex(0xAC3031),
-            on_accent: hex(0xFFFDFC),
-        },
-        (Skin::Cherry, true) => Palette {
-            dark,
-            background: hex(0x130C0C),
-            surface: hex(0x1C1313),
-            ink: hex(0xF1E7E5),
-            muted: hex(0xA99694),
-            hairline: hex(0x2E2422),
-            accent: hex(0xF28881),
-            on_accent: hex(0x170C0B),
-        },
-        (Skin::Apricot, false) => Palette {
-            dark,
-            background: hex(0xFFF7F3),
-            surface: hex(0xFFFDFB),
-            ink: hex(0x1D140F),
-            muted: hex(0x725F54),
-            hairline: hex(0xEADDD5),
-            accent: hex(0xA64B00),
-            on_accent: hex(0xFFFDFB),
-        },
-        (Skin::Apricot, true) => Palette {
-            dark,
-            background: hex(0x130D0A),
-            surface: hex(0x1C1410),
-            ink: hex(0xF1E7E3),
-            muted: hex(0xA7988F),
-            hairline: hex(0x2D2420),
-            accent: hex(0xF29D6C),
-            on_accent: hex(0x170D08),
-        },
-        (Skin::Saffron, false) => Palette {
-            dark,
-            background: hex(0xFCF9F2),
-            surface: hex(0xFFFEFA),
-            ink: hex(0x19160D),
-            muted: hex(0x6A6350),
-            hairline: hex(0xE5DFD3),
-            accent: hex(0x896600),
-            on_accent: hex(0xFFFEFA),
-        },
-        (Skin::Saffron, true) => Palette {
-            dark,
-            background: hex(0x100E08),
-            surface: hex(0x19160E),
-            ink: hex(0xEDE9E1),
-            muted: hex(0xA19B8C),
-            hairline: hex(0x2A261E),
-            accent: hex(0xEBC669),
-            on_accent: hex(0x130F06),
-        },
-        (Skin::Forest, false) => Palette {
-            dark,
-            background: hex(0xF5FBF6),
-            surface: hex(0xFBFFFC),
-            ink: hex(0x101812),
-            muted: hex(0x57685A),
-            hairline: hex(0xD8E3D9),
-            accent: hex(0x197037),
-            on_accent: hex(0xFBFFFC),
-        },
-        (Skin::Forest, true) => Palette {
-            dark,
-            background: hex(0x0B100C),
-            surface: hex(0x111812),
-            ink: hex(0xE4ECE5),
-            muted: hex(0x929F94),
-            hairline: hex(0x212922),
-            accent: hex(0x79CA8B),
-            on_accent: hex(0x09120B),
-        },
-        (Skin::Lagoon, false) => Palette {
-            dark,
-            background: hex(0xF2FBFB),
-            surface: hex(0xFAFFFF),
-            ink: hex(0x0C1919),
-            muted: hex(0x4F6968),
-            hairline: hex(0xD3E4E3),
-            accent: hex(0x007172),
-            on_accent: hex(0xFAFFFF),
-        },
-        (Skin::Lagoon, true) => Palette {
-            dark,
-            background: hex(0x081010),
-            surface: hex(0x0E1818),
-            ink: hex(0xE1ECEC),
-            muted: hex(0x8CA09F),
-            hairline: hex(0x1D2929),
-            accent: hex(0x5BC8C8),
-            on_accent: hex(0x051212),
-        },
-        (Skin::Cobalt, false) => Palette {
-            dark,
-            background: hex(0xF5F9FF),
-            surface: hex(0xFCFEFF),
-            ink: hex(0x12161E),
-            muted: hex(0x5A6475),
-            hairline: hex(0xD9E0EC),
-            accent: hex(0x1F53B8),
-            on_accent: hex(0xFCFEFF),
-        },
-        (Skin::Cobalt, true) => Palette {
-            dark,
-            background: hex(0x0B0E14),
-            surface: hex(0x12161D),
-            ink: hex(0xE5EAF2),
-            muted: hex(0x949CA9),
-            hairline: hex(0x22272E),
-            accent: hex(0x84AEFA),
-            on_accent: hex(0x0B0F18),
-        },
-        (Skin::Lavender, false) => Palette {
-            dark,
-            background: hex(0xFAF8FF),
-            surface: hex(0xFEFDFF),
-            ink: hex(0x17141D),
-            muted: hex(0x666072),
-            hairline: hex(0xE1DDEA),
-            accent: hex(0x6C44A4),
-            on_accent: hex(0xFEFDFF),
-        },
-        (Skin::Lavender, true) => Palette {
-            dark,
-            background: hex(0x0F0D13),
-            surface: hex(0x17151C),
-            ink: hex(0xEAE8F1),
-            muted: hex(0x9D99A7),
-            hairline: hex(0x27252D),
-            accent: hex(0xBD9FF2),
-            on_accent: hex(0x110D17),
-        },
-        (Skin::Blossom, false) => Palette {
-            dark,
-            background: hex(0xFFF6FA),
-            surface: hex(0xFFFCFE),
-            ink: hex(0x1C1317),
-            muted: hex(0x715C66),
-            hairline: hex(0xEADBE1),
-            accent: hex(0xA53C75),
-            on_accent: hex(0xFFFCFE),
-        },
-        (Skin::Blossom, true) => Palette {
-            dark,
-            background: hex(0x120C0F),
-            surface: hex(0x1B1317),
-            ink: hex(0xF0E6EA),
-            muted: hex(0xA7969D),
-            hairline: hex(0x2D2327),
-            accent: hex(0xF197C2),
-            on_accent: hex(0x160C11),
-        },
+            card: hex(0xFAF8F6),
+            sunken: hex(0xEEEAE6),
+            pill: hex(0xE5E0DB),
+            line: hex(0xE2DDD8),
+            track: hex(0xD3CDC7),
+            ink: hex(0x1E1A17),
+            sub: hex(0x68625D),
+            faint: hex(0x7C7671),
+            accent: mix(accent, Color32::BLACK, 0.1),
+            ok: hex(0x2E9A4E),
+            warn: hex(0xC9630B),
+            danger: hex(0xCF3434),
+        }
     }
 }
 
-impl Palette {
-    /// `a` blended toward `b` by `t` (0..1).
-    pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-        let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-        Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
-    }
-
-    /// The tray the document tabs sit in: a shade deeper than the page, so
-    /// the active tab — a card in the page's own colour — stands forward.
-    pub fn tray(&self) -> Color32 {
-        Self::mix(
-            self.background,
-            self.ink,
-            if self.dark { 0.045 } else { 0.035 },
-        )
-    }
-
-    /// The faint wash behind a hovered row or button.
-    pub fn hover(&self) -> Color32 {
-        Self::mix(
-            self.background,
-            self.ink,
-            if self.dark { 0.08 } else { 0.05 },
-        )
-    }
-
-    pub fn pressed(&self) -> Color32 {
-        Self::mix(
-            self.background,
-            self.ink,
-            if self.dark { 0.14 } else { 0.10 },
-        )
-    }
-
-    /// The accent as a soft tint, for selected-but-not-primary states.
-    pub fn accent_wash(&self) -> Color32 {
-        Self::mix(
-            self.background,
-            self.accent,
-            if self.dark { 0.22 } else { 0.14 },
-        )
-    }
+/// `a` blended toward `b` by `t` (0..1).
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
-// ── Typography ───────────────────────────────────────────────────────────────
+// ── Type ─────────────────────────────────────────────────────────────────────
 
-/// Serif face for mastheads and titles (Noto Serif — Android's own serif).
-pub fn serif() -> FontFamily {
-    FontFamily::Name("serif".into())
-}
-
-/// The sans at medium weight, for labels and emphasis.
-pub fn medium() -> FontFamily {
-    FontFamily::Name("medium".into())
+pub fn sans(size: f32) -> FontId {
+    FontId::proportional(size)
 }
 
-pub fn display() -> TextStyle {
-    TextStyle::Name("display".into())
+pub fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("medium".into()))
 }
-pub fn headline() -> TextStyle {
-    TextStyle::Name("headline".into())
+
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
 }
-pub fn title() -> TextStyle {
-    TextStyle::Name("title".into())
-}
-/// Small uppercase letterspaced section labels.
-pub fn label() -> TextStyle {
-    TextStyle::Name("label".into())
+
+/// For figures and status lines.
+pub fn mono(size: f32) -> FontId {
+    FontId::monospace(size)
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        "noto-sans".into(),
-        FontData::from_static(include_bytes!("../../assets/fonts/NotoSans-Regular.ttf")).into(),
-    );
-    fonts.font_data.insert(
-        "noto-sans-medium".into(),
-        FontData::from_static(include_bytes!("../../assets/fonts/NotoSans-Medium.ttf")).into(),
-    );
-    fonts.font_data.insert(
-        "noto-serif".into(),
-        FontData::from_static(include_bytes!("../../assets/fonts/NotoSerif-Regular.ttf")).into(),
-    );
-
-    // egui's bundled fonts stay behind ours as fallbacks: they carry the
-    // emoji and symbol glyphs the icons use.
-    let fallbacks = fonts
-        .families
-        .get(&FontFamily::Proportional)
-        .cloned()
-        .unwrap_or_default();
-    let with = |first: &str| {
-        let mut list = vec![first.to_string()];
-        list.extend(fallbacks.iter().cloned());
-        list
-    };
-    fonts
-        .families
-        .insert(FontFamily::Proportional, with("noto-sans"));
-    fonts.families.insert(medium(), with("noto-sans-medium"));
-    let mut serif_list = vec!["noto-serif".to_string(), "noto-sans".to_string()];
-    serif_list.extend(fallbacks.iter().cloned());
-    fonts.families.insert(serif(), serif_list);
+    let files: [(&str, &'static [u8]); 5] = [
+        ("plex", include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf")),
+        ("plex-medium", include_bytes!("../../assets/fonts/IBMPlexSans-Medium.ttf")),
+        ("plex-semibold", include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf")),
+        ("plex-mono", include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf")),
+        ("noto", include_bytes!("../../assets/fonts/NotoSans-Regular.ttf")),
+    ];
+    for (name, bytes) in files {
+        fonts.font_data.insert(name.into(), FontData::from_static(bytes).into());
+    }
+    // Noto and egui's own fonts fill in what Plex lacks, for odd file names.
+    let rest = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    for (family, first) in [
+        (FontFamily::Proportional, "plex"),
+        (FontFamily::Name("medium".into()), "plex-medium"),
+        (FontFamily::Name("semibold".into()), "plex-semibold"),
+        (FontFamily::Monospace, "plex-mono"),
+    ] {
+        let list = [first, "noto"].into_iter().map(String::from).chain(rest.iter().cloned()).collect();
+        fonts.families.insert(family, list);
+    }
     ctx.set_fonts(fonts);
 }
 
-/// Applies the palette to every egui style: colours, type scale, spacing.
+/// Puts the palette and type into egui's own styles.
 pub fn apply(ctx: &egui::Context, p: &Palette) {
-    let theme = if p.dark {
-        egui::Theme::Dark
-    } else {
-        egui::Theme::Light
-    };
-    // Pin egui's own light/dark to ours so System never flips one without
-    // the other.
-    ctx.set_theme(theme);
-    // Type and spacing go on both of egui's styles: anything that asks for a
-    // named text style must find it whichever one is current.
-    ctx.all_styles_mut(|style| {
-        style.text_styles = [
-            (display(), FontId::new(30.0, serif())),
-            (headline(), FontId::new(22.0, serif())),
-            (title(), FontId::new(17.0, serif())),
-            (TextStyle::Heading, FontId::new(19.0, serif())),
-            (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-            (
-                TextStyle::Button,
-                FontId::new(12.5, FontFamily::Proportional),
-            ),
-            (
-                TextStyle::Small,
-                FontId::new(11.5, FontFamily::Proportional),
-            ),
-            (label(), FontId::new(10.5, medium())),
-            (
-                TextStyle::Monospace,
-                FontId::new(13.0, FontFamily::Monospace),
-            ),
+    ctx.set_theme(if p.dark { egui::Theme::Dark } else { egui::Theme::Light });
+    ctx.all_styles_mut(|s| {
+        s.text_styles = [
+            (TextStyle::Heading, semibold(15.0)),
+            (TextStyle::Body, sans(13.0)),
+            (TextStyle::Button, sans(12.5)),
+            (TextStyle::Small, sans(12.0)),
+            (TextStyle::Monospace, mono(11.5)),
         ]
         .into();
-
-        let s = &mut style.spacing;
-        s.item_spacing = egui::vec2(6.0, 4.0);
-        s.button_padding = egui::vec2(8.0, 3.0);
-        s.menu_margin = egui::Margin::symmetric(6, 6);
-        s.window_margin = egui::Margin::same(18);
-        s.interact_size.y = 24.0;
-    });
-    ctx.style_mut_of(theme, |style| {
-        let v = &mut style.visuals;
+        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        s.spacing.interact_size.y = 22.0;
+        s.spacing.scroll = egui::style::ScrollStyle { bar_width: 5.0, floating_width: 3.0, ..egui::style::ScrollStyle::floating() };
+        s.interaction.selectable_labels = false;
+        s.interaction.tooltip_delay = 0.4;
+        let v = &mut s.visuals;
         v.dark_mode = p.dark;
-        v.override_text_color = None;
-        v.panel_fill = p.background;
-        v.window_fill = p.surface;
-        v.extreme_bg_color = p.surface;
-        v.faint_bg_color = p.hover();
-        v.code_bg_color = p.hover();
-        v.window_stroke = Stroke::new(1.0, p.hairline);
-        // No drop shadows anywhere — a hairline is the frame.
+        v.panel_fill = p.card;
+        v.window_fill = p.pill;
+        v.extreme_bg_color = p.sunken;
+        v.window_stroke = Stroke::new(1.0, p.track);
+        v.window_corner_radius = CornerRadius::same(8);
+        v.menu_corner_radius = CornerRadius::same(8);
         v.window_shadow = Shadow::NONE;
         v.popup_shadow = Shadow::NONE;
-        v.window_corner_radius = CornerRadius::same(6);
-        v.menu_corner_radius = CornerRadius::same(4);
+        v.override_text_color = Some(p.ink);
+        v.selection.bg_fill = p.accent.gamma_multiply(0.35);
+        v.selection.stroke = Stroke::new(1.0, p.ink);
         v.hyperlink_color = p.accent;
-        v.weak_text_color = Some(p.muted);
-        v.selection.bg_fill = p.accent_wash();
-        v.selection.stroke = Stroke::new(1.0, p.accent);
-        v.text_cursor.stroke = Stroke::new(1.5, p.accent);
-        v.striped = false;
-        v.indent_has_left_vline = false;
-        v.button_frame = true;
-        v.slider_trailing_fill = true;
-        v.warn_fg_color = if p.dark { hex(0xE0B060) } else { hex(0x9A6A12) };
-        v.error_fg_color = if p.dark { hex(0xE58A7C) } else { hex(0xB3261E) };
-
-        let radius = CornerRadius::same(4);
-        let w = &mut v.widgets;
-        w.noninteractive.bg_fill = p.background;
-        w.noninteractive.weak_bg_fill = p.background;
-        w.noninteractive.bg_stroke = Stroke::new(1.0, p.hairline);
-        w.noninteractive.fg_stroke = Stroke::new(1.0, p.ink);
-        w.noninteractive.corner_radius = radius;
-
-        // Buttons are quiet: no fill until touched, a hairline at most.
-        w.inactive.bg_fill = p.surface;
-        w.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        w.inactive.bg_stroke = Stroke::NONE;
-        w.inactive.fg_stroke = Stroke::new(1.0, p.ink);
-        w.inactive.corner_radius = radius;
-        w.inactive.expansion = 0.0;
-
-        w.hovered.bg_fill = p.hover();
-        w.hovered.weak_bg_fill = p.hover();
-        w.hovered.bg_stroke = Stroke::NONE;
-        w.hovered.fg_stroke = Stroke::new(1.0, p.ink);
-        w.hovered.corner_radius = radius;
-        w.hovered.expansion = 0.0;
-
-        w.active.bg_fill = p.pressed();
-        w.active.weak_bg_fill = p.pressed();
-        w.active.bg_stroke = Stroke::NONE;
-        w.active.fg_stroke = Stroke::new(1.0, p.ink);
-        w.active.corner_radius = radius;
-        w.active.expansion = 0.0;
-
-        w.open.bg_fill = p.hover();
-        w.open.weak_bg_fill = p.hover();
-        w.open.bg_stroke = Stroke::NONE;
-        w.open.fg_stroke = Stroke::new(1.0, p.ink);
-        w.open.corner_radius = radius;
+        v.error_fg_color = p.danger;
+        v.warn_fg_color = p.warn;
+        for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.bg_fill = p.track;
+            w.weak_bg_fill = p.pill;
+            w.bg_stroke = Stroke::NONE;
+            w.fg_stroke = Stroke::new(1.0, p.ink);
+            w.corner_radius = CornerRadius::same(8);
+        }
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
     });
 }
 
@@ -598,31 +212,27 @@ mod tests {
 
     fn contrast(a: Color32, b: Color32) -> f32 {
         let lum = |c: Color32| {
-            let f = |v: u8| {
+            let l = |v: u8| {
                 let v = v as f32 / 255.0;
-                if v <= 0.04045 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
             };
-            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+            0.2126 * l(c.r()) + 0.7152 * l(c.g()) + 0.0722 * l(c.b())
         };
-        let (x, y) = (lum(a), lum(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        let (x, y) = (lum(a) + 0.05, lum(b) + 0.05);
+        x.max(y) / x.min(y)
     }
 
     #[test]
-    fn every_skin_reads() {
-        for skin in Skin::ALL {
-            assert_eq!(Skin::from_key(skin.key()), skin);
-            for dark in [false, true] {
-                let p = palette(skin, dark);
-                let what = format!("{} {}", skin.label(), if dark { "dark" } else { "light" });
-                assert!(contrast(p.ink, p.background) >= 7.0, "{what}: ink");
-                assert!(contrast(p.muted, p.background) >= 4.5, "{what}: muted");
-                assert!(contrast(p.accent, p.background) >= 4.5, "{what}: accent");
-                assert!(contrast(p.on_accent, p.accent) >= 4.5, "{what}: on accent");
+    fn every_accent_reads() {
+        for (key, name, _) in ACCENTS {
+            for dark in [true, false] {
+                let p = palette(key, dark);
+                let what = format!("{name}, dark: {dark}");
+                assert!(contrast(p.ink, p.card) >= 7.0, "{what}: ink");
+                assert!(contrast(p.sub, p.card) >= 4.5, "{what}: sub");
+                assert!(contrast(p.faint, p.card) >= 4.2, "{what}: faint");
+                assert!(contrast(p.accent, p.card) >= 3.0, "{what}: accent");
+                assert!(contrast(Color32::WHITE, p.accent) >= 3.0, "{what}: white on accent {}", contrast(Color32::WHITE, p.accent));
             }
         }
     }

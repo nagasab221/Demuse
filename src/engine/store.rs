@@ -46,8 +46,8 @@ impl Default for Settings {
             limit: 0,
             custom_limit: 750 * 1024,
             paused: false,
-            theme: "system".into(),
-            skin: "paper".into(),
+            theme: "dark".into(),
+            skin: "blue".into(),
         }
     }
 }

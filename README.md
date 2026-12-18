@@ -10,6 +10,8 @@ A small, fast MEGA downloader for Linux, written in Rust with egui.
 - Pause, resume, reorder, retry. Progress survives a crash or a power cut, and
   every file is checked against MEGA's own checksum.
 
+The look follows [Ohman](https://github.com/P4R1H/Ohman); the type is IBM Plex (OFL).
+
 ## Install
 
     cargo build --release

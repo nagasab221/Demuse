@@ -11,16 +11,19 @@ mod testing;
 use crate::engine::store::Status;
 use crate::engine::{totals, Engine, RouteView, View};
 use crate::ui::icons::{self, Icon};
-use crate::ui::theme::{self, Palette, Skin, ThemeChoice};
-use crate::ui::widgets::{self as w, Btn, Kind};
+use crate::ui::theme::{self, mix, Palette, ThemeChoice};
+use crate::ui::widgets::{self as w, Kind};
 use crate::{fmt, single};
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, Ui};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Duration;
 
 const KB: u64 = 1024;
-const PRESETS: [(u64, &str); 5] = [(0, "Off"), (256 * KB, "256 KB/s"), (512 * KB, "512 KB/s"), (1024 * KB, "1 MB/s"), (2048 * KB, "2 MB/s")];
+/// The rail's width, and the margin beside every page.
+const RAIL: f32 = 54.0;
+const SIDE: f32 = 20.0;
+const PRESETS: [u64; 5] = [0, 256 * KB, 512 * KB, 1024 * KB, 2048 * KB];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -44,8 +47,10 @@ impl Filter {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Panel {
-    None,
+enum Page {
+    Downloads,
+    /// Choosing files from a link; `App::picker` holds it.
+    Picker,
     Proxies,
     Settings,
 }
@@ -56,7 +61,7 @@ pub struct App {
     link: String,
     picker: Option<picker::Picker>,
     filter: Filter,
-    panel: Panel,
+    page: Page,
     /// The custom limit while it's being typed.
     custom: Option<String>,
     /// A file waiting for "delete what's downloaded?".
@@ -76,7 +81,7 @@ impl App {
             link: String::new(),
             picker: None,
             filter: Filter::All,
-            panel: Panel::None,
+            page: Page::Downloads,
             custom: None,
             removing: None,
             folder_choice: None,
@@ -93,7 +98,7 @@ impl App {
     fn open_link(&mut self, text: &str) {
         self.link = text.trim().to_string();
         if !self.link.is_empty() {
-            self.panel = Panel::None;
+            self.page = Page::Picker;
             self.picker = Some(picker::Picker::open(&self.eng, &self.link));
         }
     }
@@ -106,176 +111,215 @@ impl App {
         self.eng.view()
     }
 
-    // ── Top: link and window buttons ─────────────────────────────────────────
+    // ── Around the pages ─────────────────────────────────────────────────────
 
-    fn top(&mut self, ui: &mut Ui, p: &Palette) {
-        egui::Panel::top("top").exact_size(38.0).frame(egui::Frame::NONE.fill(p.tray())).show_separator_line(false).show(ui, |ui| {
+    /// The icons down the left; a pill slides to the current one.
+    fn rail(&mut self, ui: &mut Ui, p: &Palette) {
+        egui::Panel::left("rail").exact_size(RAIL).resizable(false).frame(egui::Frame::NONE.fill(p.sunken)).show_separator_line(false).show(ui, |ui| {
             let bar = ui.max_rect();
-            chrome::drag_region(ui, bar);
-            let right = chrome::window_buttons(ui, p, bar);
-            icons::mark(ui.painter(), pos2(bar.left() + 20.0, bar.center().y), 15.0, p.accent, p.on_accent);
-            ui.painter().text(pos2(bar.left() + 34.0, bar.center().y), Align2::LEFT_CENTER, "Demuse", FontId::new(15.0, theme::serif()), p.ink);
-            let room = Rect::from_min_max(pos2(bar.left() + 98.0, bar.top()), pos2(right - 4.0, bar.bottom()));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(room).layout(Layout::right_to_left(Align::Center)), |ui| {
-                if icons::button(ui, Icon::Gear, "Settings").clicked() {
-                    self.panel = if self.panel == Panel::Settings { Panel::None } else { Panel::Settings };
+            let x = bar.center().x;
+            chrome::drag_region(ui, bar, "rail-drag");
+            icons::mark(ui.painter(), pos2(x, bar.top() + 25.0), 17.0, p.accent, p.sunken);
+            let spots = [
+                (Page::Downloads, Icon::Download, "Downloads", bar.top() + 70.0),
+                (Page::Proxies, Icon::Relay, "Smart proxy", bar.top() + 114.0),
+                (Page::Settings, Icon::Gear, "Settings", bar.bottom() - 30.0),
+            ];
+            let now = if self.page == Page::Picker { Page::Downloads } else { self.page };
+            // Measured from the nearer end, so resizing the window doesn't set it sliding.
+            let at = spots.iter().position(|s| s.0 == now).unwrap_or(0);
+            let t = ui.ctx().animate_value_with_time(egui::Id::new("rail-pill"), at as f32, 0.18);
+            let (i, f) = (t.floor() as usize, t.fract());
+            let y = egui::lerp(spots[i].3..=spots[(i + 1).min(2)].3, f);
+            ui.painter().rect_filled(Rect::from_center_size(pos2(x, y), vec2(38.0, 38.0)), 11, p.pill);
+            for (page, icon, tip, y) in spots {
+                let rect = Rect::from_center_size(pos2(x, y), vec2(38.0, 38.0));
+                let r = ui.interact(rect, egui::Id::new(tip), Sense::click());
+                let t = w::hover_t(ui, &r, true);
+                icons::paint(ui.painter(), rect.center(), icon, if page == now { p.ink } else { mix(p.faint, p.ink, t) });
+                if r.on_hover_text(tip).clicked() {
+                    self.page = if page == Page::Downloads && self.picker.is_some() { Page::Picker } else { page };
                 }
-                let add = w::primary_button(ui, "Add", !self.link.trim().is_empty()).clicked();
-                let before = self.link.len();
-                let room = Rect::from_center_size(ui.available_rect_before_wrap().center(), vec2(ui.available_width(), 26.0));
-                let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Center)));
-                let r = w::field(&mut slot, &mut self.link, "Paste a MEGA link", false, room.width() - 18.0);
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                // A whole link arriving at once was pasted: open it right away.
-                let pasted = r.changed() && self.link.len() > before + 20 && !crate::mega::link::find_all(&self.link).is_empty();
-                if add || enter || pasted {
-                    let t = self.link.clone();
-                    self.open_link(&t);
-                }
-            });
-            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.hairline));
-        });
-    }
-
-    // ── Speed, limiter, pause ────────────────────────────────────────────────
-
-    fn speed_bar(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
-        egui::Panel::top("speed").exact_size(46.0).frame(egui::Frame::NONE.fill(p.background)).show_separator_line(false).show(ui, |ui| {
-            let bar = ui.max_rect();
-            let mid = bar.center().y;
-            let (num, unit) = fmt::speed_parts(v.speed);
-            let painter = ui.painter().clone();
-            let live = v.speed >= 1024.0;
-            let r = painter.text(pos2(bar.left() + 14.0, mid + 16.0), Align2::LEFT_BOTTOM, num, FontId::new(25.0, theme::medium()), if live { p.accent } else { p.muted });
-            painter.text(pos2(r.right() + 5.0, mid + 10.5), Align2::LEFT_BOTTOM, unit, FontId::new(12.0, theme::medium()), p.muted);
-
-            let all_paused = v.settings.paused;
-            let work = v.rows.iter().any(|r| !matches!(r.status, Status::Done | Status::Failed));
-            let room = Rect::from_min_max(pos2(bar.left() + 128.0, bar.top()), pos2(bar.right() - 10.0, bar.bottom()));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(room).layout(Layout::right_to_left(Align::Center)), |ui| {
-                let label = if all_paused { "Resume all" } else { "Pause all" };
-                let kind = if all_paused { Kind::Primary } else { Kind::Outlined };
-                if w::button(ui, RichText::new(label).family(theme::medium()), Btn::new(kind).enabled(work || all_paused).min(76.0, 26.0)).clicked() {
-                    self.eng.pause_all(!all_paused);
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    // The graph gives way first when the window is narrow.
-                    let graph = (ui.available_width() - 432.0).min(150.0);
-                    if graph > 40.0 {
-                        let (rect, _) = ui.allocate_exact_size(vec2(graph, 26.0), Sense::hover());
-                        sparkline(ui, p, rect, &v.history);
-                        ui.add_space(8.0);
-                    }
-                    self.limiter(ui, p, v);
-                });
-            });
-            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.hairline));
-        });
-    }
-
-    fn limiter(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        ui.label(RichText::new("Limit").small().color(p.muted));
-        ui.add_space(2.0);
-        let now = v.settings.limit;
-        let preset = PRESETS.iter().any(|(n, _)| *n == now);
-        for (n, label) in PRESETS {
-            let kind = if n == now { Kind::Selected } else { Kind::Quiet };
-            if w::button(ui, RichText::new(label).size(12.0), Btn::new(kind).min(0.0, 24.0)).clicked() {
-                self.custom = None;
-                self.eng.set(|s| s.limit = n);
             }
-        }
-        // The custom preset: click to use it, type to change it.
-        let on = !preset;
-        let frame = egui::Frame::NONE
-            .fill(if on { p.accent_wash() } else { p.surface })
-            .stroke(Stroke::new(1.0, if on { p.accent } else { p.hairline }))
-            .corner_radius(4)
-            .inner_margin(egui::Margin::symmetric(6, 2));
-        let at = ui.available_rect_before_wrap();
-        let slot = Rect::from_min_size(pos2(at.left() + 3.0, at.center().y - 12.0), vec2(82.0, 24.0));
-        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(Layout::left_to_right(Align::Center)));
-        let r = frame
-            .show(&mut slot, |ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let mut text = self.custom.clone().unwrap_or_else(|| (v.settings.custom_limit / KB).to_string());
-                let color = if on { p.accent } else { p.ink };
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut text)
-                        .id(egui::Id::new("custom-limit"))
-                        .frame(egui::Frame::NONE)
-                        .desired_width(34.0)
-                        .horizontal_align(Align::Max)
-                        .text_color(color)
-                        .font(FontId::new(12.0, egui::FontFamily::Proportional)),
-                );
-                ui.label(RichText::new("KB/s").size(12.0).color(if on { p.accent } else { p.muted }));
-                w::select_all_on_focus(ui, &r, &text);
-                if r.gained_focus() {
-                    // Clicking it already turns it on, at the number shown.
-                    self.eng.set(|s| s.limit = s.custom_limit);
-                }
-                if r.changed() {
-                    text.retain(|c| c.is_ascii_digit());
-                    text.truncate(6);
-                    self.custom = Some(text.clone());
-                }
-                if r.lost_focus() {
-                    if let Some(n) = self.custom.take().and_then(|t| t.parse::<u64>().ok()).filter(|n| *n > 0) {
-                        self.eng.set(|s| {
-                            s.custom_limit = n * KB;
-                            s.limit = n * KB;
-                        });
-                    }
-                }
-                r
-            })
-            .inner;
-        r.on_hover_text("Your own limit: type a number and press Enter");
+            ui.painter().vline(bar.right() - 0.5, bar.y_range(), Stroke::new(1.0, p.line));
+        });
     }
 
-    // ── Bottom: where the data comes from, and the totals ────────────────────
-
-    fn status_bar(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
-        egui::Panel::bottom("status").exact_size(27.0).frame(egui::Frame::NONE.fill(p.tray())).show_separator_line(false).show(ui, |ui| {
-            let bar = ui.max_rect();
-            ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, p.hairline));
+    /// The line at the bottom: where the data comes from, and the totals.
+    fn footer(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        egui::Panel::bottom("footer").exact_size(34.0).frame(egui::Frame::NONE.fill(p.card)).show_separator_line(false).show(ui, |ui| {
+            let bar = ui.max_rect().shrink2(vec2(SIDE, 0.0));
+            ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, p.line));
             let (good, text) = self.route_text(v);
-            let font = FontId::new(11.5, egui::FontFamily::Proportional);
-            let galley = ui.painter().layout_no_wrap(text, font.clone(), p.ink);
-            let rect = Rect::from_min_size(bar.min + vec2(4.0, 3.0), vec2(galley.size().x + 28.0, 21.0));
+            let dot = match good {
+                Some(true) => p.ok,
+                Some(false) => p.warn,
+                None => p.faint,
+            };
+            let galley = ui.painter().layout_no_wrap(text, theme::mono(11.0), Color32::PLACEHOLDER);
+            let rect = Rect::from_min_size(bar.min, vec2(galley.size().x + 14.0, bar.height()));
             let r = ui.interact(rect, egui::Id::new("route"), Sense::click());
             let t = w::hover_t(ui, &r, true);
-            ui.painter().rect_filled(rect, 4, p.hover().gamma_multiply(t));
-            let dot = match good {
-                Some(true) => if p.dark { Color32::from_rgb(0x7C, 0xC0, 0x7A) } else { Color32::from_rgb(0x3E, 0x8E, 0x41) },
-                Some(false) => ui.visuals().warn_fg_color,
-                None => p.muted,
-            };
-            ui.painter().circle_filled(pos2(rect.left() + 10.0, rect.center().y), 3.5, dot);
-            ui.painter().galley(pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0), galley, p.ink);
-            if r.on_hover_text("Connection and proxies").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.panel = if self.panel == Panel::Proxies { Panel::None } else { Panel::Proxies };
+            ui.painter().circle_filled(pos2(rect.left() + 3.5, rect.center().y + 0.5), 3.2, dot);
+            ui.painter().galley(pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0), galley, mix(p.faint, p.ink, t));
+            if r.clicked() {
+                self.page = Page::Proxies;
             }
-
             let (done, size, _) = totals(&v.rows);
             if size > 0 {
-                let mut s = if done == size { format!("{} downloaded", fmt::size(size)) } else { format!("{} of {}", fmt::size(done), fmt::size(size)) };
-                let average = average(&v.history);
-                if done < size && average > 2048.0 && !v.settings.paused {
-                    s += &format!("  ·  {} left", fmt::time(((size - done) as f64 / average) as u64));
-                }
-                ui.painter().text(pos2(bar.right() - 12.0, bar.center().y), Align2::RIGHT_CENTER, s, font, p.muted);
+                let s = if done == size { format!("{} downloaded", fmt::size(size)) } else { format!("{} of {}", fmt::size(done), fmt::size(size)) };
+                ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, s, theme::mono(11.0), p.faint);
             }
         });
+    }
+
+    // ── The downloads page ───────────────────────────────────────────────────
+
+    fn downloads(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        header(ui, p, "Downloads", "");
+        ui.horizontal(|ui| {
+            let some = !self.link.trim().is_empty();
+            let room = ui.available_width() - if some { 62.0 } else { 0.0 };
+            let before = self.link.len();
+            let r = w::field(ui, "link", &mut self.link, "Paste a MEGA file or folder link", room);
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            // A whole link arriving at once was pasted: open it right away.
+            let pasted = r.changed() && self.link.len() > before + 20 && !crate::mega::link::find_all(&self.link).is_empty();
+            if (some && w::button(ui, "Add", Kind::Primary, true).clicked()) || enter || pasted {
+                let t = self.link.clone();
+                self.open_link(&t);
+            }
+        });
+        self.figures(ui, p, v);
+        self.files(ui, p, v);
+    }
+
+    /// Speed with its limiter, time left, and the last minute as a graph.
+    fn figures(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
+        let painter = ui.painter().clone();
+        let base = rect.top() + 46.0;
+        let cap = rect.top() + 65.0;
+        let big = || theme::semibold(34.0);
+        let live = |on: bool| if on { p.ink } else { p.faint };
+
+        let (num, unit) = fmt::speed_parts(v.speed);
+        let x = w::on_baseline(&painter, pos2(rect.left() - 1.0, base), &num, big(), live(v.speed >= 1024.0));
+        w::on_baseline(&painter, pos2(x + 5.0, base), &unit, theme::sans(15.0), p.sub);
+        w::on_baseline(&painter, pos2(rect.left(), cap), "Speed", theme::sans(12.5), p.sub);
+        let at = Rect::from_min_size(pos2(rect.left() + 126.0, rect.top() + 20.0), vec2(130.0, 28.0));
+        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(Layout::left_to_right(Align::Center)));
+        self.limiter(&mut slot, p, v);
+
+        let (done, size, _) = totals(&v.rows);
+        let average = average(&v.history);
+        let mut x = rect.left() + 274.0;
+        if done < size && average > 2048.0 && !v.settings.paused {
+            for (i, word) in fmt::time(((size - done) as f64 / average) as u64).split(' ').enumerate() {
+                let number = word.starts_with(|c: char| c.is_ascii_digit());
+                x += if i == 0 { 0.0 } else if number { 7.0 } else { 4.0 };
+                x = w::on_baseline(&painter, pos2(x, base), word, if number { big() } else { theme::sans(15.0) }, if number { p.ink } else { p.sub });
+            }
+        } else {
+            x = w::on_baseline(&painter, pos2(x, base), "–", big(), p.faint);
+        }
+        w::on_baseline(&painter, pos2(rect.left() + 274.0, cap), "Time left", theme::sans(12.5), p.sub);
+
+        let graph = Rect::from_min_max(pos2((x + 24.0).max(rect.left() + 420.0), rect.top() + 16.0), pos2(rect.right(), cap + 2.0));
+        if graph.width() > 60.0 {
+            sparkline(ui, p, graph, &v.history);
+        }
+    }
+
+    /// One button with the current limit; the choices are in its menu.
+    fn limiter(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let now = v.settings.limit;
+        let on = now > 0;
+        let label = if on { format!("Max {}", limit_name(now)) } else { "No limit".into() };
+        let galley = ui.painter().layout_no_wrap(label, theme::medium(12.5), Color32::PLACEHOLDER);
+        let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 34.0, 28.0), Sense::click());
+        let t = w::hover_t(ui, &resp, true);
+        ui.painter().rect_filled(rect, 8, mix(p.sunken, p.pill, t));
+        ui.painter().galley(pos2(rect.left() + 11.0, rect.center().y - galley.size().y / 2.0), galley, if on { p.accent } else { p.ink });
+        let c = pos2(rect.right() - 13.0, rect.center().y + 0.5);
+        ui.painter().add(egui::Shape::line(vec![c + vec2(-3.5, -1.8), c + vec2(0.0, 1.8), c + vec2(3.5, -1.8)], Stroke::new(1.4, p.sub)));
+
+        let popup = egui::Popup::menu(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .gap(4.0)
+            .frame(egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(10).inner_margin(egui::Margin::same(4)))
+            .show(|ui| {
+                ui.set_width(146.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for n in PRESETS {
+                    let name = if n == 0 { "No limit".into() } else { limit_name(n) };
+                    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                    let t = w::hover_t(ui, &r, true);
+                    ui.painter().rect_filled(rect, 7, p.pill.gamma_multiply(t));
+                    ui.painter().text(pos2(rect.left() + 9.0, rect.center().y), Align2::LEFT_CENTER, name, theme::sans(12.5), p.ink);
+                    if n == now {
+                        w::tick(ui.painter(), pos2(rect.right() - 14.0, rect.center().y), p.accent);
+                    }
+                    if r.clicked() {
+                        self.custom = None;
+                        self.eng.set(|s| s.limit = n);
+                        ui.close();
+                    }
+                }
+                ui.add_space(3.0);
+                w::hairline(ui);
+                ui.add_space(3.0);
+                self.custom_limit(ui, p, v);
+            });
+        if popup.is_none() {
+            self.custom = None;
+        }
+    }
+
+    /// The menu's last line: your own number, used on Enter or on leaving it.
+    fn custom_limit(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(9.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(RichText::new("Custom").size(12.5));
+        let on = !PRESETS.contains(&v.settings.limit);
+        let mut text = self.custom.clone().unwrap_or_else(|| (v.settings.custom_limit / KB).to_string());
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .id(egui::Id::new("custom-limit"))
+                .frame(egui::Frame::NONE.fill(p.sunken).corner_radius(5).inner_margin(egui::Margin::symmetric(5, 3)))
+                .desired_width(34.0)
+                .horizontal_align(Align::Max)
+                .text_color(if on { p.accent } else { p.ink })
+                .font(theme::mono(12.0)),
+        );
+        ui.label(RichText::new("KB/s").size(12.0).color(p.sub));
+        w::select_all_on_focus(&ui, &r, &text);
+        if r.changed() {
+            text.retain(|c| c.is_ascii_digit());
+            text.truncate(6);
+            self.custom = Some(text.clone());
+        }
+        if r.lost_focus() {
+            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            let typed = self.custom.take().or(enter.then_some(text));
+            if let Some(n) = typed.and_then(|t| t.parse::<u64>().ok()).filter(|n| *n > 0 && !esc) {
+                self.eng.set(|s| {
+                    s.custom_limit = n * KB;
+                    s.limit = n * KB;
+                });
+            }
+            if enter {
+                ui.close();
+            }
+        }
     }
 
     /// The status bar's wording, and whether things are fine (`None`: idle).
     fn route_text(&self, v: &View) -> (Option<bool>, String) {
         use crate::engine::pool::State;
         let good = v.proxies.iter().filter(|x| x.state == State::Good).count();
-        let resets = |r: Option<u64>| r.filter(|s| *s > 0).map(|s| format!("  ·  your MEGA limit resets in {}", fmt::time(s))).unwrap_or_default();
+        let resets = |r: Option<u64>| r.filter(|s| *s > 0).map(|s| format!(" · your MEGA limit resets in {}", fmt::time(s))).unwrap_or_default();
         match v.route {
             RouteView::Offline => (Some(false), "No internet connection, retrying".into()),
             RouteView::Idle if v.settings.paused => (None, "Paused".into()),
@@ -321,6 +365,15 @@ impl App {
     }
 }
 
+/// "512 KB/s", "1 MB/s", "1.5 MB/s": without needless decimals.
+fn limit_name(n: u64) -> String {
+    match n / KB {
+        k if k >= 1024 && k % 1024 == 0 => format!("{} MB/s", k / 1024),
+        k if k >= 1024 && k % 512 == 0 => format!("{:.1} MB/s", k as f64 / 1024.0),
+        k => format!("{k} KB/s"),
+    }
+}
+
 /// Bytes per second over the last half minute or so, for steady estimates.
 fn average(history: &[f32]) -> f64 {
     let recent = &history[history.len().saturating_sub(60)..];
@@ -328,15 +381,20 @@ fn average(history: &[f32]) -> f64 {
 }
 
 fn sparkline(ui: &Ui, p: &Palette, rect: Rect, history: &[f32]) {
-    let top = history.iter().copied().fold(64.0 * 1024.0, f32::max);
+    let painter = ui.painter();
+    for i in 0..4 {
+        let y = egui::lerp(rect.y_range(), i as f32 / 3.0);
+        painter.hline(rect.x_range(), y, Stroke::new(1.0, p.line));
+    }
+    let top = history.iter().copied().fold(64.0 * 1024.0, f32::max) * 1.08;
     let step = rect.width() / 119.0;
     let x0 = rect.right() - step * history.len().saturating_sub(1) as f32;
-    let pts: Vec<_> = history.iter().enumerate().map(|(i, s)| pos2(x0 + i as f32 * step, rect.bottom() - 1.0 - s / top * (rect.height() - 3.0))).collect();
-    let painter = ui.painter_at(rect);
+    let pts: Vec<_> = history.iter().enumerate().map(|(i, s)| pos2(x0 + i as f32 * step, rect.bottom() - s / top * rect.height())).collect();
+    let tint = p.accent.gamma_multiply(0.13);
     let mut fill = egui::Mesh::default();
     for (i, pt) in pts.iter().enumerate() {
-        fill.colored_vertex(*pt, p.accent_wash());
-        fill.colored_vertex(pos2(pt.x, rect.bottom()), p.accent_wash());
+        fill.colored_vertex(*pt, tint);
+        fill.colored_vertex(pos2(pt.x, rect.bottom()), tint);
         if i > 0 {
             let n = i as u32 * 2;
             fill.add_triangle(n - 2, n - 1, n);
@@ -344,8 +402,23 @@ fn sparkline(ui: &Ui, p: &Palette, rect: Rect, history: &[f32]) {
         }
     }
     painter.add(fill);
-    painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.hairline));
-    painter.add(egui::Shape::line(pts, Stroke::new(1.3, p.accent)));
+    if history.iter().any(|s| *s > 0.0) {
+        painter.add(egui::Shape::line(pts, Stroke::new(1.8, p.accent)));
+    }
+}
+
+/// A page's first line: its name, a note in small type, the window buttons.
+fn header(ui: &mut Ui, p: &Palette, title: &str, note: &str) {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+    let bar = Rect::from_min_max(pos2(row.left() - SIDE, row.top()), pos2(row.right() + 9.0, row.top() + 48.0));
+    chrome::drag_region(ui, bar, "titlebar");
+    let end = chrome::window_buttons(ui, p, bar);
+    let y = row.top() + 24.0;
+    let note = ui.painter().text(pos2(end - 12.0, y), Align2::RIGHT_CENTER, note, theme::mono(11.0), p.faint);
+    let mut job = egui::text::LayoutJob::simple_singleline(title.into(), theme::semibold(15.0), p.ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((note.left() - 16.0 - row.left()).max(40.0));
+    let g = ui.painter().layout_job(job);
+    ui.painter().galley(pos2(row.left(), y - g.size().y / 2.0), g, p.ink);
 }
 
 impl eframe::App for App {
@@ -360,7 +433,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let v = self.view();
         let choice = ThemeChoice::from_key(&v.settings.theme);
-        let p = theme::palette(Skin::from_key(&v.settings.skin), choice.is_dark(&ctx));
+        let p = theme::palette(&v.settings.skin, choice.is_dark(&ctx));
         if self.applied != Some(p) {
             theme::apply(&ctx, &p);
             w::set_pal(&ctx, p);
@@ -383,11 +456,19 @@ impl eframe::App for App {
         }
         self.poll_folder();
 
-        self.top(ui, &p);
-        self.speed_bar(ui, &p, &v);
-        self.status_bar(ui, &p, &v);
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.background)).show(ui, |ui| self.files(ui, &p, &v));
-        self.dialogs(&ctx, &p, &v);
+        self.rail(ui, &p);
+        self.footer(ui, &p, &v);
+        let page = egui::Frame::NONE.fill(p.card).inner_margin(egui::Margin { left: SIDE as i8, right: SIDE as i8, top: 0, bottom: 0 });
+        egui::CentralPanel::default().frame(page).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            match self.page {
+                Page::Downloads => self.downloads(ui, &p, &v),
+                Page::Picker => self.pick(ui, &p),
+                Page::Proxies => self.proxies(ui, &p, &v),
+                Page::Settings => self.settings(ui, &p, &v),
+            }
+        });
+        self.questions(&ctx, &p, &v);
         chrome::window_edges(&ctx, &p);
 
         let busy = v.route != RouteView::Idle || v.finder.running || self.picker.is_some() || v.rows.iter().any(|r| r.status == Status::Checking);

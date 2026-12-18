@@ -4,7 +4,7 @@ use crate::ui::theme::Palette;
 use crate::ui::widgets as w;
 use eframe::egui::{self, pos2, vec2, Color32, Id, Rect, Sense, Stroke, StrokeKind, ViewportCommand};
 
-const BTN_W: f32 = 38.0;
+const BTN_W: f32 = 34.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Btn {
@@ -15,9 +15,9 @@ enum Btn {
 
 /// Makes `rect` move the window, and maximise it on a double-click. Call it
 /// before drawing what sits on top, so that gets its clicks.
-pub fn drag_region(ui: &mut egui::Ui, rect: Rect) {
+pub fn drag_region(ui: &mut egui::Ui, rect: Rect, id: &str) {
     let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-    let drag = ui.interact(rect, Id::new("titlebar"), Sense::click_and_drag());
+    let drag = ui.interact(rect, Id::new(id), Sense::click_and_drag());
     if drag.double_clicked() {
         ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     } else if drag.drag_started_by(egui::PointerButton::Primary) {
@@ -35,10 +35,10 @@ pub fn window_buttons(ui: &mut egui::Ui, p: &Palette, bar: Rect) -> f32 {
         let resp = ui.interact(rect, Id::new(("winbtn", which as u8)), Sense::click());
         let t = w::hover_t(ui, &resp, true);
         let close = which == Btn::Close;
-        let fill = if close { Color32::from_rgb(0xD9, 0x3B, 0x30) } else { p.hover() }.gamma_multiply(t);
-        let ink = if close { p.ink.lerp_to_gamma(Color32::WHITE, t) } else { p.ink };
+        let fill = if close { Color32::from_rgb(0xD9, 0x3B, 0x30) } else { p.pill }.gamma_multiply(t);
+        let ink = if close { p.sub.lerp_to_gamma(Color32::WHITE, t) } else { p.sub };
         let painter = ui.painter();
-        painter.rect_filled(rect, 0, fill);
+        painter.rect_filled(Rect::from_center_size(rect.center(), vec2(32.0, 28.0)), 8, fill);
         let (c, s, h) = (rect.center(), Stroke::new(1.2, ink), 4.5);
         match which {
             Btn::Minimize => {
@@ -47,7 +47,7 @@ pub fn window_buttons(ui: &mut egui::Ui, p: &Palette, bar: Rect) -> f32 {
             Btn::Maximize if maximized => {
                 let square = |d: f32| Rect::from_center_size(c + vec2(d, -d), vec2(7.0, 7.0));
                 painter.rect_stroke(square(1.4), 1, s, StrokeKind::Middle);
-                painter.rect_filled(square(-1.4), 1, p.background.lerp_to_gamma(p.hover(), t));
+                painter.rect_filled(square(-1.4), 1, p.card.lerp_to_gamma(p.pill, t));
                 painter.rect_stroke(square(-1.4), 1, s, StrokeKind::Middle);
             }
             Btn::Maximize => {
@@ -78,7 +78,7 @@ pub fn window_edges(ctx: &egui::Context, p: &Palette) {
     ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("window-edge"))).rect_stroke(
         r,
         0,
-        Stroke::new(1.0, p.hairline.lerp_to_gamma(p.muted, 0.35)),
+        Stroke::new(1.0, p.track),
         StrokeKind::Inside,
     );
     let Some(at) = ctx.input(|i| i.pointer.hover_pos()) else { return };

@@ -1,353 +1,195 @@
-//! The small set of components every screen is built from, taken over from
-//! PaperView and tightened up. Hovers and presses animate over a few frames;
-//! an idle window costs nothing.
+//! The controls every page is built from. Hovers and slides animate over a few
+//! frames; an idle window costs nothing.
 
-use eframe::egui::{
-    self, Color32, CursorIcon, Response, RichText, Sense, Stroke, StrokeKind, Ui,
-    Vec2, WidgetText,
-};
+use super::theme::{self, mix, Palette};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use super::theme::{self, Palette};
+const FADE: f32 = 0.12;
 
-/// Hover fade, seconds.
-pub const HOVER_FADE: f32 = 0.14;
-/// Press darkening, seconds.
-const PRESS_FADE: f32 = 0.06;
-
-/// The palette currently in force, stashed in egui's memory by the app.
+/// The palette in force, kept in egui's memory by the app.
 pub fn pal(ui: &Ui) -> Palette {
-    ui.ctx()
-        .data(|d| d.get_temp::<Palette>(egui::Id::new("paper-palette")))
-        .unwrap_or_else(|| theme::palette(theme::Skin::Paper, ui.visuals().dark_mode))
+    pal_ctx(ui.ctx())
 }
 
-/// The palette, where only the context is at hand (overlays).
 pub fn pal_ctx(ctx: &egui::Context) -> Palette {
-    ctx.data(|d| d.get_temp::<Palette>(egui::Id::new("paper-palette")))
-        .unwrap_or_else(|| theme::palette(theme::Skin::Paper, false))
-}
-
-/// Selects all of a text field's contents when it gains focus, so a typed
-/// number replaces the old one instead of joining it.
-pub fn select_all_on_focus(ui: &Ui, resp: &Response, text: &str) {
-    if !resp.gained_focus() {
-        return;
-    }
-    if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), resp.id) {
-        let all = egui::text::CCursorRange::two(
-            egui::text::CCursor::new(0),
-            egui::text::CCursor::new(text.chars().count()),
-        );
-        state.cursor.set_char_range(Some(all));
-        state.store(ui.ctx(), resp.id);
-    }
+    ctx.data(|d| d.get_temp(egui::Id::new("palette"))).unwrap_or_else(|| theme::palette("blue", true))
 }
 
 pub fn set_pal(ctx: &egui::Context, p: Palette) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("paper-palette"), p));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("palette"), p));
 }
 
-/// How far a widget is into its hover (0..1), eased.
-pub fn hover_t(ui: &Ui, resp: &Response, enabled: bool) -> f32 {
-    ui.ctx().animate_bool_with_time(
-        resp.id.with("hover"),
-        enabled && (resp.hovered() || resp.has_focus()),
-        HOVER_FADE,
-    )
+/// How far a widget is into its hover (0..1).
+pub fn hover_t(ui: &Ui, r: &Response, enabled: bool) -> f32 {
+    if enabled && r.hovered() && r.sense.senses_click() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    ui.ctx().animate_bool_with_time(r.id.with("hover"), enabled && r.hovered(), FADE)
 }
 
-// ── Buttons ──────────────────────────────────────────────────────────────────
+/// Text standing on `base.y`, so that different sizes share one line. Returns
+/// where it ends.
+pub fn on_baseline(painter: &Painter, base: Pos2, text: &str, font: egui::FontId, color: Color32) -> f32 {
+    let below = font.size * 0.275; // Plex's descent
+    painter.text(base + vec2(0.0, below), Align2::LEFT_BOTTOM, text, font, color).right()
+}
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// No frame until hovered: toolbars, text actions.
-    Quiet,
-    /// Accent text, no frame: inline actions inside content.
-    Inline,
-    /// Quiet, but marked as the current choice.
-    Selected,
     /// Solid accent: the one main action.
     Primary,
-    /// Hairline outline: secondary actions.
-    Outlined,
-    /// Solid red: an action that can't be undone.
+    /// Sunken: everything else that's a button.
+    Soft,
+    /// Accent text.
+    Link,
+    /// Grey text.
+    Quiet,
+    /// Can't be undone.
     Danger,
 }
 
-/// Everything a button can vary in, with sensible defaults.
-#[derive(Clone, Copy)]
-pub struct Btn {
-    pub kind: Kind,
-    pub enabled: bool,
-    pub min: Vec2,
-    pub radius: u8,
-    pub sense: Sense,
+pub fn button(ui: &mut Ui, text: &str, kind: Kind, enabled: bool) -> Response {
+    let p = pal(ui);
+    let plain = matches!(kind, Kind::Link | Kind::Quiet);
+    let font = if plain { theme::sans(12.5) } else { theme::medium(12.5) };
+    let galley = ui.painter().layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
+    let size = if plain { vec2(galley.size().x, 22.0) } else { vec2(galley.size().x + 26.0, 28.0) };
+    let (rect, r) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let t = hover_t(ui, &r, enabled);
+    let (fill, ink) = match kind {
+        _ if !enabled && plain => (Color32::TRANSPARENT, p.faint.gamma_multiply(0.6)),
+        _ if !enabled => (p.sunken, p.faint.gamma_multiply(0.7)),
+        Kind::Primary => (mix(p.accent, p.ink, t * 0.12), Color32::WHITE),
+        Kind::Danger => (mix(p.danger, p.ink, t * 0.12), p.sunken),
+        Kind::Soft => (mix(p.sunken, p.pill, t), p.ink),
+        Kind::Link => (Color32::TRANSPARENT, mix(p.accent, p.ink, t * 0.4)),
+        Kind::Quiet => (Color32::TRANSPARENT, mix(p.sub, p.ink, t)),
+    };
+    ui.painter().rect_filled(rect, 8, fill);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
+    r
 }
 
-impl Btn {
-    pub fn new(kind: Kind) -> Self {
-        Btn {
-            kind,
-            enabled: true,
-            min: Vec2::new(0.0, 24.0),
-            radius: 4,
-            sense: Sense::click(),
+/// A choice in a sunken tray; the accent slides to the picked one. `width` is
+/// for the whole tray, or 0 to fit the words. Returns a newly picked index.
+pub fn segmented(ui: &mut Ui, id: &str, options: &[&str], at: usize, width: f32) -> Option<usize> {
+    let p = pal(ui);
+    let texts: Vec<_> = options.iter().map(|o| ui.painter().layout_no_wrap(o.to_string(), theme::medium(12.5), Color32::PLACEHOLDER)).collect();
+    let natural: f32 = texts.iter().map(|g| g.size().x + 24.0).sum();
+    let extra = ((width - 6.0 - natural) / options.len() as f32).max(0.0);
+    let (tray, _) = ui.allocate_exact_size(vec2(natural + extra * options.len() as f32 + 6.0, 32.0), Sense::hover());
+    ui.painter().rect_filled(tray, 10, p.sunken);
+    let mut x = tray.left() + 3.0;
+    let rects: Vec<Rect> = texts
+        .iter()
+        .map(|g| {
+            let r = Rect::from_min_size(pos2(x, tray.top() + 3.0), vec2(g.size().x + 24.0 + extra, tray.height() - 6.0));
+            x = r.right();
+            r
+        })
+        .collect();
+    let id = ui.id().with(id);
+    if let Some(r) = rects.get(at) {
+        let left = ui.ctx().animate_value_with_time(id.with("left"), r.left() - tray.left(), 0.16) + tray.left();
+        let wide = ui.ctx().animate_value_with_time(id.with("wide"), r.width(), 0.16);
+        ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.top()), vec2(wide, r.height())), 7, p.accent);
+    }
+    let mut picked = None;
+    for (i, (g, rect)) in texts.into_iter().zip(rects).enumerate() {
+        let r = ui.interact(rect, id.with(i), Sense::click());
+        let t = hover_t(ui, &r, i != at);
+        let ink = if i == at { Color32::WHITE } else { mix(p.sub, p.ink, t) };
+        ui.painter().galley(rect.center() - g.size() / 2.0, g, ink);
+        if r.clicked() && i != at {
+            picked = Some(i);
         }
     }
-    pub fn enabled(mut self, on: bool) -> Self {
-        self.enabled = on;
-        self
-    }
-    pub fn min(mut self, w: f32, h: f32) -> Self {
-        self.min = Vec2::new(w, h);
-        self
-    }
-    pub fn radius(mut self, r: u8) -> Self {
-        self.radius = r;
-        self
-    }
-    pub fn sense(mut self, s: Sense) -> Self {
-        self.sense = s;
-        self
-    }
+    picked
 }
 
-/// The one button every control is drawn with.
-pub fn button(ui: &mut Ui, text: impl Into<WidgetText>, b: Btn) -> Response {
+/// A word with an accent rule under it when it's the current one.
+pub fn tab(ui: &mut Ui, text: &str, on: bool) -> Response {
     let p = pal(ui);
-    let galley = text.into().into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Button,
-    );
-    let pad = if b.kind == Kind::Inline {
-        Vec2::new(6.0, 4.0)
-    } else {
-        Vec2::new(9.0, 3.0)
-    };
-    let size = (galley.size() + pad * 2.0).max(b.min);
-    let sense = if b.enabled { b.sense } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
-
-    if ui.is_rect_visible(rect) {
-        let hover = hover_t(ui, &resp, b.enabled);
-        let press = ui.ctx().animate_bool_with_time(
-            resp.id.with("press"),
-            b.enabled && resp.is_pointer_button_down_on(),
-            PRESS_FADE,
-        );
-        let (fill, stroke, text) = match (b.kind, b.enabled) {
-            (_, false) => (Color32::TRANSPARENT, Stroke::NONE, p.muted),
-            (Kind::Primary, true) => {
-                let lift = Palette::mix(p.accent, p.ink, 0.12);
-                (
-                    p.accent.lerp_to_gamma(lift, hover * 0.6 + press * 0.4),
-                    Stroke::NONE,
-                    p.on_accent,
-                )
-            }
-            (Kind::Danger, true) => {
-                let red = ui.visuals().error_fg_color;
-                let deep = Palette::mix(red, p.ink, 0.15);
-                (
-                    red.lerp_to_gamma(deep, hover * 0.6 + press * 0.4),
-                    Stroke::NONE,
-                    p.surface,
-                )
-            }
-            (Kind::Outlined, true) => (
-                p.hover()
-                    .gamma_multiply(hover)
-                    .lerp_to_gamma(p.pressed(), press),
-                Stroke::new(1.0, p.hairline.lerp_to_gamma(p.muted, hover * 0.6)),
-                p.ink,
-            ),
-            (Kind::Selected, true) => (
-                p.accent_wash().lerp_to_gamma(p.pressed(), press * 0.5),
-                Stroke::NONE,
-                p.accent,
-            ),
-            (Kind::Inline, true) => (
-                p.hover()
-                    .gamma_multiply(hover * 0.8)
-                    .lerp_to_gamma(p.pressed(), press),
-                Stroke::NONE,
-                p.accent,
-            ),
-            (Kind::Quiet, true) => (
-                p.hover()
-                    .gamma_multiply(hover)
-                    .lerp_to_gamma(p.pressed(), press),
-                Stroke::NONE,
-                p.ink,
-            ),
-        };
-        let painter = ui.painter();
-        painter.rect(rect, b.radius, fill, stroke, StrokeKind::Inside);
-        let pos = rect.center() - galley.size() * 0.5;
-        painter.galley(pos, galley, text);
+    let galley = ui.painter().layout_no_wrap(text.into(), theme::sans(12.5), Color32::PLACEHOLDER);
+    let (rect, r) = ui.allocate_exact_size(vec2(galley.size().x, 24.0), Sense::click());
+    let t = hover_t(ui, &r, !on);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, if on { p.ink } else { mix(p.sub, p.ink, t) });
+    if on {
+        ui.painter().rect_filled(Rect::from_min_max(pos2(rect.left(), rect.bottom() - 1.5), rect.right_bottom()), 1, p.accent);
     }
-    if b.enabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp
+    r
 }
 
-/// The primary action: solid accent.
-pub fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    button(
-        ui,
-        RichText::new(text).family(theme::medium()),
-        Btn::new(Kind::Primary).enabled(enabled).min(0.0, 27.0),
-    )
-}
-
-/// A secondary action: hairline outline.
-pub fn outlined_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
-    button(
-        ui,
-        text,
-        Btn::new(Kind::Outlined).enabled(enabled).min(0.0, 27.0),
-    )
-}
-
-// ── Structure ────────────────────────────────────────────────────────────────
-
-/// The single hairline used wherever a boundary is needed.
 pub fn hairline(ui: &mut Ui) {
     let p = pal(ui);
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), Sense::hover());
-    ui.painter().hline(
-        rect.x_range(),
-        rect.center().y,
-        Stroke::new(1.0, p.hairline),
-    );
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.line));
 }
 
-/// A single-line text field on a hairline frame; the frame warms on focus.
-pub fn field(ui: &mut Ui, value: &mut String, hint: &str, password: bool, width: f32) -> Response {
+/// A one-line text field set into the page, `width` wide in all.
+pub fn field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32) -> Response {
     let p = pal(ui);
-    let id = ui.next_auto_id();
-    let focus = ui.ctx().animate_bool_with_time(
-        id.with("focus"),
-        ui.memory(|m| m.focused())
-            .is_some_and(|f| f == id.with("edit")),
-        HOVER_FADE,
-    );
-    egui::Frame::NONE
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.hairline.lerp_to_gamma(p.accent, focus)))
-        .corner_radius(4)
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(value)
-                    .id(id.with("edit"))
-                    .frame(egui::Frame::NONE)
-                    .password(password)
-                    .hint_text(RichText::new(hint).color(p.muted))
-                    .desired_width(width),
-            )
-        })
-        .inner
-}
-
-/// A square checkbox in the accent colour; the tick fades in.
-pub fn check(ui: &mut Ui, checked: bool) -> Response {
-    let p = pal(ui);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-    let t = ui.ctx().animate_bool_with_time(resp.id, checked, 0.12);
-    let hover = hover_t(ui, &resp, true);
-    let r = egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0));
-    let painter = ui.painter();
-    if hover > 0.0 {
-        painter.circle_filled(rect.center(), 11.0, p.hover().gamma_multiply(hover));
-    }
-    painter.rect(
-        r,
-        4,
-        Color32::TRANSPARENT.lerp_to_gamma(p.accent, t),
-        Stroke::new(1.5, p.muted.lerp_to_gamma(p.accent, t)),
-        StrokeKind::Inside,
-    );
-    if t > 0.0 {
-        // The tick, drawn rather than taken from a font.
-        let c = p.on_accent.gamma_multiply(t);
-        let a = r.left_top() + egui::vec2(3.2, 7.8);
-        let b = r.left_top() + egui::vec2(6.2, 10.8);
-        let d = r.left_top() + egui::vec2(11.8, 4.6);
-        painter.line_segment([a, b], Stroke::new(1.7, c));
-        painter.line_segment([b, d], Stroke::new(1.7, c));
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp
-}
-
-/// A pill switch in the accent colour; the knob slides.
-pub fn switch(ui: &mut Ui, on: &mut bool, enabled: bool) -> Response {
-    let p = pal(ui);
-    let size = egui::vec2(32.0, 18.0);
-    let (rect, mut resp) = ui.allocate_exact_size(
-        size,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    if enabled && resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.16);
-    let track = if !enabled {
-        p.hover()
-    } else {
-        p.background.lerp_to_gamma(p.accent, t)
-    };
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        9,
-        track,
-        Stroke::new(
-            1.0,
-            if enabled {
-                p.hairline.lerp_to_gamma(p.accent, t)
-            } else {
-                p.hairline
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
-    let knob = if enabled {
-        p.muted.lerp_to_gamma(p.on_accent, t)
-    } else {
-        p.muted
-    };
-    painter.circle_filled(egui::pos2(x, rect.center().y), 5.5, knob);
-    if enabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    resp
-}
-
-/// A dialog in the house style: paper surface, hairline, generous margins.
-pub fn modal(id: &str, ctx: &egui::Context) -> egui::Modal {
-    let p = ctx
-        .data(|d| d.get_temp::<Palette>(egui::Id::new("paper-palette")))
-        .unwrap_or_else(|| theme::palette(theme::Skin::Paper, false));
-    egui::Modal::new(egui::Id::new(id)).frame(
-        egui::Frame::NONE
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.hairline))
-            .corner_radius(8)
-            .inner_margin(egui::Margin::same(16)),
+    let id = egui::Id::new(id);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+    let t = ui.ctx().animate_bool_with_time(id.with("focus"), ui.memory(|m| m.has_focus(id)), FADE);
+    ui.painter().rect(rect, 8, p.sunken, Stroke::new(1.0, p.sunken.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    inner.add(
+        egui::TextEdit::singleline(value)
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .font(theme::mono(12.0))
+            .text_color(p.ink)
+            .hint_text(RichText::new(hint).font(theme::sans(12.5)).color(p.faint))
+            .desired_width(f32::INFINITY),
     )
 }
 
+/// Selects everything in a field as it gains focus, so typing replaces it.
+pub fn select_all_on_focus(ui: &Ui, r: &Response, text: &str) {
+    if !r.gained_focus() {
+        return;
+    }
+    if let Some(mut s) = egui::text_edit::TextEditState::load(ui.ctx(), r.id) {
+        use egui::text::{CCursor, CCursorRange};
+        s.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()))));
+        s.store(ui.ctx(), r.id);
+    }
+}
+
+pub fn check(ui: &mut Ui, checked: bool) -> Response {
+    let p = pal(ui);
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    let t = ui.ctx().animate_bool_with_time(r.id, checked, FADE);
+    let hover = hover_t(ui, &r, true);
+    let b = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+    let off = mix(p.track, p.faint, hover * 0.6);
+    ui.painter().rect(b, 4, Color32::TRANSPARENT.lerp_to_gamma(p.accent, t), Stroke::new(1.5, off.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
+    tick(ui.painter(), b.center(), Color32::WHITE.gamma_multiply(t));
+    r
+}
+
+/// A tick, drawn rather than taken from a font.
+pub fn tick(painter: &Painter, c: Pos2, color: Color32) {
+    painter.add(egui::Shape::line(vec![c + vec2(-3.8, 0.2), c + vec2(-1.2, 2.8), c + vec2(3.9, -3.0)], Stroke::new(1.6, color)));
+}
+
+/// A pill switch; the knob slides.
+pub fn switch(ui: &mut Ui, on: bool) -> Response {
+    let p = pal(ui);
+    let (rect, r) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
+    let t = ui.ctx().animate_bool_with_time(r.id, on, 0.16);
+    hover_t(ui, &r, true);
+    ui.painter().rect_filled(rect, 10, p.track.lerp_to_gamma(p.accent, t));
+    let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
+    let off = if p.dark { p.faint } else { Color32::WHITE };
+    ui.painter().circle_filled(pos2(x, rect.center().y), 7.0, off.lerp_to_gamma(Color32::WHITE, t));
+    r
+}
+
+/// A small dialog, for questions only.
+pub fn modal(id: &str, ctx: &egui::Context) -> egui::Modal {
+    let p = pal_ctx(ctx);
+    egui::Modal::new(egui::Id::new(id))
+        .frame(egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(12).inner_margin(egui::Margin::same(18)))
+}

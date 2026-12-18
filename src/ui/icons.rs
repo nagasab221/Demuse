@@ -2,7 +2,7 @@
 
 use super::theme::Palette;
 use super::widgets as w;
-use eframe::egui::{self, pos2, vec2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
+use eframe::egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -14,6 +14,8 @@ pub enum Icon {
     Folder,
     Close,
     Gear,
+    Download,
+    Relay,
 }
 
 /// Draws `icon` about 12 points wide around `c`.
@@ -50,12 +52,28 @@ pub fn paint(p: &Painter, c: Pos2, icon: Icon, color: Color32) {
             line(&[(-3.8, 3.8), (3.8, -3.8)]);
         }
         Icon::Gear => {
-            p.circle_stroke(c, 3.9, s);
             for i in 0..8 {
                 let d = vec2((i as f32 * TAU / 8.0).cos(), (i as f32 * TAU / 8.0).sin());
-                p.line_segment([c + d * 4.3, c + d * 6.2], Stroke::new(2.0, color));
+                p.line_segment([c + d * 4.0, c + d * 7.4], Stroke::new(2.6, color));
             }
-            p.circle_filled(c, 1.3, color);
+            p.circle_stroke(c, 3.8, Stroke::new(2.6, color));
+        }
+        Icon::Download => {
+            let s = Stroke::new(1.8, color);
+            p.line_segment([c + vec2(0.0, -7.0), c + vec2(0.0, 2.4)], s);
+            p.add(Shape::line(vec![c + vec2(-4.0, -1.4), c + vec2(0.0, 2.6), c + vec2(4.0, -1.4)], s));
+            p.add(Shape::line(vec![c + vec2(-7.0, 3.0), c + vec2(-7.0, 6.6), c + vec2(7.0, 6.6), c + vec2(7.0, 3.0)], s));
+        }
+        // Here to there by way of somewhere else.
+        Icon::Relay => {
+            let s = Stroke::new(1.8, color);
+            let (a, b, top) = (c + vec2(-5.6, 4.6), c + vec2(5.6, 4.6), c + vec2(0.0, -5.0));
+            let part = |a: Pos2, b: Pos2| [a + (b - a) * 0.28, a + (b - a) * 0.72];
+            p.line_segment(part(a, top), s);
+            p.line_segment(part(top, b), s);
+            for at in [a, b, top] {
+                p.circle_stroke(at, 2.3, s);
+            }
         }
     }
 }
@@ -65,11 +83,8 @@ pub fn button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
     let p: Palette = w::pal(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
     let t = w::hover_t(ui, &resp, true);
-    ui.painter().rect_filled(rect, 4, p.hover().gamma_multiply(t));
-    paint(ui.painter(), rect.center(), icon, p.muted.lerp_to_gamma(p.ink, t));
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    ui.painter().rect_filled(rect, 6, p.track.gamma_multiply(t));
+    paint(ui.painter(), rect.center(), icon, p.sub.lerp_to_gamma(p.ink, t));
     resp.on_hover_text(tip)
 }
 
