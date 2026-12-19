@@ -182,7 +182,7 @@ impl App {
             if r.clicked() {
                 self.page = Page::Proxies;
             }
-            let (done, size, _) = totals(&v.rows);
+            let (done, size) = v.current().map_or((0, 0), |o| (o.done, o.size));
             if size > 0 && self.page != Page::Downloads {
                 let s = if done == size { format!("{} downloaded", fmt::size(size)) } else { format!("{} of {}", fmt::size(done), fmt::size(size)) };
                 ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, s, theme::mono(11.0), p.faint);
@@ -229,7 +229,7 @@ impl App {
         let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(Layout::left_to_right(Align::Center)));
         self.limiter(&mut slot, p, v);
 
-        let (done, size, _) = totals(&v.rows);
+        let (done, size) = v.current().map_or((0, 0), |o| (o.done, o.size));
         let average = average(&v.history[v.history.len().saturating_sub(60)..]);
         let mut x = rect.left() + 274.0;
         if done < size && average > 2048.0 && !v.settings.paused {
@@ -249,23 +249,21 @@ impl App {
         }
     }
 
-    /// How far all downloads together are, and what happens after them.
+    /// How far the current download is, and what comes after it. Every link
+    /// starts this from nothing.
     fn overall(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
-        let (done, size, n) = totals(&v.rows);
-        if size == 0 {
-            return;
-        }
+        let Some(op) = v.current().filter(|o| o.size > 0) else { return };
+        let (done, size, files) = (op.done, op.size, op.left);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
         let y = rect.top() + 8.0;
         let part = done as f64 / size as f64;
-        // Rounded down, so it only says 100% when that's true.
-        let percent = if done == size { "100%".into() } else { format!("{:.1}%", (part * 1000.0).floor() / 10.0) };
+        let percent = percent(done, size);
         let name = ui.painter().text(pos2(rect.left(), y), Align2::LEFT_CENTER, percent, theme::semibold(13.0), p.ink);
         let small = || theme::mono(11.0);
         ui.painter().text(pos2(name.right() + 9.0, y), Align2::LEFT_CENTER, format!("{} of {}", fmt::size(done), fmt::size(size)), small(), p.sub);
-        let files: usize = n.iter().filter(|(s, _)| !matches!(s, Status::Done | Status::Failed)).map(|(_, c)| c).sum();
         let left = match files {
-            0 => "All finished".into(),
+            0 if op.failed > 0 => format!("{} failed", op.failed),
+            0 => "Finished".into(),
             1 => format!("{} left · 1 file", fmt::size(size - done)),
             _ => format!("{} left · {files} files", fmt::size(size - done)),
         };
@@ -274,7 +272,12 @@ impl App {
             self.after(ui, v, pos2(right - 9.0, y));
             right -= 25.0;
         }
-        let left = left + match v.power {
+        let more = v.ops.iter().filter(|o| o.left > 0 && o.id != op.id).count();
+        let left = match more {
+            0 => left,
+            1 => format!("{left}, then 1 more download"),
+            _ => format!("{left}, then {more} more downloads"),
+        } + match v.power {
             Some(Power::Sleep) => ", then sleep",
             Some(Power::ShutDown) => ", then shut down",
             None => "",
@@ -282,7 +285,7 @@ impl App {
         ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, left, small(), p.sub);
         let bar = Rect::from_min_max(pos2(rect.left(), rect.top() + 19.0), pos2(rect.right(), rect.top() + 25.0));
         ui.painter().rect_filled(bar, 3, p.track);
-        let part = ui.ctx().animate_value_with_time(egui::Id::new("overall"), part as f32, 0.25);
+        let part = ui.ctx().animate_value_with_time(egui::Id::new(("overall", op.id)), part as f32, 0.25);
         if part > 0.0 {
             let end = bar.left() + (bar.width() * part.min(1.0)).max(bar.height());
             ui.painter().rect_filled(bar.with_max_x(end), 3, if v.settings.paused { p.faint } else { p.accent });
@@ -523,4 +526,9 @@ impl App {
         let busy = v.route != RouteView::Idle || v.finder.running || self.picker.is_some() || v.rows.iter().any(|r| r.status == Status::Checking);
         ctx.request_repaint_after(Duration::from_millis(if busy { 250 } else { 1000 }));
     }
+}
+
+/// Rounded down, so it only says 100% when that's true.
+fn percent(done: u64, size: u64) -> String {
+    if done >= size { "100%".into() } else { format!("{:.1}%", (done as f64 / size as f64 * 1000.0).floor() / 10.0) }
 }

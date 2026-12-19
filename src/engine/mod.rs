@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
-use store::{safe_name, Entry, ProxyMode, Settings, Status, Store};
+use store::{safe_name, Entry, Op, ProxyMode, Settings, Status, Store};
 
 const TICK: Duration = Duration::from_millis(200);
 /// Look again at least this often, in case the IP address changed.
@@ -132,6 +132,9 @@ struct Inner {
     settings: Settings,
     items: Vec<Item>,
     next_id: u64,
+    /// What the files are grouped into: one download for each link added.
+    ops: Vec<Op>,
+    next_op: u64,
     pool: Pool,
     direct: Direct,
     finder: Finder,
@@ -167,6 +170,12 @@ struct Inner {
 }
 
 impl Inner {
+    /// Forgets downloads whose files have all been taken off the list.
+    fn drop_empty(&mut self) {
+        let used: HashSet<u64> = self.items.iter().map(|i| i.e.op).collect();
+        self.ops.retain(|o| used.contains(&o.id));
+    }
+
     /// A proxy forged MEGA's certificate. Nothing leaked, as the connection
     /// ended there, but that machine is never used again.
     fn distrust(&mut self, a: &ProxyAddr) {
@@ -201,6 +210,8 @@ type Act = Box<dyn Fn(Power) -> Result<(), String> + Send>;
 #[derive(Clone, PartialEq, Debug)]
 pub struct Row {
     pub id: u64,
+    /// The download it's part of.
+    pub op: u64,
     pub name: String,
     pub folder: PathBuf,
     pub target: PathBuf,
@@ -213,6 +224,73 @@ pub struct Row {
     pub high: bool,
     /// When it was last changed, in Unix time; 0 if unknown.
     pub time: u64,
+}
+
+/// A download: the files added from one link.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct OpRow {
+    pub id: u64,
+    pub title: String,
+    pub files: usize,
+    pub finished: usize,
+    pub failed: usize,
+    /// Files still to come, paused ones included.
+    pub left: usize,
+    /// Bytes, counted like [`totals`] does.
+    pub done: u64,
+    pub size: u64,
+    active: bool,
+    /// Something in it goes first.
+    rush: bool,
+    queued: bool,
+    /// The place of the first file that's still to come.
+    first: usize,
+}
+
+impl OpRow {
+    pub fn complete(&self) -> bool {
+        self.finished == self.files
+    }
+}
+
+/// The downloads these files make up. Those with something to do come first,
+/// in the order they'll run, then the others, the latest first.
+pub fn op_rows(rows: &[Row], ops: &[Op]) -> Vec<OpRow> {
+    let mut at = HashMap::new();
+    let mut v: Vec<OpRow> = vec![];
+    for (n, r) in rows.iter().enumerate() {
+        let i = *at.entry(r.op).or_insert_with(|| {
+            let title = ops.iter().find(|o| o.id == r.op).map_or_else(|| r.name.clone(), |o| o.title.clone());
+            v.push(OpRow { id: r.op, title, ..Default::default() });
+            v.len() - 1
+        });
+        let o = &mut v[i];
+        o.files += 1;
+        match r.status {
+            Status::Done => o.finished += 1,
+            Status::Failed => {
+                o.failed += 1;
+                continue;
+            }
+            s => {
+                if o.left == 0 {
+                    o.first = n;
+                }
+                o.left += 1;
+                o.active |= matches!(s, Status::Active | Status::Checking);
+                o.rush |= s == Status::Active && r.high;
+                o.queued |= s == Status::Queued;
+            }
+        }
+        o.done += if r.status == Status::Checking { r.size } else { r.done };
+        o.size += r.size;
+    }
+    v.sort_by_key(|o| match (o.left, o.failed) {
+        (1.., _) => (0, o.first as u64),
+        (0, 1..) => (1, u64::MAX - o.id),
+        _ => (2, u64::MAX - o.id),
+    });
+    v
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -241,6 +319,7 @@ pub struct ProxyRow {
 #[derive(Clone, Debug)]
 pub struct View {
     pub rows: Vec<Row>,
+    pub ops: Vec<OpRow>,
     pub settings: Settings,
     pub speed: f64,
     pub history: Vec<f32>,
@@ -252,6 +331,18 @@ pub struct View {
     pub power: Option<Power>,
     /// Seconds until `power` happens, once everything has finished.
     pub power_in: Option<u64>,
+}
+
+impl View {
+    /// The download that's running, or else the next, or else the last one.
+    pub fn current(&self) -> Option<&OpRow> {
+        let first = |f: fn(&OpRow) -> bool| self.ops.iter().find(|o| f(o));
+        first(|o| o.rush)
+            .or_else(|| first(|o| o.active))
+            .or_else(|| first(|o| o.queued))
+            .or_else(|| first(|o| o.left > 0))
+            .or_else(|| self.ops.iter().max_by_key(|o| o.id))
+    }
 }
 
 /// The little that the tray icon tells.
@@ -280,7 +371,14 @@ impl Engine {
         scan::raise_file_limit();
         let mut settings: Settings = store.load("settings.json").unwrap_or_default();
         tweak(&mut settings);
-        let entries: Vec<Entry> = store.load("queue.json").unwrap_or_default();
+        let mut entries: Vec<Entry> = store.load("queue.json").unwrap_or_default();
+        let mut ops: Vec<Op> = store.load("ops.json").unwrap_or_default();
+        let old = store.read("queue.json");
+        let converted = store::sort_out(&mut entries, &mut ops, &settings.dest);
+        if converted {
+            // Kept, in case the new list turns out wrong.
+            let _ = store.write("queue-old.json", &old.unwrap_or_default());
+        }
         let mut pool = Pool::default();
         if let Some(d) = store.read("proxies.json") {
             pool.load(&d, Instant::now());
@@ -299,6 +397,8 @@ impl Engine {
             limiter: Limiter::new(settings.limit),
             inner: Mutex::new(Inner {
                 next_id: items.iter().map(|i| i.e.id).max().unwrap_or(0) + 1,
+                next_op: ops.iter().map(|o| o.id).max().unwrap_or(0) + 1,
+                ops,
                 settings,
                 items,
                 pool,
@@ -321,7 +421,7 @@ impl Engine {
                 samples: VecDeque::new(),
                 history: VecDeque::new(),
                 speed: 0.0,
-                save_queue: false,
+                save_queue: converted,
                 save_settings: false,
                 notice: None,
             }),
@@ -361,10 +461,16 @@ impl Engine {
 
     // ── Commands ─────────────────────────────────────────────────────────────
 
-    /// Queues files from a link; returns how many were new.
+    /// Queues files from a link as a download of their own, or with the rest
+    /// of that link while it's unfinished. Returns how many were new.
     pub fn add(&self, listing: &Listing, files: &[RemoteFile], dest: &Path) -> usize {
         let mut g = self.lock();
         let mut added = 0;
+        let share = listing.files.iter().chain(files).find_map(|f| f.folder.clone());
+        let open: HashSet<u64> = g.items.iter().filter(|i| i.e.status != Status::Done).map(|i| i.e.op).collect();
+        let same = |o: &&Op| share.is_some() && o.share == share && safe_name(&o.title) == safe_name(&listing.title) && open.contains(&o.id);
+        let joined = g.ops.iter().find(same).map(|o| o.id);
+        let op = joined.unwrap_or(g.next_op);
         let mut taken: HashSet<PathBuf> = g.items.iter().filter(|i| i.e.status != Status::Done).map(|i| i.e.part.clone()).collect();
         for f in files {
             if g.items.iter().any(|i| i.e.handle == f.handle && i.e.status != Status::Done) {
@@ -384,6 +490,7 @@ impl Engine {
             g.items.push(Item {
                 e: Entry {
                     id,
+                    op,
                     target: done.join(&name),
                     name,
                     size: f.size,
@@ -403,7 +510,13 @@ impl Engine {
             });
             added += 1;
         }
-        g.save_queue |= added > 0;
+        if added > 0 {
+            if joined.is_none() {
+                g.next_op += 1;
+                g.ops.push(Op { id: op, title: listing.title.clone(), share });
+            }
+            g.save_queue = true;
+        }
         added
     }
 
@@ -473,6 +586,7 @@ impl Engine {
             let mut g = self.lock();
             let (mut gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut g.items).into_iter().partition(|i| ids.contains(&i.e.id));
             g.items = rest;
+            g.drop_empty();
             for it in &mut gone {
                 stop_run(it);
                 if it.e.status != Status::Done {
@@ -495,9 +609,13 @@ impl Engine {
         });
     }
 
+    /// Takes finished downloads off the list. One with files still to come
+    /// keeps them all, or it would look less far along than it is.
     pub fn clear_done(&self) {
         let mut g = self.lock();
-        g.items.retain(|i| i.e.status != Status::Done);
+        let open: HashSet<u64> = g.items.iter().filter(|i| i.e.status != Status::Done).map(|i| i.e.op).collect();
+        g.items.retain(|i| open.contains(&i.e.op));
+        g.drop_empty();
         g.save_queue = true;
     }
 
@@ -597,6 +715,7 @@ impl Engine {
             .iter()
             .map(|i| Row {
                 id: i.e.id,
+                op: i.e.op,
                 name: i.e.name.clone(),
                 folder: i.e.part.parent().unwrap_or(Path::new("")).into(),
                 target: i.e.target.clone(),
@@ -643,6 +762,7 @@ impl Engine {
             rank(a.state).cmp(&rank(b.state)).then(b.bytes.cmp(&a.bytes)).then(a.wait.cmp(&b.wait)).then(a.addr.cmp(&b.addr))
         });
         View {
+            ops: op_rows(&rows, &g.ops),
             rows,
             settings: g.settings.clone(),
             speed: g.speed,
@@ -1043,7 +1163,7 @@ impl Engine {
                 }
             }
         }
-        let (queue, settings, proxies) = {
+        let (ops, queue, settings, proxies) = {
             let mut g = self.lock();
             g.closing.retain(|t| !closing.iter().any(|c| Arc::ptr_eq(c, t)));
             for it in &mut g.items {
@@ -1054,11 +1174,12 @@ impl Engine {
             let active = g.items.iter().any(|i| i.e.status == Status::Active);
             let queue = (std::mem::take(&mut g.save_queue) || active || last)
                 .then(|| serde_json::to_vec(&g.items.iter().map(|i| &i.e).collect::<Vec<_>>()).unwrap_or_default());
+            let ops = queue.is_some().then(|| serde_json::to_vec(&g.ops).unwrap_or_default());
             let settings = std::mem::take(&mut g.save_settings).then(|| serde_json::to_vec_pretty(&g.settings).unwrap_or_default());
             let proxies = (active || last).then(|| g.pool.save(Instant::now()));
-            (queue, settings, proxies)
+            (ops, queue, settings, proxies)
         };
-        for (name, data) in [("queue.json", queue), ("settings.json", settings), ("proxies.json", proxies)] {
+        for (name, data) in [("ops.json", ops), ("queue.json", queue), ("settings.json", settings), ("proxies.json", proxies)] {
             let Some(d) = data else { continue };
             if self.store.read(name).as_deref() == Some(&d[..]) {
                 continue;

@@ -1,13 +1,14 @@
 //! The file list.
 
 use super::*;
-use crate::engine::Row;
+use crate::engine::{OpRow, Row};
 use crate::order::{Order, SortBy};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 const ROW: f32 = 34.0;
+const INDENT: f32 = 15.0;
 
 /// What the list keeps between frames.
 #[derive(Default)]
@@ -15,7 +16,9 @@ pub struct List {
     selected: HashSet<u64>,
     /// Where a Shift+click's range starts.
     anchor: Option<u64>,
-    folded: HashSet<PathBuf>,
+    folded: HashSet<(u64, PathBuf)>,
+    /// Downloads opened or closed by hand; the others are open until complete.
+    opened: HashMap<u64, bool>,
     search: Option<String>,
     /// An open right-click menu: on the selected files, or on the list.
     menu: Option<egui::Pos2>,
@@ -35,15 +38,19 @@ struct Folder {
 }
 
 enum Line<'a> {
-    Folder(&'a Path),
-    File(&'a Row),
+    Op(&'a OpRow),
+    Folder(u64, &'a Path),
+    /// A file, and how far it's indented; a link to one file has no heading.
+    File(&'a Row, f32),
 }
 
 /// What was clicked: files, by a plain or a right click.
 enum Hit {
     Click(u64),
     Menu(Vec<u64>, egui::Pos2),
-    Fold(PathBuf),
+    Fold(u64, PathBuf),
+    /// Open or close a download.
+    Show(u64, bool),
 }
 
 /// What rows need to know about the whole list.
@@ -101,26 +108,44 @@ impl App {
         w::hairline(ui);
 
         let group = v.settings.order.group;
-        let mut folders: HashMap<&Path, Folder> = HashMap::new();
+        let mut folders: HashMap<(u64, &Path), Folder> = HashMap::new();
         if group {
             for r in &v.rows {
-                let f = folders.entry(&r.folder).or_default();
+                let f = folders.entry((r.op, &r.folder)).or_default();
                 f.files += 1;
                 f.ended += (r.status == Status::Done) as usize;
                 f.size += r.size;
                 f.done += if r.status == Status::Checking { r.size } else { r.done };
             }
         }
+        // A download's only folder needs no heading of its own.
+        let mut several: HashMap<u64, usize> = HashMap::new();
+        folders.keys().for_each(|(op, _)| *several.entry(*op).or_default() += 1);
+        let ops: HashMap<u64, &OpRow> = v.ops.iter().map(|o| (o.id, o)).collect();
         let mut lines: Vec<Line> = Vec::with_capacity(shown.len());
-        let mut last = None;
+        let (mut in_op, mut in_folder, mut open) = (None, None, true);
         for r in &shown {
-            if group && last != Some(&r.folder) {
-                lines.push(Line::Folder(&r.folder));
-                last = Some(&r.folder);
+            let Some(op) = ops.get(&r.op) else { continue };
+            if op.files == 1 && r.name == op.title {
+                lines.push(Line::File(r, 0.0));
+                continue;
             }
-            // While searching, folded folders show what they have all the same.
-            if !group || !find.is_empty() || !self.list.folded.contains(&r.folder) {
-                lines.push(Line::File(r));
+            if in_op != Some(r.op) {
+                lines.push(Line::Op(op));
+                // While searching, what's folded shows what it has all the same.
+                open = !find.is_empty() || self.is_open(op);
+                (in_op, in_folder) = (Some(r.op), None);
+            }
+            if !open {
+                continue;
+            }
+            let sub = several.get(&r.op).is_some_and(|n| *n > 1);
+            if sub && in_folder != Some(&r.folder) {
+                lines.push(Line::Folder(r.op, &r.folder));
+                in_folder = Some(&r.folder);
+            }
+            if !sub || !find.is_empty() || !self.list.folded.contains(&(r.op, r.folder.clone())) {
+                lines.push(Line::File(r, if sub { 2.0 * INDENT } else { INDENT }));
             }
         }
         let look = Look {
@@ -136,8 +161,9 @@ impl App {
         egui::ScrollArea::vertical().id_salt("files").auto_shrink(false).show_rows(ui, ROW, lines.len(), |ui, range| {
             for l in &lines[range] {
                 let h = match l {
-                    Line::File(r) => self.row(ui, p, v, r, &look),
-                    Line::Folder(f) => self.folder_row(ui, p, v, f, &folders[f], &shown),
+                    Line::Op(o) => self.op_row(ui, p, o, &shown, !find.is_empty()),
+                    Line::File(r, indent) => self.row(ui, p, v, r, &look, *indent),
+                    Line::Folder(op, f) => self.folder_row(ui, p, v, (*op, f), &folders[&(*op, *f)], &shown),
                 };
                 hit = hit.take().or(h);
             }
@@ -153,10 +179,14 @@ impl App {
                 }
                 self.list.menu = Some(at);
             }
-            Some(Hit::Fold(f)) => {
+            Some(Hit::Fold(op, f)) => {
+                let f = (op, f);
                 if !self.list.folded.remove(&f) {
                     self.list.folded.insert(f);
                 }
+            }
+            Some(Hit::Show(op, open)) => {
+                self.list.opened.insert(op, open);
             }
             None => {}
         }
@@ -165,22 +195,30 @@ impl App {
         self.list.menu = at;
     }
 
-    /// Sorts the rows, but only when something about their order has changed.
+    fn is_open(&self, o: &OpRow) -> bool {
+        self.list.opened.get(&o.id).copied().unwrap_or(!o.complete())
+    }
+
+    /// Sorts the rows within their downloads, but only when something about
+    /// their order has changed.
     fn arrange(&mut self, v: &View) {
         let mut h = DefaultHasher::new();
         v.settings.order.hash(&mut h);
         v.rows.iter().for_each(|r| (r.id, r.time).hash(&mut h));
+        v.ops.iter().for_each(|o| o.id.hash(&mut h));
         let from = h.finish();
         if from != self.list.from || self.list.sorted.len() != v.rows.len() {
             let names: Vec<String> = if v.settings.order.group { v.rows.iter().map(|r| folder_name(v, &r.folder)).collect() } else { vec![] };
             let about = |i: usize| (v.rows[i].name.as_str(), v.rows[i].size, v.rows[i].time);
             self.list.sorted = v.settings.order.arrange(v.rows.len(), about, |i| &names[i]);
+            let place: HashMap<u64, usize> = v.ops.iter().enumerate().map(|(n, o)| (o.id, n)).collect();
+            self.list.sorted.sort_by_key(|i| place.get(&v.rows[*i].op));
             self.list.from = from;
         }
     }
 
     fn select(&mut self, keys: egui::Modifiers, id: u64, lines: &[Line]) {
-        let files = || lines.iter().filter_map(|l| if let Line::File(r) = l { Some(r.id) } else { None });
+        let files = || lines.iter().filter_map(|l| if let Line::File(r, _) = l { Some(r.id) } else { None });
         let place = |id: u64| files().position(|i| i == id);
         let sel = &mut self.list.selected;
         match self.list.anchor.and_then(place).zip(place(id)) {
@@ -260,12 +298,12 @@ impl App {
             }
             ui.add_space(4.0);
             // Also in the menu, for when there's no room here.
-            let (failed, done) = (count(Filter::Failed), count(Filter::Done));
+            let (failed, done) = (count(Filter::Failed), v.ops.iter().filter(|o| o.complete()).count());
             if failed > 0 && self.filter != Filter::Done && ui.available_width() > 80.0 {
                 if w::button(ui, "Retry failed", Kind::Quiet, true).clicked() {
                     self.eng.retry_failed();
                 }
-            } else if done > 0 && ui.available_width() > 90.0 && w::button(ui, "Clear finished", Kind::Quiet, true).on_hover_text("Takes them off this list; the files stay").clicked() {
+            } else if done > 0 && ui.available_width() > 90.0 && w::button(ui, "Clear finished", Kind::Quiet, true).on_hover_text("Takes finished downloads off this list; the files stay").clicked() {
                 self.eng.clear_done();
             }
         });
@@ -276,13 +314,14 @@ impl App {
             self.eng.set(|s| s.order = o);
         }
         let has = |s: Status| v.rows.iter().any(|r| r.status == s);
-        if has(Status::Failed) || has(Status::Done) {
+        let finished = v.ops.iter().any(|o| o.complete());
+        if has(Status::Failed) || finished {
             w::menu_line(ui);
         }
         if has(Status::Failed) && w::menu_item(ui, "Retry failed", Mark::None) {
             self.eng.retry_failed();
         }
-        if has(Status::Done) && w::menu_item(ui, "Clear finished", Mark::None) {
+        if finished && w::menu_item(ui, "Clear finished", Mark::None) {
             self.eng.clear_done();
         }
     }
@@ -388,13 +427,60 @@ impl App {
         }
     }
 
-    fn folder_row(&mut self, ui: &mut Ui, p: &Palette, v: &View, path: &Path, f: &Folder, shown: &[&Row]) -> Option<Hit> {
+    /// A download's heading: what it's called and how far it is.
+    fn op_row(&mut self, ui: &mut Ui, p: &Palette, o: &OpRow, shown: &[&Row], searching: bool) -> Option<Hit> {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-        let resp = ui.interact(rect, egui::Id::new(("folder", path)), Sense::click());
+        let resp = ui.interact(rect, egui::Id::new(("op", o.id)), Sense::click());
+        let t = w::hover_t(ui, &resp, true);
+        ui.painter().rect_filled(rect, 0, p.sunken.lerp_to_gamma(p.pill, t * 0.6));
+        let files = || shown.iter().filter(|r| r.op == o.id).map(|r| r.id);
+        if !self.list.selected.is_empty() && files().all(|i| self.list.selected.contains(&i)) {
+            ui.painter().rect_filled(rect, 0, p.accent.gamma_multiply(0.18));
+        }
+        let mid = rect.center().y - 1.0;
+        let open = self.is_open(o);
+        icons::paint(ui.painter(), pos2(rect.left() + 9.0, mid), if open || searching { Icon::Down } else { Icon::Right }, p.sub);
+        let count = |n: usize| if n == 1 { "1 file".into() } else { format!("{n} files") };
+        let mut right = rect.right() - 8.0;
+        let end = if o.complete() { "Done".into() } else { percent(o.done, o.size) };
+        ui.painter().text(pos2(right, mid), Align2::RIGHT_CENTER, end, theme::medium(12.0), if o.complete() { p.sub } else { p.ink });
+        right -= 48.0;
+        let note = if o.complete() {
+            format!("{}   {}", count(o.files), fmt::size(o.size))
+        } else {
+            format!("{} of {}   {} / {}", o.finished, count(o.files), fmt::size(o.done), fmt::size(o.size))
+        };
+        let mut left = ui.painter().text(pos2(right, mid), Align2::RIGHT_CENTER, note, theme::mono(11.0), p.sub).left();
+        if o.failed > 0 {
+            left = ui.painter().text(pos2(left - 12.0, mid), Align2::RIGHT_CENTER, format!("{} failed", o.failed), theme::mono(11.0), p.danger).left();
+        }
+        let x = rect.left() + 21.0;
+        let mut job = egui::text::LayoutJob::simple_singleline(o.title.clone(), theme::semibold(13.0), p.ink);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((left - 14.0 - x).max(30.0));
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(pos2(x, mid - g.size().y / 2.0), g, p.ink);
+        let line = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.right_bottom());
+        if o.complete() {
+            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
+        } else {
+            let part = if o.size == 0 { 0.0 } else { (o.done as f64 / o.size as f64) as f32 };
+            ui.painter().rect_filled(line, 1, p.track);
+            ui.painter().rect_filled(line.with_max_x(line.left() + line.width() * part.min(1.0)), 1, if o.left > 0 { p.accent } else { p.faint });
+        }
+        if resp.secondary_clicked() {
+            return Some(Hit::Menu(files().collect(), resp.interact_pointer_pos()?));
+        }
+        resp.clicked().then_some(Hit::Show(o.id, !open))
+    }
+
+    fn folder_row(&mut self, ui: &mut Ui, p: &Palette, v: &View, (op, path): (u64, &Path), f: &Folder, shown: &[&Row]) -> Option<Hit> {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        let rect = rect.with_min_x(rect.left() + INDENT);
+        let resp = ui.interact(rect, egui::Id::new(("folder", op, path)), Sense::click());
         let t = w::hover_t(ui, &resp, true);
         ui.painter().rect_filled(rect, 0, p.sunken.lerp_to_gamma(p.pill, t * 0.6));
         let mid = rect.center().y - 1.0;
-        let folded = self.list.folded.contains(path);
+        let folded = self.list.folded.contains(&(op, path.into()));
         icons::paint(ui.painter(), pos2(rect.left() + 9.0, mid), if folded { Icon::Right } else { Icon::Down }, p.sub);
         let note = format!("{} of {} files   {} / {}", f.ended, f.files, fmt::size(f.done), fmt::size(f.size));
         let note = ui.painter().text(pos2(rect.right() - 8.0, mid), Align2::RIGHT_CENTER, note, theme::mono(11.0), p.sub);
@@ -408,14 +494,18 @@ impl App {
         ui.painter().rect_filled(line, 1, p.track);
         ui.painter().rect_filled(line.with_max_x(line.left() + line.width() * part.min(1.0)), 1, if f.ended == f.files { p.faint } else { p.accent });
         if resp.secondary_clicked() {
-            let ids = shown.iter().filter(|r| r.folder == path).map(|r| r.id).collect();
+            let ids = shown.iter().filter(|r| r.op == op && r.folder == path).map(|r| r.id).collect();
             return Some(Hit::Menu(ids, resp.interact_pointer_pos()?));
         }
-        resp.clicked().then(|| Hit::Fold(path.into()))
+        resp.clicked().then(|| Hit::Fold(op, path.into()))
     }
 
-    fn row(&mut self, ui: &mut Ui, p: &Palette, v: &View, r: &Row, look: &Look) -> Option<Hit> {
+    fn row(&mut self, ui: &mut Ui, p: &Palette, v: &View, r: &Row, look: &Look, indent: f32) -> Option<Hit> {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        let rect = rect.with_min_x(rect.left() + indent);
+        if indent == 0.0 {
+            ui.painter().rect_filled(rect, 0, p.sunken); // a download by itself
+        }
         // Known by its file, so a click holds when the list moves under it.
         let resp = ui.interact(rect, egui::Id::new(("file", r.id)), Sense::click());
         let over = resp.hovered() || resp.contains_pointer();
@@ -484,13 +574,14 @@ impl App {
             }
         };
 
-        let mut x = rect.left() + 6.0;
+        // In line with the headings' names.
+        let mut x = rect.left() + if indent == 0.0 { 21.0 } else { 6.0 };
         if r.high && !matches!(r.status, Status::Done | Status::Checking) {
             icons::paint(&painter, pos2(x + 4.5, mid), Icon::High, p.accent);
             x += 16.0;
         }
         let calm = matches!(r.status, Status::Queued | Status::Paused);
-        let mut job = egui::text::LayoutJob::simple_singleline(r.name.clone(), theme::sans(13.0), if calm { p.ink.gamma_multiply(0.75) } else { p.ink });
+        let mut job = egui::text::LayoutJob::simple_singleline(r.name.clone(), if indent == 0.0 { theme::semibold(13.0) } else { theme::sans(13.0) }, if calm { p.ink.gamma_multiply(0.75) } else { p.ink });
         job.wrap = egui::text::TextWrapping::truncate_at_width((name_end - 14.0 - x).max(30.0));
         let g = painter.layout_job(job);
         let cut = g.elided;

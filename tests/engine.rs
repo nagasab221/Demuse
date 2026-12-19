@@ -300,6 +300,58 @@ fn downloads_a_folder() {
 }
 
 #[test]
+fn every_link_is_its_own_download() {
+    let m = Mega::start(vec![
+        ("aaaaaaaa", remote("a.bin", data(2_000_000, 1), 1)), ("bbbbbbbb", remote("b.bin", data(3_000_000, 2), 2)), ("cccccccc", remote("c.bin", data(1_000_000, 3), 3)),
+    ], vec![ip(i64::MAX, 0, 2_000_000)]);
+    let b = Bench::new("ops");
+    let l = list(&m);
+    let file = |h: &str| l.files.iter().find(|f| f.handle == h).unwrap().clone();
+    let other = Listing { title: "Other".into(), is_folder: true, files: vec![file("bbbbbbbb")] };
+    let e = b.engine(&m, |s| s.max_files = 1);
+    e.add(&l, &[file("aaaaaaaa")], &b.out());
+    let v = wait(&e, 10, "the first link", all_done);
+    let o = v.current().unwrap();
+    assert_eq!((o.title.as_str(), o.done, o.size, v.ops.len()), ("Test share", 2_000_000, 2_000_000, 1), "the last one stays in sight");
+
+    e.add(&other, &other.files, &b.out());
+    let v = e.view();
+    let o = v.current().unwrap();
+    assert_eq!((o.title.as_str(), o.size, v.ops.len()), ("Other", 3_000_000, 2));
+    assert!(o.done < 1_000_000, "starts from nothing: {}", o.done);
+    let other_id = o.id;
+
+    // The first link again: a new one, as that's finished. It waits its turn.
+    e.add(&l, &[file("cccccccc")], &b.out());
+    let v = e.view();
+    assert_eq!((v.ops.len(), v.current().unwrap().id), (3, other_id));
+    let third = v.ops.iter().map(|o| o.id).max().unwrap();
+    // And once more while it's unfinished: no other one.
+    e.add(&l, &[file("aaaaaaaa"), file("cccccccc")], &b.out());
+    let v = e.view();
+    let o = v.ops.iter().find(|o| o.id == third).unwrap();
+    assert_eq!((v.ops.len(), o.files, o.size), (3, 2, 3_000_000));
+
+    // All of that is still so after a restart.
+    e.shutdown();
+    let e = b.engine(&m, |s| s.max_files = 1);
+    let w = e.view();
+    let names = |v: &View| v.ops.iter().map(|o| (o.id, o.title.clone(), o.files)).collect::<Vec<_>>();
+    assert_eq!(names(&w), names(&v));
+
+    let v = wait(&e, 15, "the third link's turn", |v| v.current().unwrap().id == third);
+    assert!(v.ops.iter().find(|o| o.id == other_id).unwrap().complete());
+    wait(&e, 15, "half of it", |v| v.ops.iter().any(|o| o.id == third && o.finished == 1));
+    e.clear_done();
+    let v = e.view();
+    assert_eq!((v.ops.len(), v.ops[0].id, v.ops[0].files), (1, third, 2), "an unfinished one keeps its files");
+    wait(&e, 15, "everything", all_done);
+    e.clear_done();
+    assert!(e.view().ops.is_empty() && e.view().current().is_none());
+    e.shutdown();
+}
+
+#[test]
 fn finds_copies_uploaded_separately() {
     use demuse::mega::copies::{self, Clue};
     let (pic, part) = (data(50_000, 20), data(90_000, 21));
@@ -351,9 +403,10 @@ fn switches_to_proxies_and_back() {
 
 #[test]
 fn plain_proxies_help_and_are_not_trusted() {
-    // The own connection brings 1 MB, then nothing more.
+    // The own connection brings 2 MB, then nothing more: enough for each of its
+    // connections to finish a block. Plain proxies are checked against the first.
     let m = Mega::start(vec![("aaaaaaaa", remote("film.mp4", data(6_000_000, 30), 30))],
-        vec![ip(1_000_000, 9999, 0), ip(i64::MAX, 0, 400_000), ip(i64::MAX, 0, 0), ip(i64::MAX, 0, 400_000)]);
+        vec![ip(2_000_000, 9999, 0), ip(i64::MAX, 0, 400_000), ip(i64::MAX, 0, 0), ip(i64::MAX, 0, 400_000)]);
     *m.proxies.lock().unwrap() = [m.plain_proxy(1, 0), m.plain_proxy(2, 1), m.plain_proxy(3, 2)].join("\n");
     let b = Bench::new("plain");
     let l = list(&m);

@@ -3,6 +3,8 @@
 A small, fast MEGA downloader for Linux, written in Rust with egui.
 
 - Paste a file or folder link, tick what you want, download.
+- Every link is a download of its own, with its files under it and its own
+  progress. New ones wait for those before them.
 - **Skip copies**: one tick leaves out files the link holds more than once, even
   when they were renamed and uploaded separately.
 - **Smart proxy**: finds, tests and ranks public proxies by itself, and uses

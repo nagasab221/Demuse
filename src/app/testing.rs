@@ -6,8 +6,8 @@
 //! `DEMUSE_SHOTS`), `close` (like the X), `quit`. `DEMUSE_DEMO=1` fills the list with samples.
 
 use crate::engine::pool::State;
-use crate::engine::store::Status;
-use crate::engine::{ProxyRow, RouteView, Row, View};
+use crate::engine::store::{Op, Status};
+use crate::engine::{op_rows, ProxyRow, RouteView, Row, View};
 use crate::net::{ProxyAddr, Scheme};
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
 use std::time::{Duration, Instant};
@@ -100,17 +100,27 @@ pub fn demo(mut v: View) -> View {
         ("Lecture 04 - Lens.mp4", 875, 310, Status::Paused, 0.0, None),
     ];
     v.rows = sample.iter().enumerate().map(|(i, s)| Row {
-        id: i as u64, name: s.0.into(), folder: v.settings.dest.join("Ophthalmology").join(if i < 3 { "Lectures" } else { "Extras" }), high: i == 1, time: 1_700_000_000 + i as u64 * 4_000_000, target: "/tmp/x".into(), size: s.1 * MB, done: s.2 * MB, status: s.3,
+        id: i as u64, op: 2, name: s.0.into(), folder: v.settings.dest.join("Ophthalmology").join(if i < 3 { "Lectures" } else { "Extras" }), high: i == 1, time: 1_700_000_000 + i as u64 * 4_000_000, target: "/tmp/x".into(), size: s.1 * MB, done: s.2 * MB, status: s.3,
         speed: s.4 * 1024.0, error: s.5.map(String::from), conns: if s.3 == Status::Active { 6 } else { 0 },
     }).collect();
     for i in 5..40u64 {
         let done = i < 12;
         v.rows.push(Row {
-            id: 100 + i, name: format!("Lecture {i:02} - Recording.mp4"), folder: v.settings.dest.join("Ophthalmology").join(if i < 20 { "Lectures" } else { "Revision" }),
+            id: 100 + i, op: 2, name: format!("Lecture {i:02} - Recording.mp4"), folder: v.settings.dest.join("Ophthalmology").join(if i < 20 { "Lectures" } else { "Revision" }),
             high: i == 30, time: 1_710_000_000 + (i * 7 % 11) * 3_000_000, target: "/tmp/x".into(), size: (600 + i * 13) * MB,
             done: if done { (600 + i * 13) * MB } else { 0 }, speed: 0.0, status: if done { Status::Done } else { Status::Queued }, error: None, conns: 0,
         });
     }
+    let first = Row { done: 0, status: Status::Queued, speed: 0.0, conns: 0, high: false, error: None, ..v.rows[0].clone() };
+    for i in 0..8u64 {
+        v.rows.insert(0, Row { id: 200 + i, op: 1, name: format!("Photo {i}.jpg"), folder: v.settings.dest.join("Holiday"), size: 5 * MB, done: 5 * MB, status: Status::Done, ..first.clone() });
+    }
+    v.rows.push(Row { id: 300, op: 3, name: "Textbook.pdf".into(), folder: v.settings.dest.clone(), size: 96 * MB, ..first.clone() });
+    for i in 0..3u64 {
+        v.rows.push(Row { id: 310 + i, op: 4, name: format!("Seminar {i}.mp4"), folder: v.settings.dest.join("Seminars"), size: 400 * MB, ..first.clone() });
+    }
+    let op = |id, title: &str| Op { id, title: title.into(), share: None };
+    v.ops = op_rows(&v.rows, &[op(1, "Holiday"), op(2, "Ophthalmology"), op(3, "Textbook.pdf"), op(4, "Seminars")]);
     v.speed = 1_276_000.0;
     v.history = (0..120).map(|i| 1.1e6 + ((i as f32) * 0.21).sin() * 2.4e5 + ((i as f32) * 0.07).cos() * 1.8e5).collect();
     v.route = RouteView::Proxies { resets_in: Some(12_786) };

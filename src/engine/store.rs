@@ -4,6 +4,7 @@
 use crate::mega::crypto::{b64, to_b64, FileKey};
 use crate::order::{Order, SortBy};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -75,10 +76,58 @@ pub enum Status {
     Failed,
 }
 
+/// One download: what was added from one link.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Op {
+    pub id: u64,
+    pub title: String,
+    /// The folder link it came from; `None` for a single-file link.
+    #[serde(default)]
+    pub share: Option<String>,
+}
+
+/// Puts files saved before Demuse kept downloads apart into one for each link.
+/// Returns whether there were any.
+pub fn sort_out(entries: &mut [Entry], ops: &mut Vec<Op>, dest: &Path) -> bool {
+    let known: HashSet<u64> = ops.iter().map(|o| o.id).collect();
+    let mut next = entries.iter().map(|e| e.op).chain(known.iter().copied()).max().unwrap_or(0) + 1;
+    let mut new: HashMap<String, (u64, PathBuf)> = HashMap::new();
+    let mut any = false;
+    for e in entries.iter_mut().filter(|e| !known.contains(&e.op)) {
+        any = true;
+        let folder = e.part.parent().unwrap_or(Path::new(""));
+        match e.folder.as_ref().and_then(|f| new.get_mut(f)) {
+            Some((id, common)) => {
+                e.op = *id;
+                while !folder.starts_with(&*common) && common.pop() {}
+            }
+            None => {
+                e.op = next;
+                next += 1;
+                ops.push(Op { id: e.op, title: e.name.clone(), share: e.folder.clone() });
+                if let Some(f) = &e.folder {
+                    new.insert(f.clone(), (e.op, folder.into()));
+                }
+            }
+        }
+    }
+    // A link's files are all in a folder named like it.
+    for (id, common) in new.into_values() {
+        let top = common.strip_prefix(dest).ok().and_then(|p| p.iter().next()).or(common.file_name());
+        if let (Some(t), Some(o)) = (top, ops.iter_mut().find(|o| o.id == id)) {
+            o.title = t.to_string_lossy().into_owned();
+        }
+    }
+    any
+}
+
 /// One queued file, as saved.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
     pub id: u64,
+    /// The download it's part of.
+    #[serde(default)]
+    pub op: u64,
     pub name: String,
     pub size: u64,
     pub handle: String,
@@ -213,6 +262,22 @@ pub fn safe_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_lists_get_a_download_for_each_link() {
+        let e = |id, share: Option<&str>, part: &str| Entry {
+            id, op: 0, name: format!("{id}.bin"), size: 1, handle: id.to_string(), folder: share.map(String::from),
+            key: FileKey::from_bytes(&[0; 32]).unwrap(), part: part.into(), target: "/x".into(), status: Status::Done,
+            error: None, done: 1, high: false, time: None,
+        };
+        let mut l = [e(1, Some("s"), "/d/One/Sub/1.part"), e(2, None, "/d/2.part"), e(3, Some("s"), "/d/One/Sub/3.part"), e(4, Some("t"), "/old/Two/a/4.part"), e(5, Some("t"), "/old/Two/b/5.part"), e(6, None, "/d/6.part")];
+        let mut ops = vec![];
+        assert!(sort_out(&mut l, &mut ops, Path::new("/d")));
+        assert_eq!(l.each_ref().map(|e| e.op), [1, 2, 1, 3, 3, 4]);
+        assert_eq!(ops.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["One", "2.bin", "Two", "6.bin"]);
+        let before = ops.clone();
+        assert!(!sort_out(&mut l, &mut ops, Path::new("/d")) && ops == before, "only once");
+    }
 
     #[test]
     fn names_are_made_safe() {
