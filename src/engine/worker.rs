@@ -198,9 +198,10 @@ impl Engine {
                 }
                 false
             }
-            End::Net | End::Slow => {
+            End::Net | End::Slow | End::Forged => {
                 g.misses += 1;
                 match route {
+                    Route::Proxy(a) if matches!(end, End::Forged) => g.distrust(&a),
                     Route::Direct => {
                         g.direct.fails += 1;
                         if g.direct.fails > 3 {

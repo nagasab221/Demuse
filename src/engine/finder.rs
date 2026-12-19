@@ -21,8 +21,13 @@ impl Source {
     }
 }
 
+/// Left out on purpose, though they seem to work well: iplocate's and
+/// stormsia's. Most of their working entries are traps that answer for every
+/// site with forged certificates.
 pub fn default_sources() -> Vec<String> {
     [
+        "https://raw.githubusercontent.com/VPSLabCloud/VPSLab-Free-Proxy-List/main/http_all.txt",
+        "https://raw.githubusercontent.com/dpangestuw/Free-Proxy/main/http_proxies.txt",
         "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=5000&country=all",
         "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text",
         "socks5 https://api.proxyscrape.com/v2/?request=getproxies&protocol=socks5&timeout=5000&country=all",
@@ -73,7 +78,7 @@ const TESTERS: usize = 48;
 /// Addresses tried at the same time.
 const AT_ONCE: usize = 120;
 /// How long an address that didn't work is left alone.
-const DEAD_FOR: Duration = Duration::from_secs(45 * 60);
+const DEAD_FOR: Duration = Duration::from_secs(30 * 60);
 /// After this long the lists are fetched again, as new entries work best.
 const ROUND: Duration = Duration::from_secs(6 * 60);
 
@@ -212,6 +217,7 @@ impl Engine {
                             found.fetch_add(1, Ordering::Relaxed);
                         }
                         Ok(Probe::Limited(left)) => g.pool.add_limited(a, left, Instant::now()),
+                        Err(NetError::Forged) => g.distrust(&a),
                         Err(_) => {
                             drop(g);
                             failed.lock().unwrap().push(a);
@@ -221,10 +227,17 @@ impl Engine {
                 let _ = std::thread::Builder::new().name("test-proxy".into()).stack_size(256 * 1024).spawn_scoped(s, one);
             }
             let next = || {
-                let i = self.lock().scores.choose(|i| !queues[i].is_empty())?;
-                let a = queues[i].pop()?;
-                from.lock().unwrap().insert(a, i);
-                Some(a)
+                let mut g = self.lock();
+                loop {
+                    let i = g.scores.choose(|i| !queues[i].is_empty())?;
+                    let a = queues[i].pop()?;
+                    if g.traps.contains(&a.addr.ip()) || g.pool.has_plenty_of(&a) {
+                        g.finder.tested += 1;
+                        continue;
+                    }
+                    from.lock().unwrap().insert(a, i);
+                    return Some(a);
+                }
             };
             let more = || (!quit.load(Ordering::Relaxed) && !self.enough() && began.elapsed() < ROUND).then(|| pace.lock().unwrap().take(Instant::now()));
             scan::scan(next, AT_ONCE, Duration::from_millis(2500), more, |a, up| {

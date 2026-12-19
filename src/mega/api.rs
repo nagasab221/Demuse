@@ -114,7 +114,7 @@ impl Api {
             let (head, data) = match net::fetch("POST", &url, Some(body.as_bytes()), limit, p) {
                 Ok(x) => x,
                 Err(NetError::Cancelled) => return Err(ApiError::Cancelled),
-                Err(NetError::Failed(e)) => {
+                Err(e) => {
                     last = ApiError::Temporary(format!("Can't reach MEGA ({e})"));
                     continue;
                 }
@@ -216,7 +216,7 @@ impl Api {
             Ok((head, data)) if head.status == 200 => Ok(data),
             Ok((head, _)) => Err(ApiError::Temporary(format!("MEGA answered with error {}", head.status))),
             Err(NetError::Cancelled) => Err(ApiError::Cancelled),
-            Err(NetError::Failed(e)) => Err(ApiError::Temporary(format!("Can't reach MEGA ({e})"))),
+            Err(e) => Err(ApiError::Temporary(format!("Can't reach MEGA ({e})"))),
         }
     }
 }

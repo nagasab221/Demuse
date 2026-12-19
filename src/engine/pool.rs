@@ -9,6 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Most connections through one proxy.
 const MAX_CONNS: usize = 12;
+/// Ports of one machine to use at most.
+const PORTS: usize = 4;
 /// One that has delivered this much gets another chance after it fails.
 const PROVEN: u64 = 1 << 20;
 /// How many untried proxies may carry a piece at the same time.
@@ -77,6 +79,21 @@ impl Pool {
 
     pub fn count(&self, s: State) -> usize {
         self.map.values().filter(|p| p.state == s).count()
+    }
+
+    /// Whether enough ports of this machine are known already. A few may lead
+    /// out by different addresses, but mostly they share one MEGA limit.
+    pub fn has_plenty_of(&self, a: &ProxyAddr) -> bool {
+        self.map.iter().filter(|(b, p)| *b != a && b.addr.ip() == a.addr.ip() && p.state != State::Down).count() >= PORTS
+    }
+
+    /// Stops using every port of a machine for good.
+    pub fn banish(&mut self, ip: std::net::IpAddr) {
+        for (_, p) in self.map.iter_mut().filter(|(a, _)| a.addr.ip() == ip) {
+            (p.state, p.speed, p.falls) = (State::Down, 0.0, u32::MAX);
+            p.until = Some(Instant::now());
+            p.failed_at = None; // not something to forgive
+        }
     }
 
     /// Whether a fresh test of this proxy could tell us anything new.
@@ -168,7 +185,7 @@ impl Pool {
         if p.fails >= patience && matches!(p.state, State::Ready | State::Good) {
             p.state = State::Down;
             p.speed = 0.0;
-            p.falls += 1;
+            p.falls = p.falls.saturating_add(1);
             let proven = p.bytes.load(Ordering::Relaxed) >= PROVEN;
             p.until = Some(now + Duration::from_secs(if proven { 60 << p.falls.min(4) } else { 20 * 60 }));
         }
@@ -243,6 +260,27 @@ mod tests {
         assert!(!p.worth_testing(&addr(1), now));
         p.forgive(now);
         assert_eq!(p.get(&addr(1)).unwrap().state, State::Ready);
+    }
+
+    #[test]
+    fn machines_and_traps() {
+        let mut p = Pool::default();
+        let now = Instant::now();
+        let port = |n: usize| ProxyAddr::parse(&format!("8.8.8.5:{}", 3000 + n), Scheme::Http).unwrap();
+        let other = port(99);
+        p.add_ready(addr(5));
+        for n in 1..PORTS {
+            assert!(!p.has_plenty_of(&other));
+            p.add_ready(port(n));
+        }
+        assert!(p.has_plenty_of(&other) && !p.has_plenty_of(&addr(5)) && !p.has_plenty_of(&addr(6)));
+        p.succeeded(&addr(5));
+        p.get(&addr(5)).unwrap().bytes.store(5 << 20, Ordering::Relaxed);
+        p.banish(other.addr.ip());
+        p.forgive(now);
+        assert_eq!(p.pick(), None);
+        p.refresh(Instant::now());
+        assert!(p.get(&addr(5)).is_none(), "no second chance");
     }
 
     #[test]

@@ -118,6 +118,8 @@ struct Inner {
     /// Proxies that recently didn't work, and since when.
     dead: HashMap<ProxyAddr, Instant>,
     scores: finder::Scores,
+    /// Machines caught posing as MEGA.
+    traps: HashSet<std::net::IpAddr>,
     /// Stopped transfers whose last progress is still to be saved.
     closing: Vec<Arc<Transfer>>,
     proxy_conns: usize,
@@ -132,6 +134,15 @@ struct Inner {
     save_queue: bool,
     save_settings: bool,
     notice: Option<String>,
+}
+
+impl Inner {
+    /// A proxy forged MEGA's certificate. Nothing leaked, as the connection
+    /// ended there, but that machine is never used again.
+    fn distrust(&mut self, a: &ProxyAddr) {
+        self.traps.insert(a.addr.ip());
+        self.pool.banish(a.addr.ip());
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -243,6 +254,7 @@ impl Engine {
                 finder: Finder::default(),
                 dead: HashMap::new(),
                 scores: Default::default(),
+                traps: HashSet::new(),
                 closing: vec![],
                 proxy_conns: 0,
                 offline: false,
@@ -701,8 +713,9 @@ impl Engine {
         let due = match g.settings.proxy_mode {
             ProxyMode::Off => false,
             _ if g.direct.resets.is_none() && g.settings.proxy_mode == ProxyMode::Auto => good + ready < 10 && since.is_none_or(|s| s > 1800),
-            // Searching costs the user's connection, so fruitless rounds space out.
-            _ if good + ready == 0 => since.is_none_or(|s| s > [15, 60, 180, 600][f.barren.min(3) as usize]),
+            // Nothing to download with. Known dead ones aren't tried again, so
+            // a fruitless round only has the lists' new entries to go through.
+            _ if good + ready == 0 => since.is_none_or(|s| s > [10, 30, 60, 90][f.barren.min(3) as usize]),
             _ => good < 15 && ready < 10 && since.is_none_or(|s| s > 45),
         };
         if !f.running && (due || std::mem::take(&mut f.asked)) {
@@ -937,6 +950,8 @@ pub(crate) enum End {
     Refused(u16),
     Api(crate::mega::api::ApiError),
     Disk(String),
+    /// Not MEGA at all: the certificate was forged.
+    Forged,
 }
 
 impl From<NetError> for End {
@@ -944,6 +959,7 @@ impl From<NetError> for End {
         match e {
             NetError::Cancelled => End::Cancelled,
             NetError::Failed(_) => End::Net,
+            NetError::Forged => End::Forged,
         }
     }
 }

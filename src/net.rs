@@ -19,6 +19,8 @@ pub enum NetError {
     Cancelled,
     /// Couldn't get through: refused, reset, timed out, bad proxy, bad TLS.
     Failed(String),
+    /// Someone in between posed as the server, with a forged certificate.
+    Forged,
 }
 
 impl std::fmt::Display for NetError {
@@ -26,6 +28,7 @@ impl std::fmt::Display for NetError {
         match self {
             NetError::Cancelled => write!(f, "cancelled"),
             NetError::Failed(s) => write!(f, "{s}"),
+            NetError::Forged => write!(f, "forged certificate"),
         }
     }
 }
@@ -522,6 +525,10 @@ fn socks_tunnel(s: &mut Stream, url: &Url, p: Patience) -> Res<()> {
     recv_exact(s, &mut vec![0; n + 2], p)
 }
 
+fn forged(e: &io::Error) -> bool {
+    matches!(e.get_ref().and_then(|e| e.downcast_ref()), Some(rustls::Error::InvalidCertificate(_)))
+}
+
 fn handshake(mut tcp: TcpStream, host: &str, p: Patience) -> Res<Stream> {
     let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| NetError::Failed(e.to_string()))?;
     let mut c = rustls::ClientConnection::new(tls_config(), name).map_err(|e| NetError::Failed(e.to_string()))?;
@@ -530,6 +537,7 @@ fn handshake(mut tcp: TcpStream, host: &str, p: Patience) -> Res<Stream> {
         match c.complete_io(&mut tcp) {
             Ok(_) => {}
             Err(e) if waiting(&e) => p.check(start)?,
+            Err(e) if forged(&e) => return Err(NetError::Forged),
             Err(e) => return fail(e),
         }
     }
