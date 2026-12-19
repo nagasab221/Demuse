@@ -296,6 +296,17 @@ impl Engine {
         });
         let e = eng.clone();
         spawn("manager", move || e.manage());
+        // The drive can keep one waiting for long, above all while a large
+        // file is being checked. Nothing else should wait along.
+        let e = eng.clone();
+        spawn("opener", move || {
+            while !e.stop.load(Ordering::Relaxed) {
+                e.open_next();
+                std::thread::sleep(TICK);
+            }
+        });
+        let e = eng.clone();
+        spawn("saver", move || e.keep_saving());
         Ok(eng)
     }
 
@@ -546,16 +557,23 @@ impl Engine {
 
     // ── The manager ──────────────────────────────────────────────────────────
 
+    /// Keeps the downloads going. Nothing here may touch the drive.
     fn manage(self: Arc<Self>) {
-        let (mut sampled, mut saved) = (Instant::now(), Instant::now());
+        let mut sampled = Instant::now();
         while !self.stop.load(Ordering::Relaxed) {
-            self.open_next();
             self.finish_complete();
             self.hire();
             if sampled.elapsed() >= Duration::from_millis(500) {
                 self.sample(sampled.elapsed().as_secs_f64());
                 sampled = Instant::now();
             }
+            std::thread::sleep(TICK);
+        }
+    }
+
+    fn keep_saving(&self) {
+        let mut saved = Instant::now();
+        while !self.stop.load(Ordering::Relaxed) {
             if saved.elapsed() >= Duration::from_secs(3) || !self.lock().closing.is_empty() {
                 self.save(false);
                 saved = Instant::now();
@@ -1006,11 +1024,16 @@ impl From<NetError> for End {
 }
 
 /// Totals for the status bar, worked out from the rows.
+/// Bytes done, bytes in all and files by status. Failed files don't count
+/// towards the bytes, as nothing more will come of them.
 pub fn totals(rows: &[Row]) -> (u64, u64, HashMap<Status, usize>) {
     let mut counts = HashMap::new();
     let (mut done, mut size) = (0, 0);
     for r in rows {
         *counts.entry(r.status).or_insert(0) += 1;
+        if r.status == Status::Failed {
+            continue;
+        }
         done += if r.status == Status::Checking { r.size } else { r.done };
         size += r.size;
     }
@@ -1020,6 +1043,20 @@ pub fn totals(rows: &[Row]) -> (u64, u64, HashMap<Status, usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_drive_holds_up_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("demuse-busy-{}", std::process::id()));
+        let e = Engine::start_with(Store::open(dir.clone()).unwrap(), Api::at("http://127.0.0.1:1"), vec![], |_| {}).unwrap();
+        let drive = e.saving.lock().unwrap(); // as if saving took forever
+        std::thread::sleep(Duration::from_millis(3600));
+        let before = e.view().history.len();
+        std::thread::sleep(Duration::from_millis(1400));
+        assert!(e.view().history.len() >= before + 2, "the speed is still measured");
+        drop(drive);
+        e.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_folder_named_like_its_share_isnt_nested() {

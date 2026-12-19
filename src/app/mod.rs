@@ -175,7 +175,7 @@ impl App {
                 self.page = Page::Proxies;
             }
             let (done, size, _) = totals(&v.rows);
-            if size > 0 {
+            if size > 0 && self.page != Page::Downloads {
                 let s = if done == size { format!("{} downloaded", fmt::size(size)) } else { format!("{} of {}", fmt::size(done), fmt::size(size)) };
                 ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, s, theme::mono(11.0), p.faint);
             }
@@ -200,6 +200,7 @@ impl App {
             }
         });
         self.figures(ui, p, v);
+        overall(ui, p, v);
         self.files(ui, p, v);
     }
 
@@ -387,6 +388,36 @@ fn limit_name(n: u64) -> String {
 fn average(history: &[f32]) -> f64 {
     let recent = &history[history.len().saturating_sub(60)..];
     if recent.is_empty() { 0.0 } else { recent.iter().map(|s| *s as f64).sum::<f64>() / recent.len() as f64 }
+}
+
+/// How far all downloads together are.
+fn overall(ui: &mut Ui, p: &Palette, v: &View) {
+    let (done, size, n) = totals(&v.rows);
+    if size == 0 {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    let y = rect.top() + 8.0;
+    let part = done as f64 / size as f64;
+    // Rounded down, so it only says 100% when that's true.
+    let percent = if done == size { "100%".into() } else { format!("{:.1}%", (part * 1000.0).floor() / 10.0) };
+    let name = ui.painter().text(pos2(rect.left(), y), Align2::LEFT_CENTER, percent, theme::semibold(13.0), p.ink);
+    let small = || theme::mono(11.0);
+    ui.painter().text(pos2(name.right() + 9.0, y), Align2::LEFT_CENTER, format!("{} of {}", fmt::size(done), fmt::size(size)), small(), p.sub);
+    let files: usize = n.iter().filter(|(s, _)| !matches!(s, Status::Done | Status::Failed)).map(|(_, c)| c).sum();
+    let left = match files {
+        0 => "All finished".into(),
+        1 => format!("{} left · 1 file", fmt::size(size - done)),
+        _ => format!("{} left · {files} files", fmt::size(size - done)),
+    };
+    ui.painter().text(pos2(rect.right(), y), Align2::RIGHT_CENTER, left, small(), p.sub);
+    let bar = Rect::from_min_max(pos2(rect.left(), rect.top() + 19.0), pos2(rect.right(), rect.top() + 25.0));
+    ui.painter().rect_filled(bar, 3, p.track);
+    let part = ui.ctx().animate_value_with_time(egui::Id::new("overall"), part as f32, 0.25);
+    if part > 0.0 {
+        let end = bar.left() + (bar.width() * part.min(1.0)).max(bar.height());
+        ui.painter().rect_filled(bar.with_max_x(end), 3, if v.settings.paused { p.faint } else { p.accent });
+    }
 }
 
 fn sparkline(ui: &Ui, p: &Palette, rect: Rect, history: &[f32]) {
