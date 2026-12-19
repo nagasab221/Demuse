@@ -74,16 +74,19 @@ impl Scores {
     }
 }
 
-const TESTERS: usize = 48;
+const TESTERS: usize = 64;
 /// Addresses tried at the same time.
 const AT_ONCE: usize = 120;
-/// How long an address that didn't work is left alone.
-const DEAD_FOR: Duration = Duration::from_secs(30 * 60);
+/// How long an address is left alone that didn't answer, or answered but was
+/// no use. Not long: free proxies come and go within minutes.
+const DEAD_FOR: Duration = Duration::from_secs(12 * 60);
+const USELESS_FOR: Duration = Duration::from_secs(5 * 60);
 /// After this long the lists are fetched again, as new entries work best.
 const ROUND: Duration = Duration::from_secs(6 * 60);
 
 pub(crate) enum Probe {
-    Open,
+    /// What it sent.
+    Open(Vec<u8>),
     Limited(Option<u64>),
 }
 
@@ -97,19 +100,48 @@ fn entry(line: &str) -> &str {
     }
 }
 
+/// How much of a file tests ask for.
+pub(crate) fn sample(size: u64) -> u64 {
+    size.clamp(1, 1024)
+}
+
 /// Asks MEGA's storage for the first KB of a file.
 pub(crate) fn probe(url: &Url, via: Option<ProxyAddr>, size: u64, p: Patience) -> Result<Probe, NetError> {
     let mut c = Conn::open(url, via, p)?;
-    let n = size.clamp(1, 1024);
+    let n = sample(size);
     let head = c.request("GET", &format!("{}/0-{}", url.path, n - 1), None, p)?;
     match head.status {
         200 | 206 if head.length == Some(n) => {
-            c.read_all(&head, 4096, p)?;
-            Ok(Probe::Open)
+            Ok(Probe::Open(c.read_all(&head, 4096, p)?))
         }
         509 => Ok(Probe::Limited(head.time_left)),
         s => Err(NetError::Failed(format!("status {s}"))),
     }
+}
+
+/// Tests a proxy on one of `aims`. One that won't open a tunnel may still
+/// fetch plain pages; it has to bring exactly what's known to be in the file.
+fn test(aims: &[(Url, &Transfer)], turn: usize, a: ProxyAddr, p: Patience) -> (ProxyAddr, Result<Probe, NetError>) {
+    let (url, t) = &aims[turn % aims.len()];
+    let r = probe(url, Some(a), t.size, p);
+    match &r {
+        Ok(Probe::Open(b)) => {
+            let _ = t.start.set(b.clone());
+        }
+        Err(NetError::Failed(_)) if a.scheme == Scheme::Http => {
+            let known = (0..aims.len()).map(|i| &aims[(turn + i) % aims.len()]).find_map(|(u, t)| Some((u, t, t.known_start()?)));
+            if let Some((url, t, start)) = known {
+                let plain = ProxyAddr { scheme: Scheme::Plain, ..a };
+                match probe(url, Some(plain), t.size, p) {
+                    Ok(Probe::Open(b)) if b == *start => return (plain, Ok(Probe::Open(b))),
+                    Ok(Probe::Limited(left)) if left.is_some() => return (plain, Ok(Probe::Limited(left))),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    (a, r)
 }
 
 impl Engine {
@@ -132,7 +164,7 @@ impl Engine {
 
     fn find(&self, files: &[Arc<Transfer>], found: &AtomicUsize) {
         // Several files, as one whose server has trouble would fail every proxy.
-        let aims: Vec<(Url, u64)> = files.iter().filter_map(|t| Some((t.url(&self.api).ok()?, t.size))).collect();
+        let aims: Vec<(Url, &Transfer)> = files.iter().filter_map(|t| Some((t.url(&self.api).ok()?, &**t))).collect();
         if aims.is_empty() {
             return;
         }
@@ -165,7 +197,7 @@ impl Engine {
         let total = {
             let mut g = self.lock();
             let now = Instant::now();
-            g.dead.retain(|_, t| now.duration_since(*t) < DEAD_FOR);
+            g.dead.retain(|_, until| *until > now);
             for (i, l) in lists {
                 queues[i] = l.into_iter().filter(|a| seen.insert(*a) && !g.dead.contains_key(a) && g.pool.worth_testing(a, now)).collect();
             }
@@ -193,7 +225,7 @@ impl Engine {
                     let took = self.reach();
                     if pace.lock().unwrap().checked(took) {
                         let now = Instant::now();
-                        self.lock().dead.extend(before.into_iter().map(|a| (a, now)));
+                        self.lock().dead.extend(before.into_iter().map(|(a, rest)| (a, now + rest)));
                     }
                     last = Instant::now();
                 }
@@ -205,12 +237,12 @@ impl Engine {
                         continue; // just empty the queue
                     }
                     let p = Patience { cancel: quit, connect: Duration::from_secs(4), stall: Duration::from_secs(7) };
-                    let (url, size) = &aims[turn.fetch_add(1, Ordering::Relaxed) % aims.len()];
-                    let r = probe(url, Some(a), *size, p);
+                    let (a, r) = test(&aims, turn.fetch_add(1, Ordering::Relaxed), a, p);
                     let mut g = self.lock();
                     match r {
-                        Ok(Probe::Open) => {
+                        Ok(Probe::Open(_)) => {
                             g.pool.add_ready(a);
+                            let a = ProxyAddr { scheme: if a.scheme == Scheme::Plain { Scheme::Http } else { a.scheme }, ..a };
                             if let Some(i) = from.lock().unwrap().get(&a) {
                                 g.scores.worked(*i);
                             }
@@ -220,7 +252,7 @@ impl Engine {
                         Err(NetError::Forged) => g.distrust(&a),
                         Err(_) => {
                             drop(g);
-                            failed.lock().unwrap().push(a);
+                            failed.lock().unwrap().push((a, USELESS_FOR));
                         }
                     }
                 };
@@ -245,7 +277,7 @@ impl Engine {
                 if up {
                     let _ = send.send(a);
                 } else {
-                    failed.lock().unwrap().push(a);
+                    failed.lock().unwrap().push((a, DEAD_FOR));
                 }
             });
             drop(send);

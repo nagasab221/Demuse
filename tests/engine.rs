@@ -207,6 +207,44 @@ impl Mega {
     }
 }
 
+impl Mega {
+    /// A proxy that only fetches plain pages. `sly` ones change what they pass
+    /// on: always (1), or only once they've passed the test (2).
+    fn plain_proxy(&self, who: usize, sly: u8) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (at, port) = (l.local_addr().unwrap(), self.ports[who]);
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                std::thread::spawn(move || -> Option<()> {
+                    let mut up = TcpStream::connect(("127.0.0.1", port)).ok()?;
+                    let head = |s: &mut TcpStream| {
+                        let mut h = Vec::new();
+                        while !h.ends_with(b"\r\n\r\n") { let mut b = [0]; s.read_exact(&mut b).ok()?; h.push(b[0]) }
+                        String::from_utf8(h).ok()
+                    };
+                    loop {
+                        let h = head(&mut s)?;
+                        let Some((_, rest)) = h.strip_prefix("GET http://").and_then(|r| r.split_once('/')) else {
+                            s.write_all(b"HTTP/1.1 405 No\r\nContent-Length: 0\r\n\r\n").ok()?;
+                            continue;
+                        };
+                        let test = rest.split(' ').next()?.ends_with("/0-1023");
+                        up.write_all(format!("GET /{rest}").as_bytes()).ok()?;
+                        let h = head(&mut up)?;
+                        let len: usize = h.split("Content-Length: ").nth(1)?.split('\r').next()?.parse().ok()?;
+                        let mut body = vec![0; len];
+                        up.read_exact(&mut body).ok()?;
+                        if len > 0 && (sly == 1 || sly == 2 && !test) { body[len / 2] ^= 1 }
+                        s.write_all(h.as_bytes()).ok()?;
+                        s.write_all(&body).ok()?;
+                    }
+                });
+            }
+        });
+        at.to_string()
+    }
+}
+
 struct Bench { dir: PathBuf }
 impl Bench {
     fn new(name: &str) -> Bench {
@@ -308,6 +346,28 @@ fn switches_to_proxies_and_back() {
     wait(&e, 40, "the end", all_done);
     assert!(std::fs::read(b.out().join("Test share/Completed/film.mp4")).unwrap() == m.files["aaaaaaaa"].plain);
     assert!(m.ips[1].served.load(SeqCst) > 500_000 && m.ips[4].served.load(SeqCst) > 500_000);
+    e.shutdown();
+}
+
+#[test]
+fn plain_proxies_help_and_are_not_trusted() {
+    // The own connection brings 1 MB, then nothing more.
+    let m = Mega::start(vec![("aaaaaaaa", remote("film.mp4", data(6_000_000, 30), 30))],
+        vec![ip(1_000_000, 9999, 0), ip(i64::MAX, 0, 400_000), ip(i64::MAX, 0, 0), ip(i64::MAX, 0, 400_000)]);
+    *m.proxies.lock().unwrap() = [m.plain_proxy(1, 0), m.plain_proxy(2, 1), m.plain_proxy(3, 2)].join("\n");
+    let b = Bench::new("plain");
+    let l = list(&m);
+    let e = b.engine(&m, |_| {});
+    e.add(&l, &l.files, &b.out());
+    let v = wait(&e, 20, "plain proxies", |v| v.proxies.iter().filter(|p| p.bytes > 300_000).count() == 2);
+    assert!(v.proxies.iter().all(|p| p.addr.scheme == Scheme::Plain));
+    assert!(m.ips[2].served.load(SeqCst) < 20_000, "the one that failed the test brought nothing");
+    assert!(!all_done(&e.view()));
+    *m.proxies.lock().unwrap() = m.proxy(Scheme::Http, 1);
+    // The sly one spoils the file. That shows, and it's downloaded again.
+    wait(&e, 60, "a sound file", all_done);
+    assert!(std::fs::read(b.out().join("Test share/Completed/film.mp4")).unwrap() == m.files["aaaaaaaa"].plain);
+    assert!(m.served() > 7_000_000, "it took two goes");
     e.shutdown();
 }
 

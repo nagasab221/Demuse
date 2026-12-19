@@ -23,7 +23,8 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 use store::{safe_name, Entry, ProxyMode, Settings, Status, Store};
 
@@ -40,6 +41,10 @@ pub(crate) struct Transfer {
     folder: Option<String>,
     file: File,
     blocks: Mutex<Blocks>,
+    /// The file's first bytes as MEGA sends them, to test plain proxies with.
+    start: OnceLock<Vec<u8>>,
+    /// Plain proxies that brought parts of it.
+    unsure: Mutex<HashSet<ProxyAddr>>,
     url: Mutex<Option<String>>,
     cancel: AtomicBool,
     workers: AtomicUsize,
@@ -69,6 +74,16 @@ impl Transfer {
             *u = Some(api.download_url(&self.handle, self.folder.as_deref(), &self.cancel)?);
         }
         Url::parse(u.as_deref().unwrap_or("")).ok_or(crate::mega::api::ApiError::Temporary("MEGA gave an odd address".into()))
+    }
+
+    fn known_start(&self) -> Option<&Vec<u8>> {
+        if self.start.get().is_none() && self.blocks.lock().unwrap().has(0) {
+            let mut b = vec![0; finder::sample(self.size) as usize];
+            self.file.read_exact_at(&mut b, 0).ok()?;
+            self.key.apply(0, &mut b);
+            let _ = self.start.set(b);
+        }
+        self.start.get()
     }
 
     fn forget_url(&self, old: &Url) {
@@ -116,7 +131,10 @@ struct Inner {
     direct: Direct,
     finder: Finder,
     /// Proxies that recently didn't work, and since when.
+    /// Addresses that didn't work, and when to try them again.
     dead: HashMap<ProxyAddr, Instant>,
+    /// Files downloaded again after failing their check, once each.
+    again: HashSet<u64>,
     scores: finder::Scores,
     /// Machines caught posing as MEGA.
     traps: HashSet<std::net::IpAddr>,
@@ -253,6 +271,7 @@ impl Engine {
                 direct: Direct::default(),
                 finder: Finder::default(),
                 dead: HashMap::new(),
+                again: HashSet::new(),
                 scores: Default::default(),
                 traps: HashSet::new(),
                 closing: vec![],
@@ -605,6 +624,8 @@ impl Engine {
             folder: e.folder.clone(),
             file,
             blocks: Mutex::new(blocks),
+            start: OnceLock::new(),
+            unsure: Mutex::default(),
             url: Mutex::new(None),
             cancel: AtomicBool::new(false),
             workers: AtomicUsize::new(0),
@@ -638,6 +659,7 @@ impl Engine {
                 t.checked.fetch_add(n, Ordering::Relaxed);
             })
         });
+        let damaged = matches!(result, Ok(Some(mac)) if mac != t.key.mac);
         let outcome = match result {
             Ok(None) => return, // paused or quitting; it's checked again next time
             Ok(Some(mac)) if mac == t.key.mac => place(&e.part, &e.target).map_err(|x| disk_error(&x, &e.target)),
@@ -653,9 +675,23 @@ impl Engine {
         }
         let mut g = self.lock();
         g.save_queue = true;
+        // Probably one of the plain proxies changed something. Drop them all.
+        let unsure = std::mem::take(&mut *t.unsure.lock().unwrap());
+        let again = damaged && !unsure.is_empty() && g.again.insert(e.id);
+        if damaged {
+            let until = Instant::now() + Duration::from_secs(6 * 3600);
+            for a in &unsure {
+                g.pool.discard(a);
+                g.dead.insert(ProxyAddr { scheme: net::Scheme::Http, ..*a }, until);
+            }
+        }
         let Some(it) = g.items.iter_mut().find(|i| i.e.id == e.id) else { return };
         it.run = None;
         match outcome {
+            Err(_) if again => {
+                it.e.status = Status::Queued;
+                it.e.done = 0;
+            }
             Ok(target) => {
                 it.e.status = Status::Done;
                 it.e.done = e.size;
@@ -769,7 +805,7 @@ impl Engine {
         let mut g = self.lock();
         g.direct.probing = false;
         match answer {
-            Some(Ok(finder::Probe::Open)) => {
+            Some(Ok(finder::Probe::Open(_))) => {
                 g.direct.resets = None;
                 g.direct.next_probe = None;
             }

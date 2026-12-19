@@ -76,6 +76,10 @@ impl Blocks {
         out
     }
 
+    pub fn has(&self, block: usize) -> bool {
+        self.state.get(block) == Some(&DONE)
+    }
+
     pub fn len(&self) -> usize {
         self.state.len()
     }

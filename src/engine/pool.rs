@@ -89,7 +89,13 @@ impl Pool {
 
     /// Stops using every port of a machine for good.
     pub fn banish(&mut self, ip: std::net::IpAddr) {
-        for (_, p) in self.map.iter_mut().filter(|(a, _)| a.addr.ip() == ip) {
+        let all: Vec<ProxyAddr> = self.map.keys().filter(|a| a.addr.ip() == ip).copied().collect();
+        all.iter().for_each(|a| self.discard(a));
+    }
+
+    /// Stops using a proxy for good.
+    pub fn discard(&mut self, a: &ProxyAddr) {
+        if let Some(p) = self.map.get_mut(a) {
             (p.state, p.speed, p.falls) = (State::Down, 0.0, u32::MAX);
             p.until = Some(Instant::now());
             p.failed_at = None; // not something to forgive
@@ -98,10 +104,10 @@ impl Pool {
 
     /// Whether a fresh test of this proxy could tell us anything new.
     pub fn worth_testing(&self, a: &ProxyAddr, now: Instant) -> bool {
-        match self.map.get(a) {
-            None => true,
-            Some(p) => matches!(p.state, State::Limited | State::Down) && p.until.is_none_or(|u| u <= now),
-        }
+        // It may be known as one that only does plain HTTP.
+        [*a, ProxyAddr { scheme: Scheme::Plain, ..*a }].iter().filter_map(|a| self.map.get(a)).all(|p| {
+            matches!(p.state, State::Limited | State::Down) && p.until.is_none_or(|u| u <= now)
+        })
     }
 
     pub fn add_ready(&mut self, a: ProxyAddr) {
@@ -187,7 +193,7 @@ impl Pool {
             p.speed = 0.0;
             p.falls = p.falls.saturating_add(1);
             let proven = p.bytes.load(Ordering::Relaxed) >= PROVEN;
-            p.until = Some(now + Duration::from_secs(if proven { 60 << p.falls.min(4) } else { 20 * 60 }));
+            p.until = Some(now + Duration::from_secs(if proven { 60 << p.falls.min(4) } else { 5 * 60 }));
         }
     }
 

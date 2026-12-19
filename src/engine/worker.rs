@@ -3,8 +3,7 @@
 use super::blocks::{Claim, BLOCK};
 use super::*;
 use crate::mega::api::ApiError;
-use crate::net::Conn;
-use std::os::unix::fs::FileExt;
+use crate::net::{Conn, Scheme};
 
 /// A connection slower than this is dropped when there are better ones.
 const CRAWL: f64 = 8.0 * 1024.0;
@@ -155,6 +154,9 @@ impl Engine {
                 if via.is_some() && secs > 15.0 && *got as f64 / secs < CRAWL && !self.limiter.on() && self.have_better() {
                     return End::Slow;
                 }
+            }
+            if let Some(a) = via.filter(|a| a.scheme == Scheme::Plain) {
+                t.unsure.lock().unwrap().insert(a);
             }
             t.key.apply(pos, &mut buf[..n]);
             if let Err(e) = t.file.write_all_at(&buf[..n], pos) {

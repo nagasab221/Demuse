@@ -41,8 +41,12 @@ fn fail<T>(s: impl ToString) -> Res<T> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Scheme {
+    /// Opens a tunnel for us.
     Http,
     Socks5,
+    /// Only fetches plain `http://` pages. Good enough for MEGA's storage,
+    /// whose files are encrypted anyway, but it could change what it passes on.
+    Plain,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -56,6 +60,7 @@ impl std::fmt::Display for ProxyAddr {
         match self.scheme {
             Scheme::Http => write!(f, "{}", self.addr),
             Scheme::Socks5 => write!(f, "socks5://{}", self.addr),
+            Scheme::Plain => write!(f, "plain://{}", self.addr),
         }
     }
 }
@@ -67,6 +72,7 @@ impl ProxyAddr {
         let (scheme, rest) = match s.split_once("://") {
             Some(("http" | "https", r)) => (Scheme::Http, r),
             Some(("socks5" | "socks5h", r)) => (Scheme::Socks5, r),
+            Some(("plain", r)) => (Scheme::Plain, r),
             Some(_) => return None,
             None => (default, s),
         };
@@ -189,6 +195,9 @@ pub struct Conn {
     host: String,
     port: u16,
     tls: bool,
+    /// The host as requests name it, and what goes before their path.
+    authority: String,
+    prefix: String,
     buf: Vec<u8>,
     pos: usize,
     /// Body bytes still to come, when the length is known.
@@ -198,6 +207,9 @@ pub struct Conn {
 
 impl Conn {
     pub fn open(url: &Url, via: Option<ProxyAddr>, p: Patience) -> Res<Conn> {
+        let wanted = url;
+        let plain = via.is_some_and(|v| v.scheme == Scheme::Plain);
+        let url = &if plain && url.tls { Url { tls: false, port: 80, ..url.clone() } } else { url.clone() };
         let tcp = match via {
             None => {
                 let mut addrs: Vec<SocketAddr> = (url.host.as_str(), url.port)
@@ -225,6 +237,7 @@ impl Conn {
                 match px.scheme {
                     Scheme::Http => http_tunnel(&mut s, url, p)?,
                     Scheme::Socks5 => socks_tunnel(&mut s, url, p)?,
+                    Scheme::Plain => {}
                 }
                 match s {
                     Stream::Plain(s) => s,
@@ -233,11 +246,14 @@ impl Conn {
             }
         };
         let stream = if url.tls { handshake(tcp, &url.host, p)? } else { Stream::Plain(tcp) };
+        let authority = if url.port == if url.tls { 443 } else { 80 } { url.host.clone() } else { format!("{}:{}", url.host, url.port) };
         Ok(Conn {
             stream,
-            host: url.host.clone(),
-            port: url.port,
-            tls: url.tls,
+            host: wanted.host.clone(),
+            port: wanted.port,
+            tls: wanted.tls,
+            prefix: if plain { format!("http://{authority}") } else { String::new() },
+            authority,
             buf: Vec::new(),
             pos: 0,
             left: 0,
@@ -251,10 +267,9 @@ impl Conn {
     }
 
     pub fn request(&mut self, method: &str, path: &str, body: Option<&[u8]>, p: Patience) -> Res<Head> {
-        let default_port = if self.tls { 443 } else { 80 };
-        let host = if self.port == default_port { self.host.clone() } else { format!("{}:{}", self.host, self.port) };
+        let (prefix, host) = (&self.prefix, &self.authority);
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: keep-alive\r\n"
+            "{method} {prefix}{path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: keep-alive\r\n"
         );
         if let Some(b) = body {
             req += &format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len());
@@ -285,6 +300,9 @@ impl Conn {
             .and_then(|l| l.split(' ').nth(1))
             .and_then(|c| c.parse().ok());
         let Some(status) = status else { return fail("not an HTTP answer") };
+        if text.starts_with("HTTP/1.0") {
+            self.closing = true;
+        }
         let mut head = Head { status, length: None, chunked: false, time_left: None };
         for l in lines {
             let Some((k, v)) = l.split_once(':') else { continue };
@@ -292,7 +310,7 @@ impl Conn {
             match k.to_ascii_lowercase().as_str() {
                 "content-length" => head.length = v.parse().ok(),
                 "transfer-encoding" => head.chunked = v.eq_ignore_ascii_case("chunked"),
-                "connection" if v.eq_ignore_ascii_case("close") => self.closing = true,
+                "connection" | "proxy-connection" if v.eq_ignore_ascii_case("close") => self.closing = true,
                 "x-mega-time-left" => head.time_left = v.parse().ok(),
                 _ => {}
             }
@@ -587,6 +605,8 @@ mod tests {
         let p = ProxyAddr::parse("socks5://8.8.8.8:1080", Scheme::Http).unwrap();
         assert_eq!((p.scheme, p.to_string().as_str()), (Scheme::Socks5, "socks5://8.8.8.8:1080"));
         assert!(ProxyAddr::parse("8.8.8.8:80", Scheme::Http).is_some());
+        let p = ProxyAddr::parse("plain://8.8.8.8:80", Scheme::Http).unwrap();
+        assert_eq!((p.scheme, p.to_string().as_str()), (Scheme::Plain, "plain://8.8.8.8:80"));
         for bad in ["0.0.0.0:80", "192.168.1.1:80", "8.8.8.8", "socks4://8.8.8.8:80", "8.8.8.8:0"] {
             assert!(ProxyAddr::parse(bad, Scheme::Http).is_none(), "{bad}");
         }
