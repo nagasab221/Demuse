@@ -81,22 +81,37 @@ pub fn wrap_key(data: &[u8], folder_key: &[u8; 16]) -> Vec<u8> {
     out
 }
 
-/// Reads the name out of a node's encrypted attributes; `None` when the key
-/// is wrong (the plaintext must start with `MEGA{`).
-pub fn decrypt_name(at: &[u8], key: &[u8; 16]) -> Option<String> {
+/// How MEGA encrypts names and thumbnails.
+pub fn decrypt_cbc(data: &[u8], key: &[u8; 16]) -> Vec<u8> {
     let c = Aes128::new(key.into());
     let mut prev = [0u8; 16];
-    let mut out = Vec::with_capacity(at.len());
-    for b in at.chunks_exact(16) {
+    let mut out = Vec::with_capacity(data.len());
+    for b in data.chunks_exact(16) {
         let mut x = GenericArray::clone_from_slice(b);
         c.decrypt_block(&mut x);
         out.extend_from_slice(&xor16(&x, &prev));
         prev.copy_from_slice(b);
     }
+    out
+}
+
+/// Reads the name out of a node's encrypted attributes; `None` when the key
+/// is wrong (the plaintext must start with `MEGA{`).
+pub fn decrypt_name(at: &[u8], key: &[u8; 16]) -> Option<String> {
+    Some(decrypt_attrs(at, key)?.0)
+}
+
+/// The name and the content fingerprint: four CRCs that MEGA's apps take over
+/// samples of the file before it's encrypted, so copies uploaded separately
+/// still share it. Not every uploader sets one.
+pub fn decrypt_attrs(at: &[u8], key: &[u8; 16]) -> Option<(String, Option<[u8; 16]>)> {
+    let out = decrypt_cbc(at, key);
     let json = out.strip_prefix(b"MEGA")?;
     let end = json.iter().position(|&b| b == 0).unwrap_or(json.len());
     let v: serde_json::Value = serde_json::from_slice(&json[..end]).ok()?;
-    Some(v.get("n")?.as_str()?.to_string())
+    // After the CRCs comes the file's date, which copies needn't share.
+    let print = v.get("c").and_then(|c| b64(c.as_str()?)?.get(..16)?.try_into().ok());
+    Some((v.get("n")?.as_str()?.to_string(), print))
 }
 
 pub fn encrypt_name(name: &str, key: &[u8; 16]) -> Vec<u8> {

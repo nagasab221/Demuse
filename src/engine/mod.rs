@@ -964,6 +964,8 @@ mod tests {
             path: path.iter().map(|s| s.to_string()).collect(),
             size: 1,
             key: crate::mega::crypto::FileKey::from_bytes(&[0; 32]).unwrap(),
+            print: None,
+            thumb: None,
         };
         let l = Listing { title: "Share".into(), is_folder: true, files: vec![] };
         let at = |path: &[&str]| places(&l, &file(path), Path::new("/d"), true);

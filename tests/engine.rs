@@ -100,6 +100,15 @@ impl Mega {
             if path.starts_with("/cs") {
                 let cmd: serde_json::Value = serde_json::from_slice(&body).ok()?;
                 reply(&mut out, "200 OK", self.answer(&cmd[0]).to_string().as_bytes())?;
+            } else if path == "/thumbs" {
+                // Files whose name has "pic" in it; what it shows is their first byte.
+                let mut all = vec![];
+                for id in body.chunks(8) {
+                    let f = &self.files[std::str::from_utf8(id).ok()?];
+                    let pic = encrypt_name(&format!("{:?}", f.plain[0]), &f.key.aes);
+                    all.extend([id, &(pic.len() as u32).to_le_bytes(), &pic].concat());
+                }
+                reply(&mut out, "200 OK", &all)?;
             } else if path == "/proxies.txt" {
                 let list = self.proxies.lock().unwrap().clone();
                 reply(&mut out, "200 OK", list.as_bytes())?;
@@ -145,10 +154,14 @@ impl Mega {
             ];
             for (h, f) in &self.files {
                 let parent = if f.name.starts_with("in-") { "subfoldr" } else { "rootroot" };
-                nodes.push(json!({"h": h, "p": parent, "t": 0, "s": f.plain.len(), "a": to_b64(&encrypt_name(&f.name, &f.key.aes)),
+                let fa = if f.name.contains("pic") { format!("881:1*AAAAAAAAAAA/881:0*{}", to_b64(h.as_bytes())) } else { String::new() };
+                nodes.push(json!({"h": h, "fa": fa, "p": parent, "t": 0, "s": f.plain.len(), "a": to_b64(&encrypt_name(&f.name, &f.key.aes)),
                     "k": format!("rootroot:{}", to_b64(&wrap_key(&f.key.to_bytes(), &SHARE)))}));
             }
             return json!([{ "f": nodes }]);
+        }
+        if cmd["a"] == "ufa" {
+            return json!([{"p": format!("http://127.0.0.1:{}/thumbs", self.ports[0])}]);
         }
         let h = cmd["n"].as_str().or(cmd["p"].as_str()).unwrap_or("");
         match self.files.get(h) {
@@ -246,6 +259,33 @@ fn downloads_a_folder() {
     assert!(!base.join("big.bin.part").exists());
     assert!(l.files.iter().all(|f| Engine::already_have(&l, f, &b.out())));
     e.shutdown();
+}
+
+#[test]
+fn finds_copies_uploaded_separately() {
+    use demuse::mega::copies::{self, Clue};
+    let (pic, part) = (data(50_000, 20), data(90_000, 21));
+    let mut other_pic = data(50_000, 22);
+    other_pic[0] = !pic[0];
+    let m = Mega::start(vec![
+        ("aaaaaaaa", remote("pic.jpg", pic.clone(), 1)), ("bbbbbbbb", remote("pic (1).jpg", pic, 2)), ("cccccccc", remote("pic 2.jpg", other_pic, 3)),
+        ("dddddddd", remote("x.part1.rar", part.clone(), 4)), ("eeeeeeee", remote("x.part2.rar", data(90_000, 23), 5)), ("ffffffff", remote("in-x.part1.rar", part, 6)),
+        ("gggggggg", remote("blank 1", vec![0; 70_000], 7)), ("hhhhhhhh", remote("blank 2", vec![0; 70_000], 8)),
+        ("iiiiiiii", remote("alone", data(123, 24), 9)),
+    ], vec![ip(i64::MAX, 0, 0)]);
+    let l = list(&m);
+    let files: Vec<_> = l.files.iter().collect();
+    let search = |slices| {
+        let mut clues = vec![Clue::default(); files.len()];
+        copies::look(&m.api(), &files, slices, &AtomicBool::new(false), |news| news.iter().for_each(|(i, c)| clues[*i].add(*c)));
+        let (of, unsure) = copies::find(&files, &clues, |i| files[i].name.len());
+        let mut pairs: Vec<_> = of.iter().enumerate().filter_map(|(i, j)| Some((files[i].name.as_str(), files[(*j)?].name.as_str()))).collect();
+        pairs.sort();
+        (pairs, unsure)
+    };
+    assert_eq!(search(false), (vec![("pic (1).jpg", "pic.jpg")], 3));
+    assert_eq!(m.served(), 0, "thumbnails were enough");
+    assert_eq!(search(true), (vec![("in-x.part1.rar", "x.part1.rar"), ("pic (1).jpg", "pic.jpg")], 1));
 }
 
 #[test]

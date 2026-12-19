@@ -3,6 +3,8 @@
 A small, fast MEGA downloader for Linux, written in Rust with egui.
 
 - Paste a file or folder link, tick what you want, download.
+- **Skip copies**: one tick leaves out files the link holds more than once, even
+  when they were renamed and uploaded separately.
 - **Smart proxy**: uses your own connection until MEGA's transfer limit hits,
   then finds, tests and ranks public proxies by itself, and goes back when the
   limit resets. Contents are encrypted end to end; proxies never see the key.
@@ -23,6 +25,7 @@ The look follows [Ohman](https://github.com/P4R1H/Ohman); the type is IBM Plex (
 
     demuse <link>                        open the window with a link
     demuse ls <link>                     list what's in it
+    demuse copies <link>                 list files it holds more than once
     demuse get <link> --to <folder>      download without the window
     demuse verify <link> <folder>        check files you already have
 

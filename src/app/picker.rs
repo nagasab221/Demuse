@@ -1,7 +1,9 @@
 //! Choosing what to download from a link.
 
 use super::*;
+use crate::engine::store::ProxyMode;
 use crate::mega::api::{Listing, RemoteFile};
+use crate::mega::copies::{self, Clue};
 use crate::mega::link;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -20,8 +22,15 @@ struct File {
     queued: bool,
 }
 
+enum News {
+    Files(Result<Vec<Listing>, String>),
+    /// About files' contents, by their place in the list.
+    Clues(Vec<(usize, Clue)>),
+    Compared,
+}
+
 pub struct Picker {
-    rx: Receiver<Result<Vec<Listing>, String>>,
+    rx: Receiver<News>,
     cancel: Arc<AtomicBool>,
     error: Option<String>,
     listings: Vec<Listing>,
@@ -29,6 +38,13 @@ pub struct Picker {
     picked: HashSet<usize>,
     search: String,
     dest: String,
+    clues: Vec<Clue>,
+    /// For each file, the one it's a copy of.
+    copy_of: Vec<Option<usize>>,
+    /// Files that may be copies but couldn't be compared.
+    unsure: usize,
+    comparing: bool,
+    skip_copies: bool,
 }
 
 impl Drop for Picker {
@@ -42,6 +58,8 @@ impl Picker {
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let (api, c, text) = (eng.api().clone(), cancel.clone(), text.to_string());
+        // Slices come from where downloads do, which "proxies only" rules out.
+        let slices = eng.view().settings.proxy_mode != ProxyMode::Always;
         std::thread::spawn(move || {
             let links = link::find_all(&text);
             let r = if links.is_empty() {
@@ -52,7 +70,12 @@ impl Picker {
             } else {
                 links.iter().map(|l| api.list(l, &c).map_err(|e| e.to_string())).collect()
             };
-            let _ = tx.send(r);
+            let files: Vec<RemoteFile> = r.iter().flatten().flat_map(|l: &Listing| l.files.clone()).collect();
+            let _ = tx.send(News::Files(r));
+            copies::look(&api, &files.iter().collect::<Vec<_>>(), slices, &c, |news| {
+                let _ = tx.send(News::Clues(news.to_vec()));
+            });
+            let _ = tx.send(News::Compared);
         });
         Picker {
             rx,
@@ -63,6 +86,11 @@ impl Picker {
             picked: HashSet::new(),
             search: String::new(),
             dest: eng.view().settings.dest.display().to_string(),
+            clues: vec![],
+            copy_of: vec![],
+            unsure: 0,
+            comparing: true,
+            skip_copies: false,
         }
     }
 
@@ -71,36 +99,100 @@ impl Picker {
         self.recheck();
     }
 
+    /// Whether "All" should tick this file.
+    fn wanted(&self, i: usize) -> bool {
+        !(self.skip_copies && self.copy_of[i].is_some())
+    }
+
     /// Unticks files that are already complete in the chosen folder.
     fn recheck(&mut self) {
         let dest = PathBuf::from(&self.dest);
-        for (i, f) in self.files.iter_mut().enumerate() {
+        for i in 0..self.files.len() {
+            let f = &mut self.files[i];
             let have = Engine::already_have(&self.listings[f.listing], &f.f, &dest);
             if have != f.have {
                 f.have = have;
-                if have || f.queued { self.picked.remove(&i) } else { self.picked.insert(i) };
+                if have || f.queued || !self.wanted(i) { self.picked.remove(&i) } else { self.picked.insert(i) };
+            }
+        }
+        self.find_copies();
+    }
+
+    /// Works out which files are copies, and unticks new ones if asked to.
+    fn find_copies(&mut self) {
+        let files: Vec<&RemoteFile> = self.files.iter().map(|f| &f.f).collect();
+        // Of each set, one that's downloaded or in the list stays, or else the
+        // shortest name: "a.mp4" before "a (1).mp4".
+        let rank = |i: usize| (!self.files[i].have, !self.files[i].queued, self.files[i].f.name.chars().count());
+        let (of, unsure) = copies::find(&files, &self.clues, rank);
+        let before = std::mem::replace(&mut self.copy_of, of);
+        self.unsure = unsure;
+        if self.skip_copies {
+            for (i, was) in before.iter().enumerate() {
+                match (was.is_some(), self.copy_of[i].is_some()) {
+                    (false, true) => _ = self.picked.remove(&i),
+                    (true, false) => self.tick_again(i),
+                    _ => {}
+                }
             }
         }
     }
 
+    fn tick_again(&mut self, i: usize) {
+        if !self.files[i].have && !self.files[i].queued {
+            self.picked.insert(i);
+        }
+    }
+
+    fn set_skip_copies(&mut self, on: bool) {
+        self.skip_copies = on;
+        for i in (0..self.files.len()).filter(|i| self.copy_of[*i].is_some()).collect::<Vec<_>>() {
+            if on { _ = self.picked.remove(&i) } else { self.tick_again(i) }
+        }
+    }
+
     fn poll(&mut self, eng: &Engine) {
-        match self.rx.try_recv() {
-            Ok(Ok(l)) => {
-                self.listings = l;
-                let queued = eng.handles();
-                for (n, l) in self.listings.iter().enumerate() {
-                    for f in &l.files {
-                        let q = queued.contains(&f.handle);
-                        if !q {
-                            self.picked.insert(self.files.len());
+        let mut learnt = false;
+        while let Ok(news) = self.rx.try_recv() {
+            match news {
+                News::Files(Ok(l)) => {
+                    self.listings = l;
+                    let queued = eng.handles();
+                    for (n, l) in self.listings.iter().enumerate() {
+                        for f in &l.files {
+                            let q = queued.contains(&f.handle);
+                            if !q {
+                                self.picked.insert(self.files.len());
+                            }
+                            self.files.push(File { listing: n, f: f.clone(), have: false, queued: q });
                         }
-                        self.files.push(File { listing: n, f: f.clone(), have: false, queued: q });
                     }
+                    self.clues = vec![Clue::default(); self.files.len()];
+                    self.copy_of = vec![None; self.files.len()];
+                    self.recheck();
                 }
-                self.recheck();
+                News::Files(Err(e)) => self.error = Some(e),
+                News::Clues(v) => {
+                    v.into_iter().for_each(|(i, c)| self.clues[i].add(c));
+                    learnt = true;
+                }
+                News::Compared => self.comparing = false,
             }
-            Ok(Err(e)) => self.error = Some(e),
-            Err(_) => {}
+        }
+        if learnt {
+            self.find_copies();
+        }
+    }
+
+    /// Whether everything "All" would tick is ticked.
+    fn all_ticked(&self, which: &[usize]) -> bool {
+        let mut w = which.iter().filter(|i| self.wanted(**i)).peekable();
+        w.peek().is_some() && w.all(|i| self.picked.contains(i))
+    }
+
+    fn toggle(&mut self, which: &[usize], on: bool) {
+        for i in which {
+            if !on { self.picked.remove(i); } else if self.wanted(*i) { self.picked.insert(*i); }
         }
     }
 
@@ -173,11 +265,12 @@ impl App {
         let lines = pk.lines();
         let shown: Vec<usize> = lines.iter().filter_map(|l| if let Line::File(i) = l { Some(*i) } else { None }).collect();
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-            let all = !shown.is_empty() && shown.iter().all(|i| pk.picked.contains(i));
+            let all = pk.all_ticked(&shown);
             if w::check(ui, all).clicked() {
-                toggle(&mut pk.picked, &shown, !all);
+                pk.toggle(&shown, !all);
             }
             ui.label(RichText::new(if pk.search.trim().is_empty() { "All files" } else { "All that match" }).color(p.sub));
+            copies_check(ui, p, pk);
             if pk.files.len() > 8 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| w::field(ui, "pick-search", &mut pk.search, "Filter by name", 180.0));
             }
@@ -230,9 +323,32 @@ fn count(n: usize) -> String {
     if n == 1 { "1 file".into() } else { format!("{n} files") }
 }
 
-fn toggle(picked: &mut HashSet<usize>, which: &[usize], on: bool) {
-    for i in which {
-        if on { picked.insert(*i) } else { picked.remove(i) };
+/// "Skip copies", shown once a link turns out to hold any.
+fn copies_check(ui: &mut Ui, p: &Palette, pk: &mut Picker) {
+    let (n, size) = pk.copy_of.iter().zip(&pk.files).filter(|(c, _)| c.is_some()).fold((0, 0), |(n, s), (_, f)| (n + 1, s + f.f.size));
+    if n == 0 && !pk.comparing && !pk.skip_copies {
+        return;
+    }
+    ui.add_space(14.0);
+    let on = pk.skip_copies;
+    let mut clicked = w::check(ui, on).clicked();
+    let text = match n {
+        0 if pk.comparing => "Skip copies".to_string(),
+        0 => "No copies".to_string(),
+        1 => format!("Skip 1 copy · {}", fmt::size(size)),
+        n => format!("Skip {n} copies · {}", fmt::size(size)),
+    };
+    let label = ui.add(egui::Label::new(RichText::new(text).color(p.sub)).selectable(false).sense(Sense::click()));
+    clicked |= label.clicked();
+    let mut tip = "Unticks files this link holds more than once, and keeps one of each.".to_string();
+    if pk.comparing {
+        ui.add(egui::Spinner::new().size(11.0).color(p.faint)).on_hover_text("Still comparing files of the same size");
+    } else if pk.unsure > 0 {
+        tip += &format!(" {} more may be copies but couldn't be compared, so they stay ticked.", count(pk.unsure));
+    }
+    label.on_hover_text(tip);
+    if clicked {
+        pk.set_skip_copies(!on);
     }
 }
 
@@ -244,15 +360,15 @@ fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line) {
     }
     let (on, name, note, indent, ink) = match line {
         Line::Folder(label, files) => {
-            let n = files.iter().filter(|i| pk.picked.contains(i)).count();
             let size = files.iter().map(|i| pk.files[*i].f.size).sum::<u64>();
-            (n == files.len(), label.clone(), format!("{}, {}", count(files.len()), fmt::size(size)), 0.0, p.sub)
+            (pk.all_ticked(files), label.clone(), format!("{}, {}", count(files.len()), fmt::size(size)), 0.0, p.sub)
         }
         Line::File(i) => {
             let f = &pk.files[*i];
             let note = match () {
                 _ if f.queued => "In the list".into(),
                 _ if f.have => "Already downloaded".into(),
+                _ if pk.copy_of[*i].is_some() => format!("Copy · {}", fmt::size(f.f.size)),
                 _ => fmt::size(f.f.size),
             };
             (pk.picked.contains(i), f.f.name.clone(), note, if pk.listings[f.listing].is_folder { 16.0 } else { 0.0 }, p.ink)
@@ -269,8 +385,11 @@ fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line) {
     painter.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, ink);
     if ticked || resp.clicked() {
         match line {
-            Line::Folder(_, files) => toggle(&mut pk.picked, files, !on),
-            Line::File(i) if !pk.files[*i].queued => toggle(&mut pk.picked, &[*i], !on),
+            Line::Folder(_, files) => pk.toggle(files, !on),
+            Line::File(i) if !pk.files[*i].queued => {
+                // Ticking one by hand counts even for a copy.
+                if on { pk.picked.remove(i) } else { pk.picked.insert(*i) };
+            }
             _ => {}
         }
     }

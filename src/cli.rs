@@ -4,6 +4,7 @@ use crate::engine::store::{ProxyMode, Status, Store};
 use crate::engine::{totals, Engine, RouteView};
 use crate::fmt;
 use crate::mega::api::{Api, Listing};
+use crate::mega::copies::{self, Clue};
 use crate::mega::{crypto, link};
 use std::collections::HashMap;
 use std::io::Write;
@@ -17,6 +18,7 @@ Demuse, a MEGA downloader
   demuse                         open the window
   demuse <link>                  open the window with a link
   demuse ls <link>               list what a link holds
+  demuse copies <link>           list the files it holds more than once
   demuse get <link> [options]    download without a window
       --to <folder>              where to (default: this folder)
       --only <text>              only files whose name contains this
@@ -43,6 +45,23 @@ pub fn ls(text: &str) -> Result<(), String> {
         }
         println!("{} files, {} in “{}”", l.files.len(), fmt::size(l.files.iter().map(|f| f.size).sum()), l.title);
     }
+    Ok(())
+}
+
+/// Lists copies, each with the file it's a copy of.
+pub fn copies(text: &str) -> Result<(), String> {
+    let listings = list(text)?;
+    let files: Vec<_> = listings.iter().flat_map(|l| &l.files).collect();
+    let mut clues = vec![Clue::default(); files.len()];
+    copies::look(&Api::default(), &files, true, &AtomicBool::new(false), |news| news.iter().for_each(|(i, c)| clues[*i].add(*c)));
+    let (of, unsure) = copies::find(&files, &clues, |i| files[i].name.chars().count());
+    let (mut n, mut size) = (0, 0);
+    for (i, j) in of.iter().enumerate().filter_map(|(i, j)| Some((i, (*j)?))) {
+        println!("{:>9}  {}  =  {}", fmt::size(files[i].size), files[i].name, files[j].name);
+        n += 1;
+        size += files[i].size;
+    }
+    println!("{n} copies, {}, among {} files; {unsure} more couldn't be compared", fmt::size(size), files.len());
     Ok(())
 }
 
