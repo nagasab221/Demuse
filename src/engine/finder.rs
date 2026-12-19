@@ -74,13 +74,19 @@ impl Scores {
     }
 }
 
-const TESTERS: usize = 64;
+/// Proxies that last are busy ones: most take 5 to 20 seconds to answer, and
+/// those quick to answer are soon gone. So be patient, and test many at once.
+const TESTERS: usize = 160;
+const ANSWER: Duration = Duration::from_secs(25);
+/// For taking the connection at all. Covers two lost attempts.
+const CONNECT: Duration = Duration::from_secs(8);
 /// Addresses tried at the same time.
-const AT_ONCE: usize = 120;
+const AT_ONCE: usize = 240;
 /// How long an address is left alone that didn't answer, or answered but was
 /// no use. Not long: free proxies come and go within minutes.
 const DEAD_FOR: Duration = Duration::from_secs(12 * 60);
 const USELESS_FOR: Duration = Duration::from_secs(5 * 60);
+const VETERAN_FOR: Duration = Duration::from_secs(3 * 60);
 /// After this long the lists are fetched again, as new entries work best.
 const ROUND: Duration = Duration::from_secs(6 * 60);
 
@@ -194,6 +200,7 @@ impl Engine {
         fastrand::shuffle(&mut lists); // who gets the entries that several have
         let mut queues: Vec<Vec<ProxyAddr>> = vec![vec![]; self.sources.len()];
         let mut seen = HashSet::new();
+        let mut veterans;
         let total = {
             let mut g = self.lock();
             let now = Instant::now();
@@ -202,7 +209,12 @@ impl Engine {
                 queues[i] = l.into_iter().filter(|a| seen.insert(*a) && !g.dead.contains_key(a) && g.pool.worth_testing(a, now)).collect();
             }
             g.scores.begin(queues.len());
-            g.finder.total = queues.iter().map(Vec::len).sum();
+            veterans = g.pool.veterans(now).into_iter().filter(|a| !g.dead.contains_key(a)).collect::<Vec<_>>();
+            veterans.reverse(); // they're taken from the end
+            for q in &mut queues {
+                q.retain(|a| !g.pool.is_veteran(a));
+            }
+            g.finder.total = veterans.len() + queues.iter().map(Vec::len).sum::<usize>();
             g.finder.total
         };
         let from = Mutex::new(HashMap::new());
@@ -225,7 +237,11 @@ impl Engine {
                     let took = self.reach();
                     if pace.lock().unwrap().checked(took) {
                         let now = Instant::now();
-                        self.lock().dead.extend(before.into_iter().map(|(a, rest)| (a, now + rest)));
+                        let mut g = self.lock();
+                        for (a, rest) in before {
+                            let rest = if g.pool.is_veteran(&a) { VETERAN_FOR } else { rest };
+                            g.dead.insert(a, now + rest);
+                        }
                     }
                     last = Instant::now();
                 }
@@ -236,14 +252,13 @@ impl Engine {
                     if quit.load(Ordering::Relaxed) || self.enough() {
                         continue; // just empty the queue
                     }
-                    let p = Patience { cancel: quit, connect: Duration::from_secs(4), stall: Duration::from_secs(7) };
+                    let p = Patience { cancel: quit, connect: CONNECT, stall: ANSWER };
                     let (a, r) = test(&aims, turn.fetch_add(1, Ordering::Relaxed), a, p);
                     let mut g = self.lock();
                     match r {
                         Ok(Probe::Open(_)) => {
                             g.pool.add_ready(a);
-                            let a = ProxyAddr { scheme: if a.scheme == Scheme::Plain { Scheme::Http } else { a.scheme }, ..a };
-                            if let Some(i) = from.lock().unwrap().get(&a) {
+                            if let Some(i) = from.lock().unwrap().get(&a.tunnel()) {
                                 g.scores.worked(*i);
                             }
                             found.fetch_add(1, Ordering::Relaxed);
@@ -260,6 +275,9 @@ impl Engine {
             }
             let next = || {
                 let mut g = self.lock();
+                if let Some(a) = veterans.pop() {
+                    return Some(a);
+                }
                 loop {
                     let i = g.scores.choose(|i| !queues[i].is_empty())?;
                     let a = queues[i].pop()?;
@@ -272,7 +290,7 @@ impl Engine {
                 }
             };
             let more = || (!quit.load(Ordering::Relaxed) && !self.enough() && began.elapsed() < ROUND).then(|| pace.lock().unwrap().take(Instant::now()));
-            scan::scan(next, AT_ONCE, Duration::from_millis(2500), more, |a, up| {
+            scan::scan(next, AT_ONCE, CONNECT, more, |a, up| {
                 self.lock().finder.tested += 1;
                 if up {
                     let _ = send.send(a);

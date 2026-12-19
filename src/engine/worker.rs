@@ -98,8 +98,9 @@ impl Engine {
         };
         let p = Patience {
             cancel: &t.cancel,
-            connect: Duration::from_secs(if via.is_some() { 6 } else { 10 }),
-            stall: Duration::from_secs(if via.is_some() { 12 } else { 20 }),
+            connect: Duration::from_secs(10),
+            // The proxies that last are often slow to start.
+            stall: Duration::from_secs(if via.is_some() { 30 } else { 20 }),
         };
         if !conn.as_ref().is_some_and(|c| c.fits(&url)) {
             *conn = match Conn::open(&url, via, p) {

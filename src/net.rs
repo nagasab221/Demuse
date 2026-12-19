@@ -66,6 +66,11 @@ impl std::fmt::Display for ProxyAddr {
 }
 
 impl ProxyAddr {
+    /// How to ask it for a tunnel; plain ones may be able to after all.
+    pub fn tunnel(self) -> ProxyAddr {
+        ProxyAddr { scheme: if self.scheme == Scheme::Plain { Scheme::Http } else { self.scheme }, ..self }
+    }
+
     /// `1.2.3.4:80`, `http://1.2.3.4:80` or `socks5://1.2.3.4:1080`.
     pub fn parse(s: &str, default: Scheme) -> Option<ProxyAddr> {
         let s = s.trim().trim_end_matches('/');

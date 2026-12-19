@@ -13,6 +13,9 @@ const MAX_CONNS: usize = 12;
 const PORTS: usize = 4;
 /// One that has delivered this much gets another chance after it fails.
 const PROVEN: u64 = 1 << 20;
+/// Proven ones are remembered this long, and no more than this many.
+const REMEMBER: u64 = 5 * 24 * 3600;
+const VETERANS: usize = 500;
 /// How many untried proxies may carry a piece at the same time.
 const MAX_TRIALS: usize = 16;
 
@@ -54,6 +57,9 @@ impl Proxy {
 #[derive(Default, Debug)]
 pub struct Pool {
     map: HashMap<ProxyAddr, Proxy>,
+    /// Every one that has delivered, and when it last did (Unix time). Many
+    /// come back after hours, so the search starts with these.
+    veterans: HashMap<ProxyAddr, u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,6 +68,12 @@ struct Saved {
     /// Unix time its limit resets, for limited ones.
     #[serde(default)]
     until: Option<u64>,
+    /// When it last delivered, for proven ones.
+    #[serde(default)]
+    worked: Option<u64>,
+    /// Not working when this was saved.
+    #[serde(default)]
+    down: bool,
 }
 
 fn unix_now() -> u64 {
@@ -95,6 +107,7 @@ impl Pool {
 
     /// Stops using a proxy for good.
     pub fn discard(&mut self, a: &ProxyAddr) {
+        self.veterans.remove(a);
         if let Some(p) = self.map.get_mut(a) {
             (p.state, p.speed, p.falls) = (State::Down, 0.0, u32::MAX);
             p.until = Some(Instant::now());
@@ -108,6 +121,17 @@ impl Pool {
         [*a, ProxyAddr { scheme: Scheme::Plain, ..*a }].iter().filter_map(|a| self.map.get(a)).all(|p| {
             matches!(p.state, State::Limited | State::Down) && p.until.is_none_or(|u| u <= now)
         })
+    }
+
+    /// Proven ones that aren't in use, latest first, in the form to test them.
+    pub fn veterans(&self, now: Instant) -> Vec<ProxyAddr> {
+        let mut v: Vec<_> = self.veterans.iter().map(|(a, t)| (*t, a.tunnel())).filter(|(_, a)| self.worth_testing(a, now)).collect();
+        v.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        v.into_iter().map(|(_, a)| a).collect()
+    }
+
+    pub fn is_veteran(&self, a: &ProxyAddr) -> bool {
+        self.veterans.contains_key(a) || self.veterans.contains_key(&ProxyAddr { scheme: Scheme::Plain, ..*a })
     }
 
     pub fn add_ready(&mut self, a: ProxyAddr) {
@@ -177,6 +201,9 @@ impl Pool {
                 p.state = State::Good;
                 p.fails = 0;
                 p.cap = (p.cap + 1).min(MAX_CONNS);
+                if p.bytes.load(Ordering::Relaxed) >= PROVEN {
+                    self.veterans.insert(*a, unix_now());
+                }
             }
         }
     }
@@ -187,7 +214,7 @@ impl Pool {
         p.fails += 1;
         p.failed_at = Some(now);
         p.cap = (p.cap / 2).max(1);
-        let patience = if p.state == State::Good { 4 } else { 1 };
+        let patience = if p.state == State::Good { 4 } else { 2 };
         if p.fails >= patience && matches!(p.state, State::Ready | State::Good) {
             p.state = State::Down;
             p.speed = 0.0;
@@ -217,22 +244,34 @@ impl Pool {
 
     /// The ones worth remembering between sessions.
     pub fn save(&self, now: Instant) -> Vec<u8> {
-        let list: Vec<Saved> = self
+        let mut list: Vec<Saved> = self
             .map
             .iter()
             .filter(|(_, p)| matches!(p.state, State::Good | State::Ready | State::Limited))
             .map(|(a, p)| Saved {
                 proxy: a.to_string(),
                 until: p.until.map(|u| unix_now() + u.saturating_duration_since(now).as_secs()),
+                worked: self.veterans.get(a).copied(),
+                down: false,
             })
             .collect();
+        let up: std::collections::HashSet<String> = list.iter().map(|s| s.proxy.clone()).collect();
+        let mut rest: Vec<Saved> = self.veterans.iter().map(|(a, t)| Saved { proxy: a.to_string(), until: None, worked: Some(*t), down: true }).collect();
+        rest.retain(|s| !up.contains(&s.proxy) && s.worked.is_some_and(|t| t + REMEMBER > unix_now()));
+        rest.sort_by_key(|s| std::cmp::Reverse(s.worked));
+        rest.truncate(VETERANS);
+        list.extend(rest);
         serde_json::to_vec_pretty(&list).unwrap_or_default()
     }
 
     pub fn load(&mut self, data: &[u8], now: Instant) {
         for s in serde_json::from_slice::<Vec<Saved>>(data).unwrap_or_default() {
             let Some(a) = ProxyAddr::parse(&s.proxy, Scheme::Http) else { continue };
+            if let Some(t) = s.worked {
+                self.veterans.insert(a, t);
+            }
             match s.until.map(|u| u.saturating_sub(unix_now())) {
+                _ if s.down => {}
                 Some(left) if left > 0 => self.add_limited(a, Some(left), now),
                 _ => self.add_ready(a),
             }
@@ -309,6 +348,31 @@ mod tests {
         assert_eq!(p.get(&addr(4)).unwrap().state, State::Down);
         p.refresh(now + Duration::from_secs(21 * 60));
         assert!(p.get(&addr(4)).is_none());
+    }
+
+    #[test]
+    fn proven_ones_are_remembered() {
+        let mut p = Pool::default();
+        let now = Instant::now();
+        let plain = ProxyAddr { scheme: Scheme::Plain, ..addr(7) };
+        for a in [addr(6), plain, addr(8)] {
+            p.add_ready(a);
+            p.get(&a).unwrap().bytes.store(if a == addr(8) { 5 } else { 5 << 20 }, Ordering::Relaxed);
+            p.succeeded(&a);
+        }
+        assert!(p.veterans(now).is_empty(), "still in use");
+        for a in [addr(6), plain, addr(8)] {
+            (0..4).for_each(|_| p.failed(&a, now));
+        }
+        let later = now + Duration::from_secs(3600);
+        let mut q = Pool::default();
+        q.load(&p.save(now), now);
+        let mut v = q.veterans(later);
+        v.sort();
+        assert_eq!(v, [addr(6), addr(7)], "but not the one that brought next to nothing");
+        assert!(q.is_veteran(&addr(7)) && !q.is_veteran(&addr(8)) && q.pick().is_none());
+        q.discard(&plain);
+        assert_eq!(q.veterans(later), [addr(6)]);
     }
 
     #[test]

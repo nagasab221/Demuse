@@ -682,7 +682,7 @@ impl Engine {
             let until = Instant::now() + Duration::from_secs(6 * 3600);
             for a in &unsure {
                 g.pool.discard(a);
-                g.dead.insert(ProxyAddr { scheme: net::Scheme::Http, ..*a }, until);
+                g.dead.insert(a.tunnel(), until);
             }
         }
         let Some(it) = g.items.iter_mut().find(|i| i.e.id == e.id) else { return };
@@ -757,7 +757,7 @@ impl Engine {
             // Nothing to download with. Known dead ones aren't tried again, so
             // a fruitless round only has the lists' new entries to go through.
             _ if good + ready == 0 => since.is_none_or(|s| s > [10, 30, 60, 90][f.barren.min(3) as usize]),
-            _ => good < 15 && ready < 10 && since.is_none_or(|s| s > 45),
+            _ => good < 20 && ready < 12 && since.is_none_or(|s| s > 45),
         };
         if !f.running && (due || std::mem::take(&mut f.asked)) {
             (f.running, f.tested, f.total) = (true, 0, 0);
