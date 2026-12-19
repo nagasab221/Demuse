@@ -63,9 +63,9 @@ pub(crate) fn probe(url: &Url, via: Option<ProxyAddr>, size: u64, p: Patience) -
 
 impl Engine {
     /// One round: gather, shuffle, test, stopping early once there's plenty.
-    pub(super) fn find_round(&self, t: &Transfer) {
+    pub(super) fn find_round(&self, files: &[Arc<Transfer>]) {
         let found = AtomicUsize::new(0);
-        self.find(t, &found);
+        self.find(files, &found);
         let mut g = self.lock();
         g.finder.barren = if found.into_inner() > 0 { 0 } else { g.finder.barren + 1 };
         g.finder.running = false;
@@ -79,8 +79,13 @@ impl Engine {
         net::Conn::open(&u, None, p).ok().map(|_| t.elapsed())
     }
 
-    fn find(&self, t: &Transfer, found: &AtomicUsize) {
-        let Ok(url) = t.url(&self.api) else { return };
+    fn find(&self, files: &[Arc<Transfer>], found: &AtomicUsize) {
+        // Several files, as one whose server has trouble would fail every proxy.
+        let aims: Vec<(Url, u64)> = files.iter().filter_map(|t| Some((t.url(&self.api).ok()?, t.size))).collect();
+        if aims.is_empty() {
+            return;
+        }
+        let turn = AtomicUsize::new(0);
         let quit = &self.stop;
         // Without a working connection every proxy would look dead.
         let Some(usual) = self.reach() else { return };
@@ -144,7 +149,8 @@ impl Engine {
                         continue; // just empty the queue
                     }
                     let p = Patience { cancel: quit, connect: Duration::from_secs(4), stall: Duration::from_secs(7) };
-                    let r = probe(&url, Some(a), t.size, p);
+                    let (url, size) = &aims[turn.fetch_add(1, Ordering::Relaxed) % aims.len()];
+                    let r = probe(url, Some(a), *size, p);
                     let mut g = self.lock();
                     match r {
                         Ok(Probe::Open) => {

@@ -705,8 +705,8 @@ impl Engine {
         };
         if !f.running && (due || std::mem::take(&mut f.asked)) {
             (f.running, f.tested, f.total) = (true, 0, 0);
-            let (me, t) = (self.clone(), active[0].clone());
-            spawn("finder", move || me.find_round(&t));
+            let (me, files) = (self.clone(), active.iter().take(5).cloned().collect::<Vec<_>>());
+            spawn("finder", move || me.find_round(&files));
         }
     }
 

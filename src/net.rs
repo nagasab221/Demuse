@@ -265,8 +265,8 @@ impl Conn {
         self.pos = 0;
         let start = Instant::now();
         let end = loop {
-            if let Some(i) = find(&self.buf, b"\r\n\r\n") {
-                break i + 4;
+            if let Some(i) = head_end(&self.buf) {
+                break i;
             }
             if self.buf.len() > 64 * 1024 {
                 return fail("oversized response");
@@ -275,7 +275,7 @@ impl Conn {
         };
         let text = String::from_utf8_lossy(&self.buf[..end]).into_owned();
         self.pos = end;
-        let mut lines = text.split("\r\n");
+        let mut lines = text.lines();
         let status = lines
             .next()
             .filter(|l| l.starts_with("HTTP/1."))
@@ -410,6 +410,16 @@ impl Conn {
     }
 }
 
+/// Where a response's header ends. Some of MEGA's storage servers end lines,
+/// or even the header, with a bare line feed, so either kind will do.
+fn head_end(buf: &[u8]) -> Option<usize> {
+    (0..buf.len()).filter(|i| buf[*i] == b'\n').find_map(|i| match &buf[i + 1..] {
+        [b'\n', ..] => Some(i + 2),
+        [b'\r', b'\n', ..] => Some(i + 3),
+        _ => None,
+    })
+}
+
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
@@ -466,7 +476,7 @@ fn http_tunnel(s: &mut Stream, url: &Url, p: Patience) -> Res<()> {
     send(s, format!("CONNECT {at} HTTP/1.1\r\nHost: {at}\r\n\r\n").as_bytes(), p)?;
     // One byte at a time, so nothing that follows the header is swallowed.
     let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
+    while head_end(&head).is_none() {
         if head.len() > 8192 {
             return fail("bad proxy answer");
         }
@@ -537,6 +547,28 @@ pub fn fetch(method: &str, url: &Url, body: Option<&[u8]>, limit: usize, p: Pati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn understands_sloppy_headers() {
+        use std::io::{Read, Write};
+        // As really sent by one of MEGA's servers.
+        let sloppy = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nAccess-Control-Allow-Origin: *\nAccess-Control-Allow-Headers: xAccess-Control-Max-Age: 86400\nCache-Control: no-store\n\r\n";
+        for head in [sloppy, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", "HTTP/1.1 200 OK\nContent-Length: 5\n\n"] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/x", l.local_addr().unwrap())).unwrap();
+            std::thread::spawn(move || {
+                let mut s = l.accept().unwrap().0;
+                let _ = s.read(&mut [0; 1024]);
+                s.write_all(head.as_bytes()).unwrap();
+                s.write_all(b"\r\n\n\na").unwrap(); // the body may look like an ending too
+                let _ = s.read(&mut [0; 1]);
+            });
+            let no = AtomicBool::new(false);
+            let p = Patience { cancel: &no, connect: Duration::from_secs(2), stall: Duration::from_secs(2) };
+            let (h, body) = fetch("GET", &url, None, 100, p).unwrap();
+            assert_eq!((h.status, h.length, &body[..]), (200, Some(5), &b"\r\n\n\na"[..]), "{head:?}");
+        }
+    }
 
     #[test]
     fn urls_and_proxies() {
