@@ -403,16 +403,21 @@ fn switches_to_proxies_and_back() {
 
 #[test]
 fn plain_proxies_help_and_are_not_trusted() {
-    // The own connection brings 2 MB, then nothing more: enough for each of its
-    // connections to finish a block. Plain proxies are checked against the first.
-    let m = Mega::start(vec![("aaaaaaaa", remote("film.mp4", data(6_000_000, 30), 30))],
-        vec![ip(2_000_000, 9999, 0), ip(i64::MAX, 0, 400_000), ip(i64::MAX, 0, 0), ip(i64::MAX, 0, 400_000)]);
-    *m.proxies.lock().unwrap() = [m.plain_proxy(1, 0), m.plain_proxy(2, 1), m.plain_proxy(3, 2)].join("\n");
+    // The own connection brings a few MB, then nothing more. That has to leave
+    // plenty for both proxies.
+    let m = Mega::start(vec![("aaaaaaaa", remote("film.mp4", data(10_000_000, 30), 30))],
+        vec![ip(1_000_000, 9999, 0), ip(i64::MAX, 0, 400_000), ip(i64::MAX, 0, 0), ip(i64::MAX, 0, 400_000)]);
     let b = Bench::new("plain");
     let l = list(&m);
-    let e = b.engine(&m, |_| {});
+    // Plain proxies are checked against the file's first block, so that has to be
+    // there before they are: one connection fetches it before any other.
+    let e = b.engine(&m, |s| s.conns_per_file = 1);
     e.add(&l, &l.files, &b.out());
-    let v = wait(&e, 20, "plain proxies", |v| v.proxies.iter().filter(|p| p.bytes > 300_000).count() == 2);
+    wait(&e, 10, "the first block", |v| v.rows[0].done >= 256 * 1024);
+    *m.proxies.lock().unwrap() = [m.plain_proxy(1, 0), m.plain_proxy(2, 1), m.plain_proxy(3, 2)].join("\n");
+    e.find_proxies();
+    // A block from each will do: how the rest is shared out is up to chance.
+    let v = wait(&e, 20, "plain proxies", |v| v.proxies.iter().filter(|p| p.bytes > 200_000).count() == 2);
     assert!(v.proxies.iter().all(|p| p.addr.scheme == Scheme::Plain));
     assert!(m.ips[2].served.load(SeqCst) < 20_000, "the one that failed the test brought nothing");
     assert!(!all_done(&e.view()));
@@ -420,7 +425,7 @@ fn plain_proxies_help_and_are_not_trusted() {
     // The sly one spoils the file. That shows, and it's downloaded again.
     wait(&e, 60, "a sound file", all_done);
     assert!(std::fs::read(b.out().join("Test share/Completed/film.mp4")).unwrap() == m.files["aaaaaaaa"].plain);
-    assert!(m.served() > 7_000_000, "it took two goes");
+    assert!(m.served() > 13_000_000, "it took two goes");
     e.shutdown();
 }
 

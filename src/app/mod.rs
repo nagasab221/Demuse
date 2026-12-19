@@ -10,7 +10,7 @@ mod testing;
 pub mod tray;
 
 use crate::engine::store::Status;
-use crate::engine::{average, totals, Engine, RouteView, View};
+use crate::engine::{average, Engine, OpRow, RouteView, View};
 use crate::power::Power;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, mix, Palette, ThemeChoice};
@@ -47,6 +47,18 @@ impl Filter {
             Filter::Failed => s == Status::Failed,
         }
     }
+
+    /// Whether a download belongs here; of its files only those that
+    /// [`shows`](Self::shows) agrees to are listed.
+    fn has(self, o: &OpRow) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Active => o.active,
+            Filter::Waiting => o.left > 0 && !o.active,
+            Filter::Done => o.complete(),
+            Filter::Failed => o.failed > 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +70,17 @@ enum Page {
     Settings,
 }
 
+/// Files waiting for a yes before they're removed.
+#[derive(Clone)]
+struct Removal {
+    ids: Vec<u64>,
+    question: &'static str,
+    name: String,
+    /// Unfinished data that would be deleted, and finished files that stay.
+    lost: u64,
+    kept: usize,
+}
+
 pub struct App {
     eng: Arc<Engine>,
     applied: Option<Palette>,
@@ -67,9 +90,7 @@ pub struct App {
     page: Page,
     /// The custom limit while it's being typed.
     custom: Option<String>,
-    /// Files waiting for "delete what's downloaded?", what to call them, and
-    /// how much that is.
-    removing: Option<(Vec<u64>, String, u64)>,
+    removing: Option<Removal>,
     list: list::List,
     folder_choice: Option<(bool, Receiver<Option<std::path::PathBuf>>)>,
     inbox: Receiver<tray::Msg>,
@@ -230,7 +251,7 @@ impl App {
         self.limiter(&mut slot, p, v);
 
         let (done, size) = v.current().map_or((0, 0), |o| (o.done, o.size));
-        let average = average(&v.history[v.history.len().saturating_sub(60)..]);
+        let average = typical(v);
         let mut x = rect.left() + 274.0;
         if done < size && average > 2048.0 && !v.settings.paused {
             for (i, word) in fmt::time(((size - done) as f64 / average) as u64).split(' ').enumerate() {
@@ -526,6 +547,11 @@ impl App {
         let busy = v.route != RouteView::Idle || v.finder.running || self.picker.is_some() || v.rows.iter().any(|r| r.status == Status::Checking);
         ctx.request_repaint_after(Duration::from_millis(if busy { 250 } else { 1000 }));
     }
+}
+
+/// The speed lately, for steady estimates.
+fn typical(v: &View) -> f64 {
+    average(&v.history[v.history.len().saturating_sub(60)..])
 }
 
 /// Rounded down, so it only says 100% when that's true.

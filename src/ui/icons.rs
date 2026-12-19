@@ -12,6 +12,7 @@ pub enum Icon {
     Retry,
     Top,
     Folder,
+    File,
     Close,
     Gear,
     Download,
@@ -53,6 +54,10 @@ pub fn paint(p: &Painter, c: Pos2, icon: Icon, color: Color32) {
         }
         Icon::Folder => {
             line(&[(-5.5, 4.2), (-5.5, -4.0), (-1.6, -4.0), (-0.2, -2.4), (5.5, -2.4), (5.5, 4.2), (-5.5, 4.2)]);
+        }
+        Icon::File => {
+            line(&[(-3.8, -5.0), (0.8, -5.0), (3.8, -2.0), (3.8, 5.0), (-3.8, 5.0), (-3.8, -5.0)]);
+            line(&[(0.8, -5.0), (0.8, -2.0), (3.8, -2.0)]);
         }
         Icon::Close => {
             line(&[(-3.8, -3.8), (3.8, 3.8)]);

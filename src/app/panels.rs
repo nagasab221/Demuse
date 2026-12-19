@@ -29,20 +29,22 @@ impl App {
                 self.eng.set_power(None);
             }
         }
-        if let Some((ids, name, done)) = self.removing.clone() {
+        if let Some(gone) = self.removing.clone() {
             let r = w::modal("remove", ctx).show(ctx, |ui| {
                 ui.set_width(330.0);
-                ui.heading(if ids.len() == 1 { "Remove this download?" } else { "Remove these downloads?" });
+                ui.heading(gone.question);
                 ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(&name).color(p.sub)).truncate());
-                if done > 0 {
-                    ui.label(RichText::new(format!("The {} downloaded so far will be deleted.", fmt::size(done))).color(p.sub));
+                ui.add(egui::Label::new(RichText::new(&gone.name).color(p.sub)).truncate());
+                let lost = format!("{} of unfinished files will be deleted.", fmt::size(gone.lost));
+                let kept = if gone.kept == 1 { "The finished file stays in its folder.".into() } else { format!("The {} finished files stay in their folder.", gone.kept) };
+                for (_, text) in [(gone.lost > 0, lost), (gone.kept > 0, kept)].into_iter().filter(|(say, _)| *say) {
+                    ui.label(RichText::new(text).color(p.sub));
                 }
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     let yes = w::button(ui, "Remove", Kind::Danger, true).clicked();
                     if yes {
-                        self.eng.remove(&ids);
+                        self.eng.remove(&gone.ids);
                     }
                     yes | w::button(ui, "Keep", Kind::Soft, true).clicked()
                 })

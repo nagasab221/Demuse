@@ -119,8 +119,10 @@ pub fn demo(mut v: View) -> View {
     for i in 0..3u64 {
         v.rows.push(Row { id: 310 + i, op: 4, name: format!("Seminar {i}.mp4"), folder: v.settings.dest.join("Seminars"), size: 400 * MB, ..first.clone() });
     }
+    v.rows.push(Row { id: 320, op: 5, name: "Atlas.zip".into(), folder: v.settings.dest.clone(), size: 1900 * MB, done: 1900 * MB, status: Status::Done, ..first.clone() });
+    v.rows.push(Row { id: 321, op: 6, name: "Notes.rar".into(), folder: v.settings.dest.clone(), size: 900 * MB, done: 333 * MB, status: Status::Paused, ..first.clone() });
     let op = |id, title: &str| Op { id, title: title.into(), share: None };
-    v.ops = op_rows(&v.rows, &[op(1, "Holiday"), op(2, "Ophthalmology"), op(3, "Textbook.pdf"), op(4, "Seminars")]);
+    v.ops = op_rows(&v.rows, &[op(1, "Holiday"), op(2, "Ophthalmology"), op(3, "Textbook.pdf"), op(4, "Seminars"), op(5, "Atlas.zip"), op(6, "Notes.rar")]);
     v.speed = 1_276_000.0;
     v.history = (0..120).map(|i| 1.1e6 + ((i as f32) * 0.21).sin() * 2.4e5 + ((i as f32) * 0.07).cos() * 1.8e5).collect();
     v.route = RouteView::Proxies { resets_in: Some(12_786) };

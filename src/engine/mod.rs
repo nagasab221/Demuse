@@ -239,10 +239,16 @@ pub struct OpRow {
     /// Bytes, counted like [`totals`] does.
     pub done: u64,
     pub size: u64,
-    active: bool,
+    pub speed: f64,
+    pub conns: usize,
+    /// Files being downloaded, and any being downloaded or checked.
+    pub running: usize,
+    pub active: bool,
+    pub queued: bool,
+    /// Everything still to come has high priority.
+    pub high: bool,
     /// Something in it goes first.
     rush: bool,
-    queued: bool,
     /// The place of the first file that's still to come.
     first: usize,
 }
@@ -274,11 +280,15 @@ pub fn op_rows(rows: &[Row], ops: &[Op]) -> Vec<OpRow> {
             }
             s => {
                 if o.left == 0 {
-                    o.first = n;
+                    (o.first, o.high) = (n, true);
                 }
                 o.left += 1;
                 o.active |= matches!(s, Status::Active | Status::Checking);
+                o.running += (s == Status::Active) as usize;
                 o.rush |= s == Status::Active && r.high;
+                o.high &= r.high;
+                o.speed += r.speed;
+                o.conns += r.conns;
                 o.queued |= s == Status::Queued;
             }
         }
