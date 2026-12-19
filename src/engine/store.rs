@@ -31,6 +31,10 @@ pub struct Settings {
     pub paused: bool,
     pub theme: String,
     pub skin: String,
+    /// Closing the window leaves Demuse running in the system tray.
+    pub tray: bool,
+    /// Starting by itself at login shows only the tray icon.
+    pub start_hidden: bool,
 }
 
 impl Default for Settings {
@@ -48,6 +52,8 @@ impl Default for Settings {
             paused: false,
             theme: "dark".into(),
             skin: "blue".into(),
+            tray: true,
+            start_hidden: true,
         }
     }
 }

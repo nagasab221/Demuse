@@ -17,7 +17,9 @@ fn main() {
         #[cfg(feature = "gui")]
         "uninstall" => demuse::install::uninstall().map_err(|e| e.to_string()),
         #[cfg(feature = "gui")]
-        link => window(link),
+        "--hidden" => window("", true),
+        #[cfg(feature = "gui")]
+        link => window(link, false),
         #[cfg(not(feature = "gui"))]
         _ => Err("this build has no window; see demuse --help".into()),
     };
@@ -28,23 +30,13 @@ fn main() {
 }
 
 #[cfg(feature = "gui")]
-fn window(link: &str) -> Result<(), String> {
+fn window(link: &str, hidden: bool) -> Result<(), String> {
     use demuse::engine::{store::Store, Engine};
-    use eframe::egui;
     let custom_data = std::env::var("DEMUSE_DATA").ok();
     let tag = custom_data.map(|d| format!("-{:x}", d.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32))).unwrap_or_default();
-    let Some(inbox) = demuse::single::claim(&tag, link) else { return Ok(()) };
+    let Some(inbox) = demuse::single::claim(&tag, (!hidden).then_some(link)) else { return Ok(()) };
     let store = Store::open(Store::default_dir()).map_err(|e| format!("can't use the data folder: {e}"))?;
     let eng = Engine::start(store, Default::default()).map_err(|e| e.to_string())?;
     let link = Some(link.to_string()).filter(|l| !l.is_empty());
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Demuse")
-            .with_app_id("demuse")
-            .with_decorations(false)
-            .with_inner_size([820.0, 520.0])
-            .with_min_inner_size([660.0, 320.0]),
-        ..Default::default()
-    };
-    eframe::run_native("demuse", options, Box::new(move |cc| Ok(Box::new(demuse::app::App::new(cc, eng, link, inbox))))).map_err(|e| e.to_string())
+    demuse::app::tray::run(eng, link, inbox, hidden)
 }

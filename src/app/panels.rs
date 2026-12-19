@@ -3,6 +3,7 @@
 use super::*;
 use crate::engine::pool::State;
 use crate::engine::store::ProxyMode;
+use crate::install;
 
 impl App {
     pub(super) fn questions(&mut self, ctx: &egui::Context, p: &Palette, v: &View) {
@@ -118,7 +119,12 @@ impl App {
     pub(super) fn settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
         header(ui, p, "Settings", concat!("demuse ", env!("CARGO_PKG_VERSION")));
         let s = &v.settings;
+        let auto = install::autostart();
+        let overflows = (9 + auto as usize) as f32 * 48.0 > ui.available_height();
         egui::ScrollArea::vertical().id_salt("settings").auto_shrink(false).show(ui, |ui| {
+            if overflows {
+                ui.set_max_width(ui.available_width() - 12.0); // the scroll bar's
+            }
             setting(ui, p, "Save to", &s.dest.display().to_string(), |ui| {
                 if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
                     self.choose_folder(ui.ctx(), &s.dest, false);
@@ -144,6 +150,30 @@ impl App {
                     self.eng.set(|s| s.proxy_conns = n);
                 }
             });
+            setting(ui, p, "Close to the tray", "The X hides the window and downloads carry on. Quit from the tray icon", |ui| {
+                if w::switch(ui, s.tray).clicked() {
+                    self.eng.set(|s| s.tray = !s.tray);
+                }
+            });
+            let mut change = None;
+            setting(ui, p, "Start with the computer", "When you log in", |ui| {
+                if w::switch(ui, auto).clicked() {
+                    change = Some((!auto, s.start_hidden));
+                }
+            });
+            if auto {
+                setting(ui, p, "Start minimized", "Only the tray icon shows when it starts by itself", |ui| {
+                    if w::switch(ui, s.start_hidden).clicked() {
+                        change = Some((true, !s.start_hidden));
+                        self.eng.set(|s| s.start_hidden = !s.start_hidden);
+                    }
+                });
+            }
+            if let Some((on, hidden)) = change {
+                if let Err(e) = install::set_autostart(on, hidden) {
+                    self.eng.notify(format!("Can't change what starts at login: {e}"));
+                }
+            }
             setting(ui, p, "Theme", "", |ui| {
                 let at = ThemeChoice::ALL.iter().position(|t| *t == ThemeChoice::from_key(&s.theme)).unwrap_or(0);
                 if let Some(i) = w::segmented(ui, "theme", &["Dark", "Light", "System"], at, 0.0) {

@@ -3,7 +3,7 @@
 //!
 //! `DEMUSE_SCRIPT` holds `;`-separated steps: `wait MS`, `move X Y`,
 //! `click X Y`, `size W H`, `type TEXT`, `paste TEXT`, `key NAME`, `shot NAME` (a PPM in
-//! `DEMUSE_SHOTS`), `quit`. `DEMUSE_DEMO=1` fills the list with samples.
+//! `DEMUSE_SHOTS`), `close` (like the X), `quit`. `DEMUSE_DEMO=1` fills the list with samples.
 
 use crate::engine::pool::State;
 use crate::engine::store::Status;
@@ -25,10 +25,11 @@ impl Script {
         Some(Script { steps: steps.into_iter(), until: Instant::now() + Duration::from_millis(700), shot: None })
     }
 
-    pub fn step(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    /// Takes the next step if it's time; true to quit.
+    pub fn step(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) -> bool {
         ctx.request_repaint();
         if let Some(name) = &self.shot {
-            let Some(image) = raw.events.iter().find_map(|e| if let Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }) else { return };
+            let Some(image) = raw.events.iter().find_map(|e| if let Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }) else { return false };
             let mut out = format!("P6\n{} {}\n255\n", image.size[0], image.size[1]).into_bytes();
             image.pixels.iter().for_each(|c| out.extend([c.r(), c.g(), c.b()]));
             let dir = std::env::var("DEMUSE_SHOTS").unwrap_or("/tmp".into());
@@ -36,9 +37,9 @@ impl Script {
             self.shot = None;
         }
         if Instant::now() < self.until {
-            return;
+            return false;
         }
-        let Some(step) = self.steps.next() else { return };
+        let Some(step) = self.steps.next() else { return false };
         self.until = Instant::now() + Duration::from_millis(120);
         let (cmd, rest) = step.split_once(' ').unwrap_or((&step, ""));
         let mut xy = rest.split(' ').filter_map(|n| n.parse::<f32>().ok());
@@ -70,9 +71,11 @@ impl Script {
                 self.shot = Some(rest.into());
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             }
-            "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            "close" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            "quit" => return true,
             _ => eprintln!("unknown step: {step}"),
         }
+        false
     }
 }
 

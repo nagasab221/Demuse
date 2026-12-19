@@ -428,6 +428,11 @@ impl Engine {
         self.lock().finder.asked = true;
     }
 
+    /// Shows a message in the window.
+    pub fn notify(&self, text: String) {
+        self.lock().notice = Some(text);
+    }
+
     pub fn dismiss_notice(&self) {
         self.lock().notice = None;
     }

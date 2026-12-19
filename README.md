@@ -9,6 +9,7 @@ A small, fast MEGA downloader for Linux, written in Rust with egui.
   then finds, tests and ranks public proxies by itself, and goes back when the
   limit resets. Contents are encrypted end to end; proxies never see the key.
 - Live speed with a limiter next to it: presets or your own number.
+- Closes to the system tray, and can start there when you log in.
 - Pause, resume, reorder, retry. Progress survives a crash or a power cut, and
   every file is checked against MEGA's own checksum.
 

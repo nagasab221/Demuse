@@ -17,6 +17,7 @@ Demuse, a MEGA downloader
 
   demuse                         open the window
   demuse <link>                  open the window with a link
+  demuse --hidden                start with only the tray icon
   demuse ls <link>               list what a link holds
   demuse copies <link>           list the files it holds more than once
   demuse get <link> [options]    download without a window

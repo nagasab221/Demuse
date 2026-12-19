@@ -2,9 +2,12 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const ICON: &str = include_str!("../assets/demuse.svg");
+/// A desktop that's already running only looks in icon folders that were there
+/// when it started, and some lack the one for SVGs.
+const PNGS: [(u32, &[u8]); 3] = [(32, include_bytes!("../assets/demuse-32.png")), (48, include_bytes!("../assets/demuse-48.png")), (128, include_bytes!("../assets/demuse-128.png"))];
 
 fn home(p: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(p)
@@ -12,6 +15,46 @@ fn home(p: &str) -> PathBuf {
 
 fn files() -> [PathBuf; 3] {
     [home(".local/bin/demuse"), home(".local/share/applications/demuse.desktop"), home(".local/share/icons/hicolor/scalable/apps/demuse.svg")]
+}
+
+fn png(size: u32) -> PathBuf {
+    home(&format!(".local/share/icons/hicolor/{size}x{size}/apps/demuse.png"))
+}
+
+fn autostart_file() -> PathBuf {
+    let dir = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|d| d.is_absolute()).unwrap_or_else(|| home(".config"));
+    dir.join("autostart/demuse.desktop")
+}
+
+/// Whether Demuse starts at login. The desktop's own settings can change it too.
+pub fn autostart() -> bool {
+    fs::read_to_string(autostart_file()).is_ok_and(|t| !t.lines().any(|l| l.trim() == "Hidden=true"))
+}
+
+pub fn set_autostart(on: bool, hidden: bool) -> io::Result<()> {
+    let f = autostart_file();
+    if !on {
+        return gone(&f);
+    }
+    let [bin, ..] = files();
+    let bin = if bin.exists() { bin } else { std::env::current_exe()? };
+    fs::create_dir_all(f.parent().expect("has a folder"))?;
+    fs::write(
+        f,
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Demuse\nComment=Download MEGA files and folders\nExec=\"{}\"{}\nIcon=demuse\nTerminal=false\n",
+            bin.display(),
+            if hidden { " --hidden" } else { "" }
+        ),
+    )
+}
+
+/// Deletes a file that may not be there.
+fn gone(f: &Path) -> io::Result<()> {
+    match fs::remove_file(f) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 pub fn install() -> io::Result<()> {
@@ -27,6 +70,11 @@ pub fn install() -> io::Result<()> {
         fs::rename(tmp, &bin)?;
     }
     fs::write(icon, ICON)?;
+    for (size, data) in PNGS {
+        let f = png(size);
+        fs::create_dir_all(f.parent().expect("has a folder"))?;
+        fs::write(f, data)?;
+    }
     fs::write(
         entry,
         format!(
@@ -34,17 +82,18 @@ pub fn install() -> io::Result<()> {
             bin.display()
         ),
     )?;
+    // KDE remembers icons it couldn't find; this is its signal to look again.
+    let _ = std::process::Command::new("dbus-send")
+        .args(["--session", "--type=signal", "/KIconLoader", "org.kde.KIconLoader.iconChanged", "int32:0"])
+        .status();
     println!("Installed. Find Demuse in your app menu, or run: demuse");
     Ok(())
 }
 
 /// Removes the program; the download list and settings stay.
 pub fn uninstall() -> io::Result<()> {
-    for f in files() {
-        match fs::remove_file(f) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+    for f in files().into_iter().chain(PNGS.map(|(size, _)| png(size))).chain([autostart_file()]) {
+        gone(&f)?;
     }
     println!("Removed. Your list and settings are still in {}", crate::engine::store::Store::default_dir().display());
     Ok(())

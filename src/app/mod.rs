@@ -7,16 +7,18 @@ mod panels;
 mod picker;
 #[cfg(debug_assertions)]
 mod testing;
+pub mod tray;
 
 use crate::engine::store::Status;
 use crate::engine::{totals, Engine, RouteView, View};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, mix, Palette, ThemeChoice};
 use crate::ui::widgets::{self as w, Kind};
-use crate::{fmt, single};
+use crate::fmt;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, Ui};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const KB: u64 = 1024;
@@ -67,14 +69,18 @@ pub struct App {
     /// A file waiting for "delete what's downloaded?".
     removing: Option<(u64, String, u64)>,
     folder_choice: Option<(bool, Receiver<Option<std::path::PathBuf>>)>,
-    inbox: Receiver<String>,
+    inbox: Receiver<tray::Msg>,
+    /// The open window, for waking it from elsewhere.
+    window: Arc<Mutex<Option<egui::Context>>>,
+    tray_shown: Arc<AtomicBool>,
+    /// Why the window is closing, if not for its X.
+    next: Option<tray::Next>,
     #[cfg(debug_assertions)]
     script: Option<testing::Script>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, eng: Arc<Engine>, link: Option<String>, inbox: single::Inbox) -> App {
-        theme::install_fonts(&cc.egui_ctx);
+    fn new(eng: Arc<Engine>, link: Option<String>, inbox: Receiver<tray::Msg>, window: Arc<Mutex<Option<egui::Context>>>, tray_shown: Arc<AtomicBool>) -> App {
         let mut app = App {
             eng,
             applied: None,
@@ -85,7 +91,10 @@ impl App {
             custom: None,
             removing: None,
             folder_choice: None,
-            inbox: inbox.listen(cc.egui_ctx.clone()),
+            inbox,
+            window,
+            tray_shown,
+            next: None,
             #[cfg(debug_assertions)]
             script: testing::Script::from_env(),
         };
@@ -421,15 +430,15 @@ fn header(ui: &mut Ui, p: &Palette, title: &str, note: &str) {
     ui.painter().galley(pos2(row.left(), y - g.size().y / 2.0), g, p.ink);
 }
 
-impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw: &mut egui::RawInput) {
-        #[cfg(debug_assertions)]
-        if let Some(s) = &mut self.script {
-            s.step(_ctx, _raw);
+impl App {
+    #[cfg(debug_assertions)]
+    fn scripted(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.script.as_mut().is_some_and(|s| s.step(ctx, raw)) {
+            self.leave(ctx, tray::Next::Quit);
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let v = self.view();
         let choice = ThemeChoice::from_key(&v.settings.theme);
@@ -440,13 +449,7 @@ impl eframe::App for App {
             self.applied = Some(p);
             ui.set_style(ctx.global_style());
         }
-        while let Ok(text) = self.inbox.try_recv() {
-            if !text.trim().is_empty() {
-                self.open_link(&text);
-            }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
+        self.poll_inbox(&ctx);
         // A link pasted anywhere counts, not just into the box.
         if self.picker.is_none() && ctx.memory(|m| m.focused()).is_none() {
             let pasted = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }));
@@ -473,9 +476,5 @@ impl eframe::App for App {
 
         let busy = v.route != RouteView::Idle || v.finder.running || self.picker.is_some() || v.rows.iter().any(|r| r.status == Status::Checking);
         ctx.request_repaint_after(Duration::from_millis(if busy { 250 } else { 1000 }));
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.eng.shutdown();
     }
 }

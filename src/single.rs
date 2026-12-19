@@ -3,8 +3,10 @@
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
+
+/// Sent by a start that only wanted Demuse to be running.
+const QUIET: &str = "quiet";
 
 pub struct Inbox(Option<UnixListener>);
 
@@ -14,11 +16,12 @@ fn socket(tag: &str) -> PathBuf {
 }
 
 /// Takes the place of the only instance, or passes `link` to the one that's
-/// running and returns `None`. `tag` keeps separate data folders apart.
-pub fn claim(tag: &str, link: &str) -> Option<Inbox> {
+/// running and returns `None`. Without a link, not even an empty one, that one
+/// isn't disturbed. `tag` keeps separate data folders apart.
+pub fn claim(tag: &str, link: Option<&str>) -> Option<Inbox> {
     let path = socket(tag);
     if let Ok(mut s) = UnixStream::connect(&path) {
-        let _ = s.write_all(link.as_bytes());
+        let _ = s.write_all(link.unwrap_or(QUIET).as_bytes());
         return None;
     }
     let _ = std::fs::remove_file(&path); // left behind by a crash
@@ -26,22 +29,19 @@ pub fn claim(tag: &str, link: &str) -> Option<Inbox> {
 }
 
 impl Inbox {
-    #[cfg(feature = "gui")]
-    pub fn listen(self, ctx: eframe::egui::Context) -> Receiver<String> {
-        let (tx, rx) = channel();
+    /// Calls `got` with the link, or nothing, of every later start.
+    pub fn listen(self, got: impl Fn(String) + Send + 'static) {
         if let Some(l) = self.0 {
             std::thread::spawn(move || {
                 for mut s in l.incoming().flatten() {
                     let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
                     let mut text = String::new();
                     let _ = (&mut s).take(64 * 1024).read_to_string(&mut text);
-                    if tx.send(text).is_err() {
-                        return;
+                    if text != QUIET {
+                        got(text);
                     }
-                    ctx.request_repaint();
                 }
             });
         }
-        rx
     }
 }
