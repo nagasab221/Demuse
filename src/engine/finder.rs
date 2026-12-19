@@ -1,6 +1,7 @@
 //! Finding proxies: collects public lists and tests each entry the only way
 //! that counts, by fetching a little of a real file from MEGA's storage.
 
+use super::pace::{self, Pace};
 use super::*;
 use crate::net::{Conn, Scheme};
 
@@ -34,7 +35,11 @@ pub fn default_sources() -> Vec<String> {
     .to_vec()
 }
 
-const TESTERS: usize = 120;
+const TESTERS: usize = 32;
+/// Addresses tried at the same time.
+const AT_ONCE: usize = 120;
+/// How long an address that didn't work is left alone.
+const DEAD_FOR: Duration = Duration::from_secs(45 * 60);
 
 pub(crate) enum Probe {
     Open,
@@ -59,15 +64,26 @@ pub(crate) fn probe(url: &Url, via: Option<ProxyAddr>, size: u64, p: Patience) -
 impl Engine {
     /// One round: gather, shuffle, test, stopping early once there's plenty.
     pub(super) fn find_round(&self, t: &Transfer) {
-        self.find(t);
+        let found = AtomicUsize::new(0);
+        self.find(t, &found);
         let mut g = self.lock();
+        g.finder.barren = if found.into_inner() > 0 { 0 } else { g.finder.barren + 1 };
         g.finder.running = false;
         g.finder.last = Some(Instant::now());
     }
 
-    fn find(&self, t: &Transfer) {
+    /// Times a connection to MEGA; `None` when it can't be reached.
+    fn reach(&self) -> Option<Duration> {
+        let p = Patience { cancel: &self.stop, connect: Duration::from_secs(3), stall: Duration::from_secs(4) };
+        let (u, t) = (Url::parse(&format!("{}/cs", self.api_base()))?, Instant::now());
+        net::Conn::open(&u, None, p).ok().map(|_| t.elapsed())
+    }
+
+    fn find(&self, t: &Transfer, found: &AtomicUsize) {
         let Ok(url) = t.url(&self.api) else { return };
         let quit = &self.stop;
+        // Without a working connection every proxy would look dead.
+        let Some(usual) = self.reach() else { return };
         let lists: Mutex<Vec<(usize, Vec<ProxyAddr>)>> = Mutex::new(vec![]);
         std::thread::scope(|s| {
             for (i, src) in self.sources.iter().enumerate() {
@@ -93,13 +109,34 @@ impl Engine {
         let all: Vec<ProxyAddr> = {
             let mut g = self.lock();
             let now = Instant::now();
-            let all: Vec<_> = lists.into_iter().flat_map(|l| l.1).filter(|a| seen.insert(*a) && g.pool.worth_testing(a, now)).collect();
+            g.dead.retain(|_, t| now.duration_since(*t) < DEAD_FOR);
+            let all: Vec<_> = lists.into_iter().flat_map(|l| l.1).filter(|a| seen.insert(*a) && !g.dead.contains_key(a) && g.pool.worth_testing(a, now)).collect();
             g.finder.total = all.len();
             all
         };
         let (send, alive) = std::sync::mpsc::sync_channel::<ProxyAddr>(4096);
         let alive = Mutex::new(alive);
+        let pace = Mutex::new(Pace::new(usual, Instant::now()));
+        // Failures count only once a check shows the connection was fine.
+        let failed = Mutex::new(Vec::new());
+        let done = AtomicBool::new(false);
         std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut last = Instant::now();
+                while !done.load(Ordering::Relaxed) && !quit.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if last.elapsed() < pace::CHECK {
+                        continue;
+                    }
+                    let before = std::mem::take(&mut *failed.lock().unwrap());
+                    let took = self.reach();
+                    if pace.lock().unwrap().checked(took) {
+                        let now = Instant::now();
+                        self.lock().dead.extend(before.into_iter().map(|a| (a, now)));
+                    }
+                    last = Instant::now();
+                }
+            });
             for _ in 0..TESTERS.min(all.len()) {
                 let one = || loop {
                     let Ok(a) = alive.lock().unwrap().recv() else { return };
@@ -110,21 +147,30 @@ impl Engine {
                     let r = probe(&url, Some(a), t.size, p);
                     let mut g = self.lock();
                     match r {
-                        Ok(Probe::Open) => g.pool.add_ready(a),
+                        Ok(Probe::Open) => {
+                            g.pool.add_ready(a);
+                            found.fetch_add(1, Ordering::Relaxed);
+                        }
                         Ok(Probe::Limited(left)) => g.pool.add_limited(a, left, Instant::now()),
-                        Err(_) => {}
+                        Err(_) => {
+                            drop(g);
+                            failed.lock().unwrap().push(a);
+                        }
                     }
                 };
                 let _ = std::thread::Builder::new().name("test-proxy".into()).stack_size(256 * 1024).spawn_scoped(s, one);
             }
-            scan::scan(&all, 700, Duration::from_millis(2500), |a, up| {
+            let more = || (!quit.load(Ordering::Relaxed) && !self.enough()).then(|| pace.lock().unwrap().take(Instant::now()));
+            scan::scan(&all, AT_ONCE, Duration::from_millis(2500), more, |a, up| {
                 self.lock().finder.tested += 1;
                 if up {
                     let _ = send.send(a);
+                } else {
+                    failed.lock().unwrap().push(a);
                 }
-                !quit.load(Ordering::Relaxed) && !self.enough()
             });
             drop(send);
+            done.store(true, Ordering::Relaxed);
         });
     }
 
@@ -132,6 +178,6 @@ impl Engine {
         let g = self.lock();
         let (good, ready) = (g.pool.count(State::Good), g.pool.count(State::Ready));
         // Untried ones often disappoint, so count on them less.
-        g.settings.proxy_mode == ProxyMode::Off || g.offline || good * 2 + ready >= 60
+        g.settings.proxy_mode == ProxyMode::Off || g.offline || good * 2 + ready >= 40
     }
 }

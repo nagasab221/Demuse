@@ -2,6 +2,7 @@
 //! connection at all? Most entries on public proxy lists are dead, and a dead
 //! one costs a thread several seconds. Here one thread waits on hundreds at
 //! once, so only the living go on to a real test.
+//! How fast it goes is up to the caller; see `pace`.
 
 use crate::net::ProxyAddr;
 use std::net::SocketAddr;
@@ -9,21 +10,21 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 /// Calls `answer(address, alive)` for each address, in no fixed order, until
-/// it returns false or the list ends.
-pub(super) fn scan(list: &[ProxyAddr], at_once: usize, timeout: Duration, mut answer: impl FnMut(ProxyAddr, bool) -> bool) {
+/// the list ends. `pace` is asked all the time how many more connections may
+/// start; `None` ends the scan.
+pub(super) fn scan(list: &[ProxyAddr], at_once: usize, timeout: Duration, mut pace: impl FnMut() -> Option<usize>, mut answer: impl FnMut(ProxyAddr, bool)) {
     let mut waiting: Vec<(OwnedFd, ProxyAddr, Instant)> = Vec::new();
     let mut rest = list.iter();
     let mut polls: Vec<libc::pollfd> = Vec::new();
     loop {
-        // Open new ones in small batches: a burst would choke a home router.
-        for a in rest.by_ref().take(at_once.saturating_sub(waiting.len()).min(40)) {
+        let Some(more) = pace() else { return };
+        for a in rest.by_ref().take(at_once.saturating_sub(waiting.len()).min(more)) {
             match begin(a.addr) {
                 Some(fd) => waiting.push((fd, *a, Instant::now())),
-                None if !answer(*a, false) => return,
-                None => {}
+                None => answer(*a, false),
             }
         }
-        if waiting.is_empty() {
+        if waiting.is_empty() && rest.len() == 0 {
             return;
         }
         polls.clear();
@@ -35,9 +36,7 @@ pub(super) fn scan(list: &[ProxyAddr], at_once: usize, timeout: Duration, mut an
                 continue;
             }
             let (fd, a, _) = waiting.swap_remove(i);
-            if !answer(a, ready && connected(&fd)) {
-                return;
-            }
+            answer(a, ready && connected(&fd));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -94,11 +93,9 @@ mod tests {
         let list: Vec<ProxyAddr> =
             [up.local_addr().unwrap(), down].map(|addr| ProxyAddr { scheme: Scheme::Http, addr }).to_vec();
         let mut seen = vec![];
-        scan(&list, 10, Duration::from_secs(1), |a, ok| {
-            seen.push((a, ok));
-            true
-        });
+        scan(&list, 10, Duration::from_secs(1), || Some(1), |a, ok| seen.push((a, ok)));
         seen.sort_by_key(|s| !s.1);
         assert_eq!(seen, vec![(list[0], true), (list[1], false)]);
+        scan(&list, 10, Duration::from_secs(1), || None, |_, _| panic!("stopped before it began"));
     }
 }

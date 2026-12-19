@@ -6,6 +6,7 @@ pub mod blocks;
 mod finder;
 pub use finder::default_sources;
 pub mod limiter;
+mod pace;
 pub mod pool;
 mod scan;
 pub mod store;
@@ -103,6 +104,8 @@ pub struct Finder {
     pub total: usize,
     last: Option<Instant>,
     asked: bool,
+    /// Rounds in a row that found nothing.
+    barren: u32,
 }
 
 struct Inner {
@@ -112,6 +115,8 @@ struct Inner {
     pool: Pool,
     direct: Direct,
     finder: Finder,
+    /// Proxies that recently didn't work, and since when.
+    dead: HashMap<ProxyAddr, Instant>,
     /// Stopped transfers whose last progress is still to be saved.
     closing: Vec<Arc<Transfer>>,
     proxy_conns: usize,
@@ -235,6 +240,7 @@ impl Engine {
                 pool,
                 direct: Direct::default(),
                 finder: Finder::default(),
+                dead: HashMap::new(),
                 closing: vec![],
                 proxy_conns: 0,
                 offline: false,
@@ -693,7 +699,8 @@ impl Engine {
         let due = match g.settings.proxy_mode {
             ProxyMode::Off => false,
             _ if g.direct.resets.is_none() && g.settings.proxy_mode == ProxyMode::Auto => good + ready < 10 && since.is_none_or(|s| s > 1800),
-            _ if good + ready == 0 => since.is_none_or(|s| s > 15),
+            // Searching costs the user's connection, so fruitless rounds space out.
+            _ if good + ready == 0 => since.is_none_or(|s| s > [15, 60, 180, 600][f.barren.min(3) as usize]),
             _ => good < 10 && ready < 10 && since.is_none_or(|s| s > 120),
         };
         if !f.running && (due || std::mem::take(&mut f.asked)) {
