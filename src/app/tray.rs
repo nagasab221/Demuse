@@ -3,7 +3,9 @@
 //! "hiding" closes it and "showing" opens it anew, around the same [`App`].
 
 use super::App;
-use crate::engine::Engine;
+use crate::engine::{Brief, Engine};
+use crate::fmt;
+use crate::power::Power;
 use crate::single;
 use eframe::egui;
 use ksni::blocking::TrayMethods;
@@ -55,6 +57,31 @@ struct Tray {
     post: Post,
     icons: Vec<Icon>,
     shown: Arc<AtomicBool>,
+    eng: Arc<Engine>,
+    now: Now,
+}
+
+/// What the icon currently says.
+#[derive(Clone, PartialEq, Default)]
+struct Now {
+    tip: String,
+    paused: bool,
+    /// There's something to pause.
+    busy: bool,
+    power: Option<Power>,
+}
+
+impl Now {
+    fn of(b: &Brief) -> Now {
+        let left = || format!("{} left", fmt::size(b.left));
+        let tip = match b.files {
+            0 => "Nothing to download".into(),
+            _ if b.paused => format!("Paused · {}", left()),
+            _ if b.average > 2048.0 => format!("{} · {} · {}", fmt::speed(b.speed), left(), fmt::time((b.left as f64 / b.average) as u64)),
+            _ => format!("{} · {}", fmt::speed(b.speed), left()),
+        };
+        Now { tip, paused: b.paused, busy: b.files > 0, power: b.power }
+    }
 }
 
 impl ksni::Tray for Tray {
@@ -65,7 +92,7 @@ impl ksni::Tray for Tray {
         "Demuse".into()
     }
     fn tool_tip(&self) -> ToolTip {
-        ToolTip { title: "Demuse".into(), ..Default::default() }
+        ToolTip { title: "Demuse".into(), description: self.now.tip.clone(), ..Default::default() }
     }
     fn icon_pixmap(&self) -> Vec<Icon> {
         self.icons.clone()
@@ -75,11 +102,19 @@ impl ksni::Tray for Tray {
     }
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let item = |label: &str, icon: &str, act: fn(&mut Self)| StandardItem { label: label.into(), icon_name: icon.into(), activate: Box::new(act), ..Default::default() }.into();
-        vec![
-            item("Open Demuse", "window", |t| t.post.send(Msg::Open(String::new()))),
-            MenuItem::Separator,
-            item("Quit", "application-exit", |t| t.post.send(Msg::Quit)),
-        ]
+        let mut menu = vec![item("Open Demuse", "window", |t| t.post.send(Msg::Open(String::new())))];
+        if self.now.paused {
+            menu.push(item("Resume downloads", "media-playback-start", |t| t.pause(false)));
+        } else if self.now.busy {
+            menu.push(item("Pause downloads", "media-playback-pause", |t| t.pause(true)));
+        }
+        match self.now.power {
+            Some(Power::Sleep) => menu.push(item("Don't sleep when finished", "dialog-cancel", |t| t.eng.set_power(None))),
+            Some(Power::ShutDown) => menu.push(item("Don't shut down when finished", "dialog-cancel", |t| t.eng.set_power(None))),
+            None => {}
+        }
+        menu.extend([MenuItem::Separator, item("Quit", "application-exit", |t| t.post.send(Msg::Quit))]);
+        menu
     }
     fn watcher_online(&self) {
         self.shown.store(true, Ordering::Relaxed);
@@ -87,6 +122,35 @@ impl ksni::Tray for Tray {
     fn watcher_offline(&self, _: OfflineReason) -> bool {
         self.shown.store(false, Ordering::Relaxed);
         true // at login the tray may come after us
+    }
+}
+
+impl Tray {
+    fn pause(&mut self, on: bool) {
+        self.eng.pause_all(on);
+        self.now = Now::of(&self.eng.brief());
+        if let Some(c) = &*self.post.ctx.lock().unwrap_or_else(|p| p.into_inner()) {
+            c.request_repaint();
+        }
+    }
+}
+
+/// Keeps the icon's words current, and brings the window up before the
+/// computer sleeps or shuts down, so that can still be stopped.
+fn keep_current(tray: ksni::blocking::Handle<Tray>, eng: Arc<Engine>, post: Post) {
+    let (mut said, mut warned) = (Now::default(), false);
+    while !tray.is_closed() {
+        let b = eng.brief();
+        let now = Now::of(&b);
+        if now != said {
+            said = now.clone();
+            tray.update(move |t| t.now = now);
+        }
+        if b.power_in.is_some() && !warned {
+            post.send(Msg::Open(String::new()));
+        }
+        warned = b.power_in.is_some();
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -105,10 +169,14 @@ pub fn run(eng: Arc<Engine>, link: Option<String>, inbox: single::Inbox, hidden:
         Icon { width: i.width as i32, height: i.height as i32, data: i.rgba.chunks_exact(4).flat_map(|c| [c[3], c[0], c[1], c[2]]).collect() }
     };
     let shown = Arc::new(AtomicBool::new(true));
-    let tray = Tray { post: post.clone(), icons: ICONS.iter().map(argb).collect(), shown: shown.clone() };
+    let tray = Tray { post: post.clone(), icons: ICONS.iter().map(argb).collect(), shown: shown.clone(), eng: eng.clone(), now: Now::of(&eng.brief()) };
     let tray = tray.assume_sni_available(true).spawn();
-    if tray.is_err() {
-        shown.store(false, Ordering::Relaxed);
+    match &tray {
+        Ok(t) => {
+            let (t, e, p) = (t.clone(), eng.clone(), post.clone());
+            std::thread::spawn(move || keep_current(t, e, p));
+        }
+        Err(_) => shown.store(false, Ordering::Relaxed),
     }
 
     let app = Rc::new(RefCell::new(App::new(eng.clone(), link, rx, post.ctx.clone(), shown)));

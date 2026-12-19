@@ -98,20 +98,34 @@ pub fn decrypt_cbc(data: &[u8], key: &[u8; 16]) -> Vec<u8> {
 /// Reads the name out of a node's encrypted attributes; `None` when the key
 /// is wrong (the plaintext must start with `MEGA{`).
 pub fn decrypt_name(at: &[u8], key: &[u8; 16]) -> Option<String> {
-    Some(decrypt_attrs(at, key)?.0)
+    Some(decrypt_attrs(at, key)?.name)
 }
 
-/// The name and the content fingerprint: four CRCs that MEGA's apps take over
-/// samples of the file before it's encrypted, so copies uploaded separately
-/// still share it. Not every uploader sets one.
-pub fn decrypt_attrs(at: &[u8], key: &[u8; 16]) -> Option<(String, Option<[u8; 16]>)> {
+/// What a node's encrypted attributes say.
+pub struct Attrs {
+    pub name: String,
+    /// Four CRCs that MEGA's apps take over samples of the file before it's
+    /// encrypted, so copies uploaded separately still share them. Not every
+    /// uploader sets them.
+    pub print: Option<[u8; 16]>,
+    /// When the file was last changed before its upload, in Unix time.
+    pub time: Option<u64>,
+}
+
+pub fn decrypt_attrs(at: &[u8], key: &[u8; 16]) -> Option<Attrs> {
     let out = decrypt_cbc(at, key);
     let json = out.strip_prefix(b"MEGA")?;
     let end = json.iter().position(|&b| b == 0).unwrap_or(json.len());
     let v: serde_json::Value = serde_json::from_slice(&json[..end]).ok()?;
-    // After the CRCs comes the file's date, which copies needn't share.
-    let print = v.get("c").and_then(|c| b64(c.as_str()?)?.get(..16)?.try_into().ok());
-    Some((v.get("n")?.as_str()?.to_string(), print))
+    let c = v.get("c").and_then(|c| b64(c.as_str()?)).unwrap_or_default();
+    Some(Attrs { name: v.get("n")?.as_str()?.to_string(), print: c.get(..16).and_then(|p| p.try_into().ok()), time: c.get(16..).and_then(date_of) })
+}
+
+/// The date after the CRCs: how many bytes it takes, then those, lowest first.
+fn date_of(d: &[u8]) -> Option<u64> {
+    let (n, rest) = d.split_first()?;
+    let t = rest.get(..*n as usize).filter(|b| b.len() <= 8)?.iter().rev().fold(0u64, |t, b| t << 8 | *b as u64);
+    (1..4_102_444_800).contains(&t).then_some(t) // up to the year 2100
 }
 
 pub fn encrypt_name(name: &str, key: &[u8; 16]) -> Vec<u8> {
@@ -202,6 +216,15 @@ pub fn file_mac(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_in_fingerprints() {
+        assert_eq!(date_of(&[4, 0x00, 0xe4, 0x0b, 0x54]), Some(1_410_065_408));
+        assert_eq!(date_of(&[5, 0x00, 0xe4, 0x0b, 0x54, 0]), Some(1_410_065_408));
+        for bad in [&[][..], &[4, 1, 2], &[0], &[4, 255, 255, 255, 255], &[9, 1, 0, 0, 0, 0, 0, 0, 0, 0]] {
+            assert_eq!(date_of(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn key_round_trip_and_ctr_seek() {

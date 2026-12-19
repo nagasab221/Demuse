@@ -16,6 +16,13 @@ pub enum Icon {
     Gear,
     Download,
     Relay,
+    Search,
+    Sort,
+    Power,
+    /// High priority.
+    High,
+    Right,
+    Down,
 }
 
 /// Draws `icon` about 12 points wide around `c`.
@@ -64,6 +71,26 @@ pub fn paint(p: &Painter, c: Pos2, icon: Icon, color: Color32) {
             p.add(Shape::line(vec![c + vec2(-4.0, -1.4), c + vec2(0.0, 2.6), c + vec2(4.0, -1.4)], s));
             p.add(Shape::line(vec![c + vec2(-7.0, 3.0), c + vec2(-7.0, 6.6), c + vec2(7.0, 6.6), c + vec2(7.0, 3.0)], s));
         }
+        Icon::Search => {
+            p.circle_stroke(c + vec2(-1.2, -1.2), 3.9, s);
+            line(&[(1.7, 1.7), (5.2, 5.2)]);
+        }
+        Icon::Sort => {
+            line(&[(-5.5, -4.0), (5.5, -4.0)]);
+            line(&[(-5.5, 0.0), (2.5, 0.0)]);
+            line(&[(-5.5, 4.0), (-0.5, 4.0)]);
+        }
+        Icon::Power => {
+            let at = |i: i32| c + vec2(0.0, 0.6) + angle(-TAU / 4.0 + 0.75 + i as f32 / 20.0 * (TAU - 1.5)) * 4.9;
+            p.add(Shape::line((0..=20).map(at).collect(), s));
+            line(&[(0.0, -5.6), (0.0, -0.4)]);
+        }
+        Icon::High => {
+            line(&[(-3.6, 0.4), (0.0, -3.2), (3.6, 0.4)]);
+            line(&[(-3.6, 4.2), (0.0, 0.6), (3.6, 4.2)]);
+        }
+        Icon::Right => line(&[(-1.6, -3.4), (1.8, 0.0), (-1.6, 3.4)]),
+        Icon::Down => line(&[(-3.4, -1.6), (0.0, 1.8), (3.4, -1.6)]),
         // Here to there by way of somewhere else.
         Icon::Relay => {
             let s = Stroke::new(1.8, color);
@@ -78,13 +105,22 @@ pub fn paint(p: &Painter, c: Pos2, icon: Icon, color: Color32) {
     }
 }
 
+fn angle(a: f32) -> Vec2 {
+    vec2(a.cos(), a.sin())
+}
+
 /// A small square button holding an icon.
 pub fn button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
+    toggle(ui, icon, tip, false)
+}
+
+/// The same, in the accent colour while it's `on`.
+pub fn toggle(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> Response {
     let p: Palette = w::pal(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
     let t = w::hover_t(ui, &resp, true);
     ui.painter().rect_filled(rect, 6, p.track.gamma_multiply(t));
-    paint(ui.painter(), rect.center(), icon, p.sub.lerp_to_gamma(p.ink, t));
+    paint(ui.painter(), rect.center(), icon, if on { p.accent } else { p.sub.lerp_to_gamma(p.ink, t) });
     resp.on_hover_text(tip)
 }
 

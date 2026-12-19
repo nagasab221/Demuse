@@ -5,6 +5,7 @@ use crate::engine::store::ProxyMode;
 use crate::mega::api::{Listing, RemoteFile};
 use crate::mega::copies::{self, Clue};
 use crate::mega::link;
+use crate::order::{Order, SortBy};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +46,12 @@ pub struct Picker {
     unsure: usize,
     comparing: bool,
     skip_copies: bool,
+    /// The files' places in order, and the order that was for.
+    sorted: Vec<usize>,
+    sorted_for: Option<Order>,
+    /// An open right-click menu, and the files it's about.
+    menu: Option<egui::Pos2>,
+    menu_for: Vec<usize>,
 }
 
 impl Drop for Picker {
@@ -91,7 +98,28 @@ impl Picker {
             unsure: 0,
             comparing: true,
             skip_copies: false,
+            sorted: vec![],
+            sorted_for: None,
+            menu: None,
+            menu_for: vec![],
         }
+    }
+
+    /// Made-up files, for pictures.
+    #[cfg(debug_assertions)]
+    pub fn demo(eng: &Arc<Engine>) -> Picker {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let key = crate::mega::crypto::FileKey::from_bytes(&[1; 32]).unwrap();
+        let file = |i: u64| RemoteFile {
+            handle: i.to_string(), folder: Some("x".into()), name: format!("Part {i}.mp4"), path: vec![["Cornea", "Lens", "Retina"][i as usize % 3].into()],
+            size: (i * 37 % 23 + 1) << 25, key, print: None, thumb: None, time: 1_700_000_000 + (i * 5 % 13) * 5_000_000,
+        };
+        let l = Listing { title: "Ophthalmology".into(), is_folder: true, files: (1..=24).map(file).collect() };
+        let _ = tx.send(News::Files(Ok(vec![l])));
+        let _ = tx.send(News::Compared);
+        let mut pk = Picker::open(eng, "");
+        pk.rx = rx;
+        pk
     }
 
     pub fn set_dest(&mut self, dir: &Path) {
@@ -169,6 +197,7 @@ impl Picker {
                     }
                     self.clues = vec![Clue::default(); self.files.len()];
                     self.copy_of = vec![None; self.files.len()];
+                    self.sorted_for = None;
                     self.recheck();
                 }
                 News::Files(Err(e)) => self.error = Some(e),
@@ -196,20 +225,35 @@ impl Picker {
         }
     }
 
-    fn lines(&self) -> Vec<Line> {
+    /// The folder a file is listed under; none for a link to a single file.
+    fn folder_of(&self, i: usize) -> String {
+        let (f, l) = (&self.files[i], &self.listings[self.files[i].listing]);
+        if !l.is_folder {
+            return String::new();
+        }
+        std::iter::once(&l.title).chain(&f.f.path).cloned().collect::<Vec<_>>().join(" / ")
+    }
+
+    fn lines(&mut self, order: Order) -> Vec<Line> {
+        if self.sorted_for != Some(order) {
+            // Two links may hold folders of the same name.
+            let names: Vec<String> = (0..self.files.len()).map(|i| format!("{}\0{}", self.folder_of(i), self.files[i].listing)).collect();
+            let about = |i: usize| (self.files[i].f.name.as_str(), self.files[i].f.size, self.files[i].f.time);
+            self.sorted = order.arrange(self.files.len(), about, |i| &names[i]);
+            self.sorted_for = Some(order);
+        }
         let find = self.search.trim().to_lowercase();
         let mut out: Vec<Line> = vec![];
         let mut last = None;
-        for (i, f) in self.files.iter().enumerate() {
+        for &i in &self.sorted {
+            let f = &self.files[i];
             if !find.is_empty() && !f.f.name.to_lowercase().contains(&find) {
                 continue;
             }
             let path = (f.listing, f.f.path.clone());
-            if last.as_ref() != Some(&path) {
-                let l = &self.listings[f.listing];
-                if l.is_folder {
-                    let label = std::iter::once(&l.title).chain(&f.f.path).cloned().collect::<Vec<_>>().join(" / ");
-                    out.push(Line::Folder(label, vec![]));
+            if order.group && last.as_ref() != Some(&path) {
+                if self.listings[f.listing].is_folder {
+                    out.push(Line::Folder(self.folder_of(i), vec![]));
                 }
                 last = Some(path);
             }
@@ -229,7 +273,9 @@ impl App {
             return;
         };
         pk.poll(&self.eng);
-        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.folder_choice.is_none();
+        // Escape closes an open menu first.
+        let menu = pk.menu.is_some() || egui::Popup::is_any_open(ui.ctx());
+        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !menu && self.folder_choice.is_none();
         if pk.files.is_empty() {
             let title = if pk.error.is_some() { "Can't open this link" } else { "Opening the link" };
             header(ui, p, title, "");
@@ -262,7 +308,8 @@ impl App {
         }
         header(ui, p, &title, &note);
 
-        let lines = pk.lines();
+        let order = self.eng.view().settings.pick_order;
+        let lines = pk.lines(order);
         let shown: Vec<usize> = lines.iter().filter_map(|l| if let Line::File(i) = l { Some(*i) } else { None }).collect();
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
             let all = pk.all_ticked(&shown);
@@ -271,18 +318,52 @@ impl App {
             }
             ui.label(RichText::new(if pk.search.trim().is_empty() { "All files" } else { "All that match" }).color(p.sub));
             copies_check(ui, p, pk);
-            if pk.files.len() > 8 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| w::field(ui, "pick-search", &mut pk.search, "Filter by name", 180.0));
+            if pk.files.len() > 1 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let r = icons::button(ui, Icon::Sort, "Sort");
+                    w::menu(&r, 190.0, false, |ui| {
+                        if let Some(o) = list::order_menu(ui, order, None) {
+                            self.eng.set(|s| s.pick_order = o);
+                        }
+                    });
+                    if pk.files.len() > 8 {
+                        w::field(ui, "pick-search", &mut pk.search, "Filter by name", 180.0);
+                    }
+                });
             }
         });
         ui.add_space(6.0);
         w::hairline(ui);
         let tall = (ui.available_height() - 92.0).max(60.0);
+        let mut right = false;
         egui::ScrollArea::vertical().id_salt("pick").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show_rows(ui, PICK_ROW, lines.len(), |ui, range| {
             for l in &lines[range] {
-                pick_row(ui, p, pk, l);
+                right |= pick_row(ui, p, pk, l, order);
             }
         });
+        let (mut at, about) = (pk.menu, pk.menu_for.clone());
+        w::menu_at(ui.ctx(), "pick-menu", &mut at, right, 190.0, |ui| {
+            let all = pk.all_ticked(&about);
+            if w::menu_item(ui, if all { "Untick" } else { "Tick" }, Mark::None) {
+                pk.toggle(&about, !all);
+            }
+            if w::menu_item(ui, if about.len() == 1 { "Tick only this" } else { "Tick only these" }, Mark::None) {
+                pk.picked.clear();
+                pk.toggle(&about, true);
+            }
+            w::menu_line(ui);
+            for (name, on) in [("Tick all", true), ("Untick all", false)] {
+                if w::menu_item(ui, name, Mark::None) {
+                    pk.toggle(&shown, on);
+                }
+            }
+            w::menu_line(ui);
+            if w::menu_item(ui, if about.len() == 1 { "Copy name" } else { "Copy names" }, Mark::None) {
+                ui.ctx().copy_text(about.iter().map(|i| pk.files[*i].f.name.as_str()).collect::<Vec<_>>().join("\n"));
+            }
+        });
+        pk.menu = at;
         w::hairline(ui);
         ui.add_space(10.0);
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
@@ -352,7 +433,8 @@ fn copies_check(ui: &mut Ui, p: &Palette, pk: &mut Picker) {
     }
 }
 
-fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line) {
+/// Returns whether it was right-clicked.
+fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line, order: Order) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), PICK_ROW), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(rect, 6, p.pill.gamma_multiply(0.6));
@@ -371,7 +453,8 @@ fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line) {
                 _ if pk.copy_of[*i].is_some() => format!("Copy · {}", fmt::size(f.f.size)),
                 _ => fmt::size(f.f.size),
             };
-            (pk.picked.contains(i), f.f.name.clone(), note, if pk.listings[f.listing].is_folder { 16.0 } else { 0.0 }, p.ink)
+            let note = if order.by == SortBy::Date && f.f.time > 0 { format!("{} · {note}", fmt::date(f.f.time)) } else { note };
+            (pk.picked.contains(i), f.f.name.clone(), note, if order.group && pk.listings[f.listing].is_folder { 16.0 } else { 0.0 }, p.ink)
         }
     };
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.translate(vec2(indent, 0.0))).layout(Layout::left_to_right(Align::Center)));
@@ -393,4 +476,13 @@ fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line) {
             _ => {}
         }
     }
+    let right = resp.secondary_clicked();
+    if right {
+        pk.menu = resp.interact_pointer_pos();
+        pk.menu_for = match line {
+            Line::Folder(_, files) => files.clone(),
+            Line::File(i) => vec![*i],
+        };
+    }
+    right
 }

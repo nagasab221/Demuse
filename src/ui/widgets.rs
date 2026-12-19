@@ -126,6 +126,108 @@ pub fn hairline(ui: &mut Ui) {
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.line));
 }
 
+/// What a menu entry shows at its right end.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mark<'a> {
+    None,
+    Tick,
+    Up,
+    Down,
+    /// A keyboard shortcut.
+    Key(&'a str),
+}
+
+pub fn menu_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(10).inner_margin(egui::Margin::same(4))
+}
+
+/// One line of a menu; true when it's clicked.
+pub fn menu_item(ui: &mut Ui, text: &str, mark: Mark) -> bool {
+    let p = pal(ui);
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let t = hover_t(ui, &r, true);
+    let paint = ui.painter();
+    paint.rect_filled(rect, 7, p.pill.gamma_multiply(t));
+    paint.text(pos2(rect.left() + 9.0, rect.center().y), egui::Align2::LEFT_CENTER, text, theme::sans(12.5), p.ink);
+    let c = pos2(rect.right() - 14.0, rect.center().y);
+    let arrow = |up: f32| {
+        let s = Stroke::new(1.4, p.accent);
+        paint.line_segment([c - vec2(0.0, 4.5), c + vec2(0.0, 4.5)], s);
+        paint.add(egui::Shape::line([(-3.0, 1.5), (0.0, 4.5), (3.0, 1.5)].map(|(x, y)| c + vec2(x, y * up)).into(), s));
+    };
+    match mark {
+        Mark::None => {}
+        Mark::Tick => tick(paint, c, p.accent),
+        Mark::Up => arrow(-1.0),
+        Mark::Down => arrow(1.0),
+        Mark::Key(k) => _ = paint.text(pos2(rect.right() - 9.0, c.y), egui::Align2::RIGHT_CENTER, k, theme::mono(10.5), p.faint),
+    }
+    r.clicked()
+}
+
+pub fn menu_line(ui: &mut Ui) {
+    ui.add_space(3.0);
+    hairline(ui);
+    ui.add_space(3.0);
+}
+
+fn menu_space(ui: &mut Ui, width: f32) {
+    ui.set_width(width);
+    ui.spacing_mut().item_spacing.y = 1.0;
+}
+
+/// A menu under the button `r`, while it's open.
+pub fn menu(r: &Response, width: f32, stay: bool, add: impl FnOnce(&mut Ui)) -> bool {
+    let close = if stay { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
+    let popup = egui::Popup::menu(r).close_behavior(close).gap(4.0).frame(menu_frame(&pal_ctx(&r.ctx)));
+    popup.show(|ui| { menu_space(ui, width); add(ui) }).is_some()
+}
+
+/// A right-click menu at `at`, which is cleared once it closes. `new` says it
+/// was asked for just now, by a click that shouldn't close it.
+pub fn menu_at(ctx: &egui::Context, id: &str, at: &mut Option<Pos2>, new: bool, width: f32, add: impl FnOnce(&mut Ui)) {
+    let Some(pos) = *at else { return };
+    let id = egui::Id::new(id);
+    let mut open = true;
+    egui::Popup::new(id, ctx.clone(), pos, egui::LayerId::background())
+        .kind(egui::PopupKind::Menu)
+        .open_bool(&mut open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .frame(menu_frame(&pal_ctx(ctx)))
+        .show(|ui| { menu_space(ui, width); add(ui) });
+    if !open && !new {
+        *at = None;
+    }
+}
+
+/// Cut, copy and paste for a text field.
+fn field_menu(r: &Response, id: egui::Id, text: &str) {
+    let popup = egui::Popup::context_menu(r).frame(menu_frame(&pal_ctx(&r.ctx)));
+    popup.show(|ui| {
+        menu_space(ui, 150.0);
+        let some = egui::text_edit::TextEditState::load(ui.ctx(), id).and_then(|s| s.cursor.char_range()).is_some_and(|c| !c.is_empty());
+        let mut act = None;
+        if some {
+            for (name, key, cmd) in [("Cut", "Ctrl+X", egui::ViewportCommand::RequestCut), ("Copy", "Ctrl+C", egui::ViewportCommand::RequestCopy)] {
+                if menu_item(ui, name, Mark::Key(key)) {
+                    act = Some(cmd);
+                }
+            }
+        }
+        if menu_item(ui, "Paste", Mark::Key("Ctrl+V")) {
+            act = Some(egui::ViewportCommand::RequestPaste);
+        }
+        if let Some(cmd) = act {
+            ui.memory_mut(|m| m.request_focus(id));
+            ui.ctx().send_viewport_cmd(cmd);
+        }
+        if !text.is_empty() && menu_item(ui, "Select all", Mark::Key("Ctrl+A")) {
+            ui.memory_mut(|m| m.request_focus(id));
+            select_all(ui.ctx(), id, text);
+        }
+    });
+}
+
 /// A one-line text field set into the page, `width` wide in all.
 pub fn field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32) -> Response {
     let p = pal(ui);
@@ -134,7 +236,7 @@ pub fn field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32) 
     let t = ui.ctx().animate_bool_with_time(id.with("focus"), ui.memory(|m| m.has_focus(id)), FADE);
     ui.painter().rect(rect, 8, p.sunken, Stroke::new(1.0, p.sunken.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    inner.add(
+    let r = inner.add(
         egui::TextEdit::singleline(value)
             .id(id)
             .frame(egui::Frame::NONE)
@@ -142,18 +244,23 @@ pub fn field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32) 
             .text_color(p.ink)
             .hint_text(RichText::new(hint).font(theme::sans(12.5)).color(p.faint))
             .desired_width(f32::INFINITY),
-    )
+    );
+    field_menu(&r, id, value);
+    r
 }
 
 /// Selects everything in a field as it gains focus, so typing replaces it.
 pub fn select_all_on_focus(ui: &Ui, r: &Response, text: &str) {
-    if !r.gained_focus() {
-        return;
+    if r.gained_focus() {
+        select_all(ui.ctx(), r.id, text);
     }
-    if let Some(mut s) = egui::text_edit::TextEditState::load(ui.ctx(), r.id) {
+}
+
+fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+    if let Some(mut s) = egui::text_edit::TextEditState::load(ctx, id) {
         use egui::text::{CCursor, CCursorRange};
         s.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()))));
-        s.store(ui.ctx(), r.id);
+        s.store(ctx, id);
     }
 }
 

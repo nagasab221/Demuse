@@ -10,10 +10,11 @@ mod testing;
 pub mod tray;
 
 use crate::engine::store::Status;
-use crate::engine::{totals, Engine, RouteView, View};
+use crate::engine::{average, totals, Engine, RouteView, View};
+use crate::power::Power;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, mix, Palette, ThemeChoice};
-use crate::ui::widgets::{self as w, Kind};
+use crate::ui::widgets::{self as w, Kind, Mark};
 use crate::fmt;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, Ui};
 use std::sync::atomic::AtomicBool;
@@ -66,8 +67,10 @@ pub struct App {
     page: Page,
     /// The custom limit while it's being typed.
     custom: Option<String>,
-    /// A file waiting for "delete what's downloaded?".
-    removing: Option<(u64, String, u64)>,
+    /// Files waiting for "delete what's downloaded?", what to call them, and
+    /// how much that is.
+    removing: Option<(Vec<u64>, String, u64)>,
+    list: list::List,
     folder_choice: Option<(bool, Receiver<Option<std::path::PathBuf>>)>,
     inbox: Receiver<tray::Msg>,
     /// The open window, for waking it from elsewhere.
@@ -90,6 +93,7 @@ impl App {
             page: Page::Downloads,
             custom: None,
             removing: None,
+            list: Default::default(),
             folder_choice: None,
             inbox,
             window,
@@ -100,6 +104,10 @@ impl App {
         };
         if let Some(l) = link {
             app.open_link(&l);
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var("DEMUSE_DEMO").is_ok_and(|d| d == "pick") {
+            (app.page, app.picker) = (Page::Picker, Some(picker::Picker::demo(&app.eng)));
         }
         app
     }
@@ -200,7 +208,7 @@ impl App {
             }
         });
         self.figures(ui, p, v);
-        overall(ui, p, v);
+        self.overall(ui, p, v);
         self.files(ui, p, v);
     }
 
@@ -222,7 +230,7 @@ impl App {
         self.limiter(&mut slot, p, v);
 
         let (done, size, _) = totals(&v.rows);
-        let average = average(&v.history);
+        let average = average(&v.history[v.history.len().saturating_sub(60)..]);
         let mut x = rect.left() + 274.0;
         if done < size && average > 2048.0 && !v.settings.paused {
             for (i, word) in fmt::time(((size - done) as f64 / average) as u64).split(' ').enumerate() {
@@ -241,6 +249,63 @@ impl App {
         }
     }
 
+    /// How far all downloads together are, and what happens after them.
+    fn overall(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let (done, size, n) = totals(&v.rows);
+        if size == 0 {
+            return;
+        }
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+        let y = rect.top() + 8.0;
+        let part = done as f64 / size as f64;
+        // Rounded down, so it only says 100% when that's true.
+        let percent = if done == size { "100%".into() } else { format!("{:.1}%", (part * 1000.0).floor() / 10.0) };
+        let name = ui.painter().text(pos2(rect.left(), y), Align2::LEFT_CENTER, percent, theme::semibold(13.0), p.ink);
+        let small = || theme::mono(11.0);
+        ui.painter().text(pos2(name.right() + 9.0, y), Align2::LEFT_CENTER, format!("{} of {}", fmt::size(done), fmt::size(size)), small(), p.sub);
+        let files: usize = n.iter().filter(|(s, _)| !matches!(s, Status::Done | Status::Failed)).map(|(_, c)| c).sum();
+        let left = match files {
+            0 => "All finished".into(),
+            1 => format!("{} left · 1 file", fmt::size(size - done)),
+            _ => format!("{} left · {files} files", fmt::size(size - done)),
+        };
+        let mut right = rect.right();
+        if files > 0 || v.power.is_some() {
+            self.after(ui, v, pos2(right - 9.0, y));
+            right -= 25.0;
+        }
+        let left = left + match v.power {
+            Some(Power::Sleep) => ", then sleep",
+            Some(Power::ShutDown) => ", then shut down",
+            None => "",
+        };
+        ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, left, small(), p.sub);
+        let bar = Rect::from_min_max(pos2(rect.left(), rect.top() + 19.0), pos2(rect.right(), rect.top() + 25.0));
+        ui.painter().rect_filled(bar, 3, p.track);
+        let part = ui.ctx().animate_value_with_time(egui::Id::new("overall"), part as f32, 0.25);
+        if part > 0.0 {
+            let end = bar.left() + (bar.width() * part.min(1.0)).max(bar.height());
+            ui.painter().rect_filled(bar.with_max_x(end), 3, if v.settings.paused { p.faint } else { p.accent });
+        }
+    }
+
+    /// The button for what to do once everything has finished.
+    fn after(&mut self, ui: &mut Ui, v: &View, at: egui::Pos2) {
+        let spot = Rect::from_center_size(at, vec2(22.0, 22.0));
+        let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("after").max_rect(spot));
+        let r = icons::toggle(&mut slot, Icon::Power, "When everything has finished", v.power.is_some());
+        w::menu(&r, 200.0, false, |ui| {
+            for (to, name) in [(None, "Do nothing"), (Some(Power::Sleep), "Sleep"), (Some(Power::ShutDown), "Shut down")] {
+                if w::menu_item(ui, name, if v.power == to { Mark::Tick } else { Mark::None }) {
+                    self.eng.set_power(to);
+                }
+            }
+            w::menu_line(ui);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+            ui.painter().text(pos2(rect.left() + 9.0, rect.center().y - 1.0), Align2::LEFT_CENTER, "Only once, when all is finished", theme::sans(11.5), w::pal(ui).sub);
+        });
+    }
+
     /// One button with the current limit; the choices are in its menu.
     fn limiter(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
         let now = v.settings.limit;
@@ -254,34 +319,19 @@ impl App {
         let c = pos2(rect.right() - 13.0, rect.center().y + 0.5);
         ui.painter().add(egui::Shape::line(vec![c + vec2(-3.5, -1.8), c + vec2(0.0, 1.8), c + vec2(3.5, -1.8)], Stroke::new(1.4, p.sub)));
 
-        let popup = egui::Popup::menu(&resp)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .gap(4.0)
-            .frame(egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(10).inner_margin(egui::Margin::same(4)))
-            .show(|ui| {
-                ui.set_width(146.0);
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for n in PRESETS {
-                    let name = if n == 0 { "No limit".into() } else { limit_name(n) };
-                    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-                    let t = w::hover_t(ui, &r, true);
-                    ui.painter().rect_filled(rect, 7, p.pill.gamma_multiply(t));
-                    ui.painter().text(pos2(rect.left() + 9.0, rect.center().y), Align2::LEFT_CENTER, name, theme::sans(12.5), p.ink);
-                    if n == now {
-                        w::tick(ui.painter(), pos2(rect.right() - 14.0, rect.center().y), p.accent);
-                    }
-                    if r.clicked() {
-                        self.custom = None;
-                        self.eng.set(|s| s.limit = n);
-                        ui.close();
-                    }
+        let open = w::menu(&resp, 146.0, true, |ui| {
+            for n in PRESETS {
+                let name = if n == 0 { "No limit".into() } else { limit_name(n) };
+                if w::menu_item(ui, &name, if n == now { Mark::Tick } else { Mark::None }) {
+                    self.custom = None;
+                    self.eng.set(|s| s.limit = n);
+                    ui.close();
                 }
-                ui.add_space(3.0);
-                w::hairline(ui);
-                ui.add_space(3.0);
-                self.custom_limit(ui, p, v);
-            });
-        if popup.is_none() {
+            }
+            w::menu_line(ui);
+            self.custom_limit(ui, p, v);
+        });
+        if !open {
             self.custom = None;
         }
     }
@@ -335,6 +385,7 @@ impl App {
             RouteView::Idle if v.settings.paused => (None, "Paused".into()),
             RouteView::Idle => (None, "Idle".into()),
             RouteView::Direct => (Some(true), "Your connection".into()),
+            RouteView::Both => (Some(true), format!("Your connection and {good} {}", if good == 1 { "proxy" } else { "proxies" })),
             RouteView::Limited { resets_in } => (Some(false), format!("MEGA limit reached, proxies are off{}", resets(resets_in))),
             RouteView::Proxies { resets_in } if good > 0 => {
                 (Some(true), format!("{good} {}{}", if good == 1 { "proxy" } else { "proxies" }, resets(resets_in)))
@@ -381,42 +432,6 @@ fn limit_name(n: u64) -> String {
         k if k >= 1024 && k % 1024 == 0 => format!("{} MB/s", k / 1024),
         k if k >= 1024 && k % 512 == 0 => format!("{:.1} MB/s", k as f64 / 1024.0),
         k => format!("{k} KB/s"),
-    }
-}
-
-/// Bytes per second over the last half minute or so, for steady estimates.
-fn average(history: &[f32]) -> f64 {
-    let recent = &history[history.len().saturating_sub(60)..];
-    if recent.is_empty() { 0.0 } else { recent.iter().map(|s| *s as f64).sum::<f64>() / recent.len() as f64 }
-}
-
-/// How far all downloads together are.
-fn overall(ui: &mut Ui, p: &Palette, v: &View) {
-    let (done, size, n) = totals(&v.rows);
-    if size == 0 {
-        return;
-    }
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-    let y = rect.top() + 8.0;
-    let part = done as f64 / size as f64;
-    // Rounded down, so it only says 100% when that's true.
-    let percent = if done == size { "100%".into() } else { format!("{:.1}%", (part * 1000.0).floor() / 10.0) };
-    let name = ui.painter().text(pos2(rect.left(), y), Align2::LEFT_CENTER, percent, theme::semibold(13.0), p.ink);
-    let small = || theme::mono(11.0);
-    ui.painter().text(pos2(name.right() + 9.0, y), Align2::LEFT_CENTER, format!("{} of {}", fmt::size(done), fmt::size(size)), small(), p.sub);
-    let files: usize = n.iter().filter(|(s, _)| !matches!(s, Status::Done | Status::Failed)).map(|(_, c)| c).sum();
-    let left = match files {
-        0 => "All finished".into(),
-        1 => format!("{} left · 1 file", fmt::size(size - done)),
-        _ => format!("{} left · {files} files", fmt::size(size - done)),
-    };
-    ui.painter().text(pos2(rect.right(), y), Align2::RIGHT_CENTER, left, small(), p.sub);
-    let bar = Rect::from_min_max(pos2(rect.left(), rect.top() + 19.0), pos2(rect.right(), rect.top() + 25.0));
-    ui.painter().rect_filled(bar, 3, p.track);
-    let part = ui.ctx().animate_value_with_time(egui::Id::new("overall"), part as f32, 0.25);
-    if part > 0.0 {
-        let end = bar.left() + (bar.width() * part.min(1.0)).max(bar.height());
-        ui.painter().rect_filled(bar.with_max_x(end), 3, if v.settings.paused { p.faint } else { p.accent });
     }
 }
 

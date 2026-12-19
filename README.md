@@ -5,11 +5,16 @@ A small, fast MEGA downloader for Linux, written in Rust with egui.
 - Paste a file or folder link, tick what you want, download.
 - **Skip copies**: one tick leaves out files the link holds more than once, even
   when they were renamed and uploaded separately.
-- **Smart proxy**: uses your own connection until MEGA's transfer limit hits,
-  then finds, tests and ranks public proxies by itself, and goes back when the
-  limit resets. Contents are encrypted end to end; proxies never see the key.
+- **Smart proxy**: finds, tests and ranks public proxies by itself, and uses
+  them together with your own connection. When MEGA's transfer limit stops that
+  one, the proxies carry on. Contents are encrypted end to end; proxies never
+  see the key.
 - Live speed with a limiter next to it: presets or your own number.
 - Closes to the system tray, and can start there when you log in.
+- Sort by name, size or date, group by folder, search, select several files,
+  right-click for what can be done with them.
+- **High priority** files start at once and get the connections first.
+- Can sleep or shut down once when everything has finished.
 - Pause, resume, reorder, retry. Progress survives a crash or a power cut, and
   every file is checked against MEGA's own checksum.
 

@@ -134,7 +134,7 @@ pub fn get(args: &[String]) -> Result<(), String> {
         let count = |s| n.get(&s).copied().unwrap_or(0);
         let route = match v.route {
             RouteView::Direct => "direct".into(),
-            RouteView::Proxies { .. } | RouteView::Limited { .. } => {
+            RouteView::Both | RouteView::Proxies { .. } | RouteView::Limited { .. } => {
                 let good = v.proxies.iter().filter(|p| p.state == crate::engine::pool::State::Good).count();
                 format!("{good} proxies, tested {}/{}", v.finder.tested, v.finder.total)
             }

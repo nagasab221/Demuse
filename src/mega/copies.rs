@@ -139,7 +139,7 @@ mod tests {
     use crate::mega::crypto::FileKey;
 
     fn file(name: &str, size: u64, key: u8) -> RemoteFile {
-        RemoteFile { handle: name.into(), folder: None, name: name.into(), path: vec![], size, key: FileKey::from_bytes(&[key; 32]).unwrap(), print: None, thumb: None }
+        RemoteFile { handle: name.into(), folder: None, name: name.into(), path: vec![], size, key: FileKey::from_bytes(&[key; 32]).unwrap(), print: None, thumb: None, time: 0 }
     }
 
     fn run(files: &[RemoteFile], clues: &[Clue]) -> (Vec<Option<usize>>, usize) {

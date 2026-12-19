@@ -63,7 +63,7 @@ impl Engine {
     }
 
     /// The next run of blocks for a connection on `route`, from whichever
-    /// running file has the fewest connections.
+    /// running file has the fewest connections; those with high priority first.
     #[allow(clippy::type_complexity)]
     fn next_claim(&self, route: Route, stride: usize) -> Option<(Arc<Transfer>, Claim, Option<Arc<AtomicU64>>)> {
         if self.stop.load(Ordering::Relaxed) {
@@ -76,10 +76,10 @@ impl Engine {
             _ => return None,
         };
         let now = Instant::now();
-        let mut open: Vec<&Arc<Transfer>> =
-            g.items.iter().filter(|i| i.e.status == Status::Active).filter_map(|i| i.run.as_ref()).filter(|t| !t.held(now)).collect();
-        open.sort_by_key(|t| t.workers.load(Ordering::Relaxed));
-        open.into_iter().find_map(|t| {
+        let mut open: Vec<(bool, &Arc<Transfer>)> =
+            g.items.iter().filter(|i| i.e.status == Status::Active).filter_map(|i| Some((i.e.high, i.run.as_ref()?))).filter(|(_, t)| !t.held(now)).collect();
+        open.sort_by_key(|(high, t)| (!high, t.workers.load(Ordering::Relaxed)));
+        open.into_iter().find_map(|(_, t)| {
             let c = t.blocks.lock().unwrap().claim(stride, now)?;
             t.workers.fetch_add(1, Ordering::Relaxed);
             Some((t.clone(), c, count.clone()))

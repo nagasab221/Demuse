@@ -341,7 +341,7 @@ fn switches_to_proxies_and_back() {
     let v = wait(&e, 10, "the switch to proxies", |v| matches!(v.route, RouteView::Proxies { .. }) && v.speed > 0.0 && v.proxies.iter().any(|p| p.bytes > 500_000));
     let RouteView::Proxies { resets_in: Some(s) } = v.route else { panic!() };
     assert!(s <= 6);
-    let v = wait(&e, 15, "the switch back", |v| matches!(v.route, RouteView::Direct) || all_done(v));
+    let v = wait(&e, 15, "the switch back", |v| matches!(v.route, RouteView::Direct | RouteView::Both) || all_done(v));
     assert!(v.proxies.iter().filter(|p| p.bytes > 0).count() >= 2, "both good proxies, HTTP and SOCKS5, were used");
     wait(&e, 40, "the end", all_done);
     assert!(std::fs::read(b.out().join("Test share/Completed/film.mp4")).unwrap() == m.files["aaaaaaaa"].plain);
@@ -401,14 +401,14 @@ fn continues_after_restart_and_pause() {
     assert!(v.rows[0].done > 2_500_000, "progress survived: {}", v.rows[0].done);
     let id = v.rows[0].id;
     wait(&e, 20, "more progress", |v| v.rows[0].done > 6_000_000);
-    e.pause(id);
+    e.pause(&[id]);
     assert_eq!(e.view().rows[0].status, Status::Paused, "at {}", e.view().rows[0].done);
     std::thread::sleep(Duration::from_millis(600));
     let at = e.view().rows[0].done;
     let served = m.served();
     std::thread::sleep(Duration::from_millis(500));
     assert!(m.served() - served < 300_000, "paused means paused");
-    e.resume(id);
+    e.resume(&[id]);
     let v = wait(&e, 5, "restart", |v| v.rows[0].status == Status::Active && v.rows[0].conns > 0);
     assert!(v.rows[0].done >= at.saturating_sub(300_000), "pausing keeps progress: {at} -> {}", v.rows[0].done);
     wait(&e, 30, "the end", all_done);
@@ -433,9 +433,9 @@ fn expired_links_bad_checksums_and_removal() {
     let bad = v.rows.iter().find(|r| r.name == "bad.bin").unwrap();
     assert!(bad.status == Status::Failed && bad.error.as_ref().unwrap().contains("checksum"));
     assert!(v.rows.iter().any(|r| r.name == "good.bin" && r.status == Status::Done));
-    e.resume(bad.id);
+    e.resume(&[bad.id]);
     wait(&e, 20, "a retry", |v| v.rows.iter().any(|r| r.id == bad.id && r.done > 0 && r.status == Status::Active));
-    e.remove(bad.id);
+    e.remove(&[bad.id]);
     std::thread::sleep(Duration::from_millis(500));
     assert!(!b.out().join("Test share/bad.bin.part").exists());
     assert_eq!(e.view().rows.len(), 1);
@@ -455,5 +455,98 @@ fn the_speed_limit_holds_and_can_be_lifted() {
     assert!((850_000.0..1_150_000.0).contains(&s), "speed {s}");
     e.set(|s| s.limit = 0);
     wait(&e, 15, "the rest at full speed", all_done);
+    e.shutdown();
+}
+
+#[test]
+fn uses_the_own_connection_and_proxies_together() {
+    let m = Mega::start(vec![("aaaaaaaa", remote("a.bin", data(20_000_000, 40), 40))], vec![ip(i64::MAX, 0, 150_000), ip(i64::MAX, 0, 150_000)]);
+    *m.proxies.lock().unwrap() = m.proxy(Scheme::Http, 1);
+    let b = Bench::new("both");
+    let l = list(&m);
+    let e = b.engine(&m, |_| {});
+    e.add(&l, &l.files, &b.out());
+    wait(&e, 15, "both", |v| matches!(v.route, demuse::engine::RouteView::Both) && v.proxies.iter().any(|p| p.bytes > 1_000_000));
+    let served = || [0, 1].map(|i| m.ips[i].served.load(SeqCst));
+    let before = served();
+    std::thread::sleep(Duration::from_millis(700));
+    let after = served();
+    assert!(after[0] > before[0] + 100_000 && after[1] > before[1] + 100_000, "both go on: {before:?} {after:?}");
+    wait(&e, 40, "the end", all_done);
+    e.shutdown();
+}
+
+#[test]
+fn high_priority_goes_first_and_several_at_once() {
+    let names = ["aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd", "eeeeeeee"];
+    let files = names.iter().enumerate().map(|(i, n)| (*n, remote(&format!("{i}.bin"), data([40_000_000, 3_000_000, 3_000_000, 3_000_000, 9_000_000][i], 50 + i as u64), 50 + i as u8))).collect();
+    let m = Mega::start(files, vec![ip(i64::MAX, 0, 1_500_000)]);
+    let b = Bench::new("first");
+    let l = list(&m);
+    let e = b.engine(&m, |s| (s.max_files, s.conns_per_file) = (1, 1));
+    e.add(&l, &l.files, &b.out());
+    let id = |n: &str| e.view().rows.iter().find(|r| r.name == n).unwrap().id;
+    let row = |v: &View, i: u64| v.rows.iter().find(|r| r.id == i).unwrap().clone();
+    let (first, last) = (id("0.bin"), id("4.bin"));
+    wait(&e, 10, "a start", |v| row(v, first).done > 500_000);
+    e.move_to_top(&[id("3.bin"), id("2.bin")]);
+    assert_eq!(e.view().rows.iter().map(|r| &r.name[..1]).collect::<String>(), "02314");
+    e.set_high(&[last], true);
+    let v = wait(&e, 10, "the important one", |v| row(v, last).conns == 2 && row(v, first).conns == 0);
+    assert_eq!(row(&v, first).status, Status::Active, "its slot is kept");
+    let v = wait(&e, 20, "its end", |v| row(v, last).status == Status::Done);
+    assert!(row(&v, first).status != Status::Done && v.rows.iter().filter(|r| r.status == Status::Queued).count() == 3);
+    wait(&e, 10, "the first again", |v| row(v, first).conns > 0);
+    let rest: Vec<u64> = e.view().rows.iter().filter(|r| r.status != Status::Done).map(|r| r.id).collect();
+    e.pause(&rest);
+    assert!(e.view().rows.iter().filter(|r| r.status == Status::Paused).count() == 4);
+    e.remove(&rest);
+    assert_eq!(e.view().rows.len(), 1);
+    e.add(&l, &l.files, &b.out()); // straight back in, while the old data is being deleted
+    e.set(|s| s.max_files = 5);
+    wait(&e, 10, "new starts", |v| v.rows.iter().filter(|r| r.status == Status::Active && r.done > 0).count() == 5);
+    e.shutdown();
+}
+
+#[test]
+fn sleeps_once_when_everything_has_finished() {
+    use demuse::power::Power;
+    let m = Mega::start(vec![("aaaaaaaa", remote("a.bin", data(1_500_000, 60), 60)), ("bbbbbbbb", remote("b.bin", data(1_500_000, 61), 61))], vec![ip(i64::MAX, 0, 400_000)]);
+    let b = Bench::new("sleep");
+    let l = list(&m);
+    let e = b.engine(&m, |_| {});
+    let slept = Arc::new(Mutex::new(vec![]));
+    let s = slept.clone();
+    e.on_power(move |p| { s.lock().unwrap().push(p); Err("no".into()) });
+    let off = |v: &View| v.power.is_none() && v.power_in.is_none();
+    e.set_power(Some(Power::Sleep));
+    wait(&e, 3, "nothing to wait for", off);
+
+    e.add(&l, &l.files[..1], &b.out());
+    e.set_power(Some(Power::Sleep));
+    wait(&e, 10, "a start", |v| v.rows[0].done > 0);
+    e.pause(&[e.view().rows[0].id]);
+    std::thread::sleep(Duration::from_millis(700));
+    let v = e.view();
+    assert!(v.power == Some(Power::Sleep) && v.power_in.is_none(), "pausing the last one isn't an end");
+    e.resume(&[v.rows[0].id]);
+    let v = wait(&e, 15, "the countdown", |v| v.power_in.is_some());
+    assert!(all_done(&v) && v.power_in.unwrap() > 55);
+    e.add(&l, &l.files[1..], &b.out());
+    let v = wait(&e, 5, "a file added meanwhile", |v| v.power_in.is_none());
+    assert_eq!(v.power, Some(Power::Sleep), "still to come");
+    wait(&e, 15, "the countdown again", |v| v.power_in.is_some());
+    assert!(slept.lock().unwrap().is_empty());
+    e.power_now();
+    let v = wait(&e, 3, "sleep", |v| off(v) && v.notice.is_some());
+    assert!(v.notice.unwrap().contains("sleep: no"));
+    assert_eq!(*slept.lock().unwrap(), [Power::Sleep]);
+
+    e.clear_done();
+    std::fs::remove_dir_all(b.out()).unwrap();
+    e.add(&l, &l.files, &b.out());
+    wait(&e, 20, "more downloads", all_done);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(off(&e.view()), "only that once");
     e.shutdown();
 }

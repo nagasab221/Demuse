@@ -7,18 +7,42 @@ use crate::install;
 
 impl App {
     pub(super) fn questions(&mut self, ctx: &egui::Context, p: &Palette, v: &View) {
-        if let Some((id, name, done)) = self.removing.clone() {
+        if let (Some(secs), Some(power)) = (v.power_in, v.power) {
+            let r = w::modal("power", ctx).show(ctx, |ui| {
+                ui.set_width(330.0);
+                let sleep = power == Power::Sleep;
+                ui.heading(format!("{} in {secs} s", if sleep { "Going to sleep" } else { "Shutting down" }));
+                ui.add_space(2.0);
+                let failed = v.rows.iter().filter(|r| r.status == Status::Failed).count();
+                let note = if failed > 0 { format!(", but {failed} failed") } else { String::new() };
+                ui.label(RichText::new(format!("The downloads have finished{note}.")).color(p.sub));
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    if w::button(ui, if sleep { "Sleep now" } else { "Shut down now" }, Kind::Primary, true).clicked() {
+                        self.eng.power_now();
+                    }
+                    w::button(ui, "Cancel", Kind::Soft, true).clicked()
+                })
+                .inner
+            });
+            if r.inner || r.should_close() {
+                self.eng.set_power(None);
+            }
+        }
+        if let Some((ids, name, done)) = self.removing.clone() {
             let r = w::modal("remove", ctx).show(ctx, |ui| {
                 ui.set_width(330.0);
-                ui.heading("Remove this download?");
+                ui.heading(if ids.len() == 1 { "Remove this download?" } else { "Remove these downloads?" });
                 ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(&name).color(p.sub)).truncate());
-                ui.label(RichText::new(format!("The {} downloaded so far will be deleted.", fmt::size(done))).color(p.sub));
+                if done > 0 {
+                    ui.label(RichText::new(format!("The {} downloaded so far will be deleted.", fmt::size(done))).color(p.sub));
+                }
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     let yes = w::button(ui, "Remove", Kind::Danger, true).clicked();
                     if yes {
-                        self.eng.remove(id);
+                        self.eng.remove(&ids);
                     }
                     yes | w::button(ui, "Keep", Kind::Soft, true).clicked()
                 })
@@ -51,7 +75,7 @@ impl App {
         }
         ui.add_space(9.0);
         ui.label(RichText::new(match v.settings.proxy_mode {
-            ProxyMode::Auto => "Your own connection until MEGA's limit hits, then proxies until it resets",
+            ProxyMode::Auto => "Your own connection and proxies together. At MEGA's limit, the proxies carry on alone",
             ProxyMode::Always => "Never downloads over your own connection",
             ProxyMode::Off => "Waits for MEGA's limit to reset instead of using proxies",
         }).small().color(p.sub));
@@ -85,6 +109,13 @@ impl App {
         egui::ScrollArea::vertical().id_salt("proxies").auto_shrink(false).show_rows(ui, 24.0, rows.len(), |ui, range| {
             for x in &rows[range] {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                let r = ui.interact(rect, egui::Id::new(("proxy", x.addr)), Sense::click());
+                egui::Popup::context_menu(&r).frame(w::menu_frame(p)).show(|ui| {
+                    ui.set_width(150.0);
+                    if w::menu_item(ui, "Copy address", Mark::None) {
+                        ui.ctx().copy_text(x.addr.to_string());
+                    }
+                });
                 let y = rect.center().y;
                 let put = |x: f32, a: Align2, s: String, c: Color32| {
                     ui.painter().text(pos2(x, y), a, s, theme::mono(11.0), c);

@@ -15,6 +15,7 @@ mod worker;
 use crate::mega::api::{Api, Listing, RemoteFile};
 use crate::mega::crypto::{self, FileKey};
 use crate::net::{self, NetError, Patience, ProxyAddr, Url};
+use crate::power::Power;
 use blocks::Blocks;
 use limiter::Limiter;
 use pool::{Pool, State};
@@ -31,6 +32,10 @@ use store::{safe_name, Entry, ProxyMode, Settings, Status, Store};
 const TICK: Duration = Duration::from_millis(200);
 /// Look again at least this often, in case the IP address changed.
 const RECHECK: Duration = Duration::from_secs(15 * 60);
+/// Time to change one's mind about sleeping or shutting down.
+const COUNTDOWN: Duration = Duration::from_secs(60);
+/// Not worth a search for proxies while the own connection works.
+const LITTLE: u64 = 256 << 20;
 
 /// A file being downloaded right now.
 pub(crate) struct Transfer {
@@ -140,6 +145,13 @@ struct Inner {
     traps: HashSet<std::net::IpAddr>,
     /// Stopped transfers whose last progress is still to be saved.
     closing: Vec<Arc<Transfer>>,
+    /// Data of removed files that's still to be deleted.
+    cleaning: HashSet<PathBuf>,
+    /// What to do, once, when everything has finished.
+    power: Option<Power>,
+    power_at: Option<Instant>,
+    /// The files that `power` waits for.
+    pending: Vec<u64>,
     proxy_conns: usize,
     offline: bool,
     checking_net: bool,
@@ -179,7 +191,10 @@ pub struct Engine {
     sources: Vec<finder::Source>,
     /// Held while writing to disk, so two saves can't mix.
     saving: Mutex<()>,
+    act: Mutex<Act>,
 }
+
+type Act = Box<dyn Fn(Power) -> Result<(), String> + Send>;
 
 // ── What the window sees ─────────────────────────────────────────────────────
 
@@ -195,12 +210,17 @@ pub struct Row {
     pub status: Status,
     pub error: Option<String>,
     pub conns: usize,
+    pub high: bool,
+    /// When it was last changed, in Unix time; 0 if unknown.
+    pub time: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum RouteView {
     Idle,
     Direct,
+    /// The user's own connection and proxies at once.
+    Both,
     /// Through proxies; `resets_in` is when the user's own limit ends.
     Proxies { resets_in: Option<u64> },
     /// Out of limit with proxies off: waiting.
@@ -229,6 +249,20 @@ pub struct View {
     pub proxies: Vec<ProxyRow>,
     pub finder: Finder,
     pub notice: Option<String>,
+    pub power: Option<Power>,
+    /// Seconds until `power` happens, once everything has finished.
+    pub power_in: Option<u64>,
+}
+
+/// The little that the tray icon tells.
+pub struct Brief {
+    pub speed: f64,
+    pub average: f64,
+    pub left: u64,
+    pub files: usize,
+    pub paused: bool,
+    pub power: Option<Power>,
+    pub power_in: Option<u64>,
 }
 
 impl Engine {
@@ -275,6 +309,10 @@ impl Engine {
                 scores: Default::default(),
                 traps: HashSet::new(),
                 closing: vec![],
+                cleaning: HashSet::new(),
+                power: None,
+                power_at: None,
+                pending: vec![],
                 proxy_conns: 0,
                 offline: false,
                 checking_net: false,
@@ -292,6 +330,7 @@ impl Engine {
             received: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             saving: Mutex::new(()),
+            act: Mutex::new(Box::new(crate::power::run)),
             sources: sources.iter().map(|s| finder::Source::new(s)).collect(),
         });
         let e = eng.clone();
@@ -307,6 +346,8 @@ impl Engine {
         });
         let e = eng.clone();
         spawn("saver", move || e.keep_saving());
+        let e = eng.clone();
+        spawn("dates", move || e.learn_dates());
         Ok(eng)
     }
 
@@ -353,6 +394,8 @@ impl Engine {
                     status: Status::Queued,
                     error: None,
                     done: 0,
+                    high: false,
+                    time: Some(f.time),
                 },
                 run: None,
                 sampled: 0,
@@ -377,19 +420,20 @@ impl Engine {
         })
     }
 
-    pub fn pause(&self, id: u64) {
+    pub fn pause(&self, ids: &[u64]) {
         let mut g = self.lock();
         let g = &mut *g;
-        if let Some(it) = g.items.iter_mut().find(|i| i.e.id == id && matches!(i.e.status, Status::Queued | Status::Active)) {
+        let ids: HashSet<_> = ids.iter().collect();
+        for it in g.items.iter_mut().filter(|i| ids.contains(&i.e.id) && matches!(i.e.status, Status::Queued | Status::Active)) {
             g.closing.extend(stop_run(it));
             it.e.status = Status::Paused;
             g.save_queue = true;
         }
     }
 
-    /// Continues a paused file, or tries a failed one again.
-    pub fn resume(&self, id: u64) {
-        self.with(id, |it| {
+    /// Continues paused files, and tries failed ones again.
+    pub fn resume(&self, ids: &[u64]) {
+        self.with(ids, |it| {
             if matches!(it.e.status, Status::Paused | Status::Failed) {
                 it.e.status = Status::Queued;
                 it.e.error = None;
@@ -397,31 +441,58 @@ impl Engine {
         });
     }
 
-    pub fn move_to_top(&self, id: u64) {
-        let mut g = self.lock();
-        if let Some(i) = g.items.iter().position(|i| i.e.id == id) {
-            let it = g.items.remove(i);
-            let at = g.items.iter().position(|i| matches!(i.e.status, Status::Queued | Status::Paused)).unwrap_or(0);
-            g.items.insert(at.min(i), it);
-            g.save_queue = true;
-        }
+    pub fn retry_failed(&self) {
+        let failed: Vec<u64> = self.lock().items.iter().filter(|i| i.e.status == Status::Failed).map(|i| i.e.id).collect();
+        self.resume(&failed);
     }
 
-    /// Takes a file off the list. Unfinished data goes with it; a finished
-    /// file stays on disk.
-    pub fn remove(&self, id: u64) {
+    /// Files with high priority start at once, and get every connection they
+    /// can use before the others do.
+    pub fn set_high(&self, ids: &[u64], high: bool) {
+        self.with(ids, |it| it.e.high = high);
+    }
+
+    /// Puts these before everything else that's waiting.
+    pub fn move_to_top(&self, ids: &[u64]) {
+        let mut g = self.lock();
+        let ids: HashSet<_> = ids.iter().collect();
+        let waits = |i: &Item| matches!(i.e.status, Status::Queued | Status::Paused);
+        let Some(at) = g.items.iter().position(waits) else { return };
+        let rest = g.items.split_off(at);
+        let (first, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|i| waits(i) && ids.contains(&i.e.id));
+        g.items.extend(first);
+        g.items.extend(rest);
+        g.save_queue = true;
+    }
+
+    /// Takes files off the list. Unfinished data goes with them; finished
+    /// files stay on disk.
+    pub fn remove(self: &Arc<Self>, ids: &[u64]) {
+        let ids: HashSet<_> = ids.iter().collect();
         let gone = {
             let mut g = self.lock();
-            g.save_queue = true;
-            g.items.iter().position(|i| i.e.id == id).map(|i| g.items.remove(i))
-        };
-        if let Some(mut it) = gone {
-            stop_run(&mut it);
-            if it.e.status != Status::Done {
-                let _ = fs::remove_file(&it.e.part);
+            let (mut gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut g.items).into_iter().partition(|i| ids.contains(&i.e.id));
+            g.items = rest;
+            for it in &mut gone {
+                stop_run(it);
+                if it.e.status != Status::Done {
+                    g.cleaning.insert(it.e.part.clone());
+                }
             }
-            self.store.drop_progress(id);
-        }
+            g.save_queue = true;
+            gone
+        };
+        // Deleting may have to wait for the drive; the caller shouldn't.
+        let me = self.clone();
+        spawn("cleaner", move || {
+            for it in gone {
+                if it.e.status != Status::Done {
+                    let _ = fs::remove_file(&it.e.part);
+                    me.lock().cleaning.remove(&it.e.part);
+                }
+                me.store.drop_progress(it.e.id);
+            }
+        });
     }
 
     pub fn clear_done(&self) {
@@ -458,6 +529,25 @@ impl Engine {
         self.lock().finder.asked = true;
     }
 
+    /// Chooses what happens, once, when everything has finished.
+    pub fn set_power(&self, power: Option<Power>) {
+        let mut g = self.lock();
+        g.power = power;
+        g.power_at = None;
+        g.pending = pending(&g);
+    }
+
+    /// Doesn't wait out the countdown.
+    pub fn power_now(&self) {
+        let mut g = self.lock();
+        g.power_at = g.power_at.map(|_| Instant::now());
+    }
+
+    /// Replaces what `power` really does, for tests.
+    pub fn on_power(&self, act: impl Fn(Power) -> Result<(), String> + Send + 'static) {
+        *self.act.lock().unwrap() = Box::new(act);
+    }
+
     /// Shows a message in the window.
     pub fn notify(&self, text: String) {
         self.lock().notice = Some(text);
@@ -477,18 +567,25 @@ impl Engine {
             }
         }
         let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(2) && { let g = self.lock(); g.direct.conns + g.proxy_conns > 0 } {
+        while t.elapsed() < Duration::from_secs(2) && { let g = self.lock(); g.direct.conns + g.proxy_conns > 0 || !g.cleaning.is_empty() } {
             std::thread::sleep(Duration::from_millis(20));
         }
         self.save(true);
     }
 
-    fn with(&self, id: u64, f: impl FnOnce(&mut Item)) {
+    fn with(&self, ids: &[u64], f: impl Fn(&mut Item)) {
         let mut g = self.lock();
-        if let Some(it) = g.items.iter_mut().find(|i| i.e.id == id) {
-            f(it);
-            g.save_queue = true;
-        }
+        let ids: HashSet<_> = ids.iter().collect();
+        g.items.iter_mut().filter(|i| ids.contains(&i.e.id)).for_each(f);
+        g.save_queue = true;
+    }
+
+    pub fn brief(&self) -> Brief {
+        let g = self.lock();
+        let open = g.items.iter().filter(|i| !matches!(i.e.status, Status::Done | Status::Failed | Status::Checking));
+        let (files, left) = open.fold((0, 0), |(n, s), i| (n + 1, s + i.e.size - i.e.done.min(i.e.size)));
+        let recent: Vec<f32> = g.history.iter().rev().take(60).copied().collect();
+        Brief { speed: g.speed, average: average(&recent), left, files, paused: g.settings.paused, power: g.power, power_in: countdown(&g) }
     }
 
     pub fn view(&self) -> View {
@@ -514,6 +611,8 @@ impl Engine {
                 status: i.e.status,
                 error: i.e.error.clone(),
                 conns: i.run.as_ref().map_or(0, |t| t.workers.load(Ordering::Relaxed)),
+                high: i.e.high,
+                time: i.e.time.unwrap_or(0),
             })
             .collect::<Vec<_>>();
         let active = rows.iter().any(|r| r.status == Status::Active);
@@ -524,6 +623,7 @@ impl Engine {
             ProxyMode::Always => RouteView::Proxies { resets_in: None },
             ProxyMode::Auto if g.direct.resets.is_some() => RouteView::Proxies { resets_in },
             ProxyMode::Off if g.direct.resets.is_some() => RouteView::Limited { resets_in },
+            ProxyMode::Auto if g.pool.count(State::Good) > 0 => RouteView::Both,
             _ => RouteView::Direct,
         };
         let mut proxies: Vec<ProxyRow> = g
@@ -552,6 +652,8 @@ impl Engine {
             proxies,
             finder: g.finder.clone(),
             notice: g.notice.clone(),
+            power: g.power,
+            power_in: countdown(&g),
         }
     }
 
@@ -563,11 +665,68 @@ impl Engine {
         while !self.stop.load(Ordering::Relaxed) {
             self.finish_complete();
             self.hire();
+            self.watch_end();
             if sampled.elapsed() >= Duration::from_millis(500) {
                 self.sample(sampled.elapsed().as_secs_f64());
                 sampled = Instant::now();
             }
             std::thread::sleep(TICK);
+        }
+    }
+
+    /// Sleeps or shuts down once the last file has ended, after a countdown.
+    /// Pausing or removing the last one isn't an end.
+    fn watch_end(self: &Arc<Self>) {
+        let power = {
+            let mut g = self.lock();
+            let Some(power) = g.power else { return };
+            let now = pending(&g);
+            let before = std::mem::replace(&mut g.pending, now);
+            if !g.pending.is_empty() {
+                g.power_at = None;
+                return;
+            }
+            if g.items.iter().any(|i| matches!(i.e.status, Status::Done | Status::Failed) && before.contains(&i.e.id)) {
+                g.power_at = Some(Instant::now() + COUNTDOWN);
+            }
+            match g.power_at {
+                Some(t) if t <= Instant::now() => {}
+                Some(_) => return,
+                None => {
+                    if !g.items.iter().any(|i| i.e.status == Status::Paused) {
+                        g.power = None; // nothing left to wait for
+                    }
+                    return;
+                }
+            }
+            (g.power, g.power_at) = (None, None);
+            power
+        };
+        let me = self.clone();
+        spawn("power", move || {
+            me.save(true);
+            let done = (me.act.lock().unwrap())(power);
+            if let Err(e) = done {
+                me.notify(format!("Couldn't {}: {e}", if power == Power::Sleep { "put the computer to sleep" } else { "shut the computer down" }));
+            }
+        });
+    }
+
+    /// Asks MEGA for the dates of files added before Demuse kept them.
+    fn learn_dates(&self) {
+        let mut want: HashMap<String, HashMap<String, crypto::FileKey>> = HashMap::new();
+        for i in self.lock().items.iter().filter(|i| i.e.time.is_none()) {
+            if let Some(f) = &i.e.folder {
+                want.entry(f.clone()).or_default().insert(i.e.handle.clone(), i.e.key);
+            }
+        }
+        for (folder, files) in want {
+            let Ok(dates) = self.api.dates(&folder, &files, &self.stop) else { continue };
+            let mut g = self.lock();
+            for i in g.items.iter_mut().filter(|i| i.e.time.is_none() && i.e.folder.as_ref() == Some(&folder)) {
+                i.e.time = Some(dates.get(&i.e.handle).copied().unwrap_or(0));
+            }
+            g.save_queue = true;
         }
     }
 
@@ -582,18 +741,22 @@ impl Engine {
         }
     }
 
-    /// Moves waiting files into free slots, opening them on disk.
+    /// Moves waiting files into free slots, opening them on disk. Those with
+    /// high priority don't wait for the others' slots.
     fn open_next(&self) {
         loop {
             let entry = {
                 let g = self.lock();
-                let busy = g.items.iter().filter(|i| i.e.status == Status::Active).count();
-                if g.settings.paused || busy >= g.settings.max_files.max(1) {
+                if g.settings.paused {
                     return;
                 }
                 // One that was just stopped waits until its progress is saved.
-                let ready = |i: &&Item| i.e.status == Status::Queued && !g.closing.iter().any(|t| t.id == i.e.id);
-                let Some(i) = g.items.iter().find(ready) else { return };
+                let ready = |i: &&Item| i.e.status == Status::Queued && !g.closing.iter().any(|t| t.id == i.e.id) && !g.cleaning.contains(&i.e.part);
+                let next = |high: bool| {
+                    let busy = g.items.iter().filter(|i| i.e.status == Status::Active && (i.e.high || !high)).count();
+                    g.items.iter().filter(|i| i.e.high == high).find(ready).filter(|_| busy < g.settings.max_files.max(1))
+                };
+                let Some(i) = next(true).or_else(|| next(false)) else { return };
                 i.e.clone()
             };
             let opened = self.open(&entry);
@@ -766,12 +929,14 @@ impl Engine {
         }
 
         // Keep enough proxies at hand, and look ahead while still direct.
+        let left: u64 = active.iter().map(|t| t.size).sum::<u64>() + g.items.iter().filter(|i| i.e.status == Status::Queued).map(|i| i.e.size).sum::<u64>();
         let f = &mut g.finder;
         let since = f.last.map(|t| now.duration_since(t).as_secs());
         let (good, ready) = (g.pool.count(State::Good), g.pool.count(State::Ready));
         let due = match g.settings.proxy_mode {
             ProxyMode::Off => false,
-            _ if g.direct.resets.is_none() && g.settings.proxy_mode == ProxyMode::Auto => good + ready < 10 && since.is_none_or(|s| s > 1800),
+            // The own connection soon has little downloads done by itself.
+            _ if g.direct.resets.is_none() && g.settings.proxy_mode == ProxyMode::Auto && left < LITTLE => good + ready < 10 && since.is_none_or(|s| s > 1800),
             // Nothing to download with. Known dead ones aren't tried again, so
             // a fruitless round only has the lists' new entries to go through.
             _ if good + ready == 0 => since.is_none_or(|s| s > [10, 30, 60, 90][f.barren.min(3) as usize]),
@@ -920,11 +1085,21 @@ fn direct_open(g: &Inner) -> bool {
 
 fn proxies_open(g: &Inner) -> bool {
     !g.settings.paused
-        && match g.settings.proxy_mode {
-            ProxyMode::Off => false,
-            ProxyMode::Always => true,
-            ProxyMode::Auto => g.direct.resets.is_some(),
-        }
+        && g.settings.proxy_mode != ProxyMode::Off
+}
+
+/// The files that are still on their way.
+fn pending(g: &Inner) -> Vec<u64> {
+    g.items.iter().filter(|i| matches!(i.e.status, Status::Queued | Status::Active | Status::Checking)).map(|i| i.e.id).collect()
+}
+
+fn countdown(g: &Inner) -> Option<u64> {
+    g.power_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64)
+}
+
+/// Bytes per second over some samples, for steady estimates.
+pub fn average(of: &[f32]) -> f64 {
+    if of.is_empty() { 0.0 } else { of.iter().map(|s| *s as f64).sum::<f64>() / of.len() as f64 }
 }
 
 /// Ends a file's connections; the caller decides whether its progress is kept.
@@ -1023,7 +1198,6 @@ impl From<NetError> for End {
     }
 }
 
-/// Totals for the status bar, worked out from the rows.
 /// Bytes done, bytes in all and files by status. Failed files don't count
 /// towards the bytes, as nothing more will come of them.
 pub fn totals(rows: &[Row]) -> (u64, u64, HashMap<Status, usize>) {
@@ -1069,6 +1243,7 @@ mod tests {
             key: crate::mega::crypto::FileKey::from_bytes(&[0; 32]).unwrap(),
             print: None,
             thumb: None,
+            time: 0,
         };
         let l = Listing { title: "Share".into(), is_folder: true, files: vec![] };
         let at = |path: &[&str]| places(&l, &file(path), Path::new("/d"), true);

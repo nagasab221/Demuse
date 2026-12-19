@@ -45,6 +45,17 @@ fn digits(v: f64) -> String {
     }
 }
 
+/// `3 Mar 2025`, by this computer's clock.
+pub fn date(unix: u64) -> String {
+    let mut t: libc::tm = unsafe { std::mem::zeroed() };
+    let at = unix as libc::time_t;
+    if unsafe { libc::localtime_r(&at, &mut t) }.is_null() {
+        return String::new();
+    }
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][t.tm_mon.clamp(0, 11) as usize];
+    format!("{} {month} {}", t.tm_mday, t.tm_year + 1900)
+}
+
 /// `45 s`, `12 min`, `3 h 20 min`, `2 d 4 h`.
 pub fn time(secs: u64) -> String {
     match secs {

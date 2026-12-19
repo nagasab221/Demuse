@@ -1,61 +1,427 @@
 //! The file list.
 
 use super::*;
+use crate::engine::Row;
+use crate::order::{Order, SortBy};
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 const ROW: f32 = 34.0;
+
+/// What the list keeps between frames.
+#[derive(Default)]
+pub struct List {
+    selected: HashSet<u64>,
+    /// Where a Shift+click's range starts.
+    anchor: Option<u64>,
+    folded: HashSet<PathBuf>,
+    search: Option<String>,
+    /// An open right-click menu: on the selected files, or on the list.
+    menu: Option<egui::Pos2>,
+    blank_menu: Option<egui::Pos2>,
+    /// Rows in order, and what that was worked out from.
+    sorted: Vec<usize>,
+    from: u64,
+}
+
+/// A folder's files, those that are hidden included.
+#[derive(Default)]
+struct Folder {
+    files: usize,
+    ended: usize,
+    size: u64,
+    done: u64,
+}
+
+enum Line<'a> {
+    Folder(&'a Path),
+    File(&'a Row),
+}
+
+/// What was clicked: files, by a plain or a right click.
+enum Hit {
+    Click(u64),
+    Menu(Vec<u64>, egui::Pos2),
+    Fold(PathBuf),
+}
+
+/// What rows need to know about the whole list.
+struct Look {
+    /// A file with high priority is taking the connections.
+    yielding: bool,
+    dates: bool,
+}
+
+/// Things to do with the selected files.
+enum Act {
+    Open,
+    Folder,
+    Pause,
+    Resume,
+    Retry,
+    High(bool),
+    Next,
+    Copy,
+    Remove,
+}
 
 impl App {
     pub(super) fn files(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
         if v.rows.is_empty() {
             w::hairline(ui);
-            let c = ui.available_rect_before_wrap().center();
+            let rect = ui.available_rect_before_wrap();
+            let c = rect.center();
             ui.painter().text(c - vec2(0.0, 12.0), Align2::CENTER_CENTER, "Nothing to download", theme::medium(14.0), p.ink);
             ui.painter().text(c + vec2(0.0, 10.0), Align2::CENTER_CENTER, "Paste a link above, or anywhere in this window", theme::sans(12.5), p.sub);
+            self.blank(ui, v, rect, &[]);
             return;
         }
-        let (_, _, n) = totals(&v.rows);
-        let count = |f: Filter| n.iter().filter(|(s, _)| f.shows(**s)).map(|(_, c)| c).sum::<usize>();
+        self.arrange(v);
+        let find = self.list.search.as_deref().unwrap_or("").trim().to_lowercase();
+        let shows = |r: &Row| self.filter.shows(r.status) && (find.is_empty() || r.name.to_lowercase().contains(&find) || folder_name(v, &r.folder).to_lowercase().contains(&find));
+        let shown: Vec<&Row> = self.list.sorted.iter().map(|i| &v.rows[*i]).filter(|r| shows(r)).collect();
+        // Only what's in sight can be selected, so nothing is removed unseen.
+        let ids: HashSet<u64> = shown.iter().map(|r| r.id).collect();
+        self.list.selected.retain(|i| ids.contains(i));
+        self.list_keys(ui, v, &shown);
+
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
-            for (f, label) in [(Filter::All, "All"), (Filter::Active, "Active"), (Filter::Waiting, "Waiting"), (Filter::Done, "Done"), (Filter::Failed, "Failed")] {
-                let c = count(f);
-                if f != Filter::All && c == 0 && self.filter != f {
-                    continue;
-                }
-                if w::tab(ui, &format!("{label} {c}"), self.filter == f).clicked() {
-                    self.filter = f;
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let paused = v.settings.paused;
-                if paused || v.rows.iter().any(|r| !matches!(r.status, Status::Done | Status::Failed)) {
-                    let (label, kind) = if paused { ("Resume all", Kind::Primary) } else { ("Pause all", Kind::Soft) };
-                    if w::button(ui, label, kind, true).clicked() {
-                        self.eng.pause_all(!paused);
-                    }
-                }
-                if count(Filter::Done) > 0 && w::button(ui, "Clear finished", Kind::Quiet, true).on_hover_text("Takes them off this list; the files stay").clicked() {
-                    self.eng.clear_done();
-                }
-            });
+            if self.list.selected.len() > 1 { self.selection_bar(ui, p, v) } else { self.tabs(ui, v) }
         });
+        if let Some(mut s) = self.list.search.take() {
+            ui.add_space(2.0);
+            let r = w::field(ui, "search", &mut s, "Search names and folders", ui.available_width());
+            ui.add_space(4.0);
+            if !(r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+                self.list.search = Some(s);
+            }
+        }
         ui.add_space(4.0);
         w::hairline(ui);
-        let rows: Vec<&crate::engine::Row> = v.rows.iter().filter(|r| self.filter.shows(r.status)).collect();
-        egui::ScrollArea::vertical().id_salt("files").auto_shrink(false).show_rows(ui, ROW, rows.len(), |ui, range| {
-            for r in &rows[range] {
-                self.row(ui, p, v, r);
+
+        let group = v.settings.order.group;
+        let mut folders: HashMap<&Path, Folder> = HashMap::new();
+        if group {
+            for r in &v.rows {
+                let f = folders.entry(&r.folder).or_default();
+                f.files += 1;
+                f.ended += (r.status == Status::Done) as usize;
+                f.size += r.size;
+                f.done += if r.status == Status::Checking { r.size } else { r.done };
+            }
+        }
+        let mut lines: Vec<Line> = Vec::with_capacity(shown.len());
+        let mut last = None;
+        for r in &shown {
+            if group && last != Some(&r.folder) {
+                lines.push(Line::Folder(&r.folder));
+                last = Some(&r.folder);
+            }
+            // While searching, folded folders show what they have all the same.
+            if !group || !find.is_empty() || !self.list.folded.contains(&r.folder) {
+                lines.push(Line::File(r));
+            }
+        }
+        let look = Look {
+            yielding: v.rows.iter().any(|r| r.high && r.status == Status::Active && r.conns > 0),
+            dates: v.settings.order.by == SortBy::Date,
+        };
+        let area = ui.available_rect_before_wrap();
+        if lines.is_empty() && !find.is_empty() {
+            ui.painter().text(area.center(), Align2::CENTER_CENTER, "No files match", theme::sans(12.5), p.sub);
+        }
+        self.blank(ui, v, area, &shown);
+        let mut hit = None;
+        egui::ScrollArea::vertical().id_salt("files").auto_shrink(false).show_rows(ui, ROW, lines.len(), |ui, range| {
+            for l in &lines[range] {
+                let h = match l {
+                    Line::File(r) => self.row(ui, p, v, r, &look),
+                    Line::Folder(f) => self.folder_row(ui, p, v, f, &folders[f], &shown),
+                };
+                hit = hit.take().or(h);
+            }
+        });
+        let right = matches!(hit, Some(Hit::Menu(..)));
+        match hit {
+            Some(Hit::Click(id)) => self.select(ui.input(|i| i.modifiers), id, &lines),
+            Some(Hit::Menu(ids, at)) => {
+                // Inside the selection it's about all of that.
+                if !ids.iter().all(|i| self.list.selected.contains(i)) {
+                    self.list.anchor = ids.first().copied();
+                    self.list.selected = ids.into_iter().collect();
+                }
+                self.list.menu = Some(at);
+            }
+            Some(Hit::Fold(f)) => {
+                if !self.list.folded.remove(&f) {
+                    self.list.folded.insert(f);
+                }
+            }
+            None => {}
+        }
+        let mut at = self.list.menu;
+        w::menu_at(ui.ctx(), "file-menu", &mut at, right, 190.0, |ui| self.file_menu(ui, v, &shown));
+        self.list.menu = at;
+    }
+
+    /// Sorts the rows, but only when something about their order has changed.
+    fn arrange(&mut self, v: &View) {
+        let mut h = DefaultHasher::new();
+        v.settings.order.hash(&mut h);
+        v.rows.iter().for_each(|r| (r.id, r.time).hash(&mut h));
+        let from = h.finish();
+        if from != self.list.from || self.list.sorted.len() != v.rows.len() {
+            let names: Vec<String> = if v.settings.order.group { v.rows.iter().map(|r| folder_name(v, &r.folder)).collect() } else { vec![] };
+            let about = |i: usize| (v.rows[i].name.as_str(), v.rows[i].size, v.rows[i].time);
+            self.list.sorted = v.settings.order.arrange(v.rows.len(), about, |i| &names[i]);
+            self.list.from = from;
+        }
+    }
+
+    fn select(&mut self, keys: egui::Modifiers, id: u64, lines: &[Line]) {
+        let files = || lines.iter().filter_map(|l| if let Line::File(r) = l { Some(r.id) } else { None });
+        let place = |id: u64| files().position(|i| i == id);
+        let sel = &mut self.list.selected;
+        match self.list.anchor.and_then(place).zip(place(id)) {
+            Some((a, b)) if keys.shift => {
+                if !keys.command {
+                    sel.clear();
+                }
+                sel.extend(files().skip(a.min(b)).take(a.abs_diff(b) + 1));
+                return;
+            }
+            _ if keys.command => {
+                if !sel.remove(&id) {
+                    sel.insert(id);
+                }
+            }
+            _ => *sel = HashSet::from([id]),
+        }
+        self.list.anchor = Some(id);
+    }
+
+    fn list_keys(&mut self, ui: &Ui, v: &View, shown: &[&Row]) {
+        let ctx = ui.ctx();
+        // Not while typing, or with a menu or a question open.
+        let menu = self.list.menu.is_some() || self.list.blank_menu.is_some() || egui::Popup::is_any_open(ctx);
+        if ctx.memory(|m| m.focused()).is_some() || menu || self.removing.is_some() || v.power_in.is_some() || v.notice.is_some() {
+            return;
+        }
+        let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+        if key(egui::Modifiers::COMMAND, egui::Key::F) {
+            self.open_search(ctx);
+        }
+        if key(egui::Modifiers::COMMAND, egui::Key::A) {
+            self.list.selected = shown.iter().map(|r| r.id).collect();
+        }
+        if key(egui::Modifiers::NONE, egui::Key::Delete) {
+            self.act(ctx, v, Act::Remove);
+        }
+        if key(egui::Modifiers::NONE, egui::Key::Escape) {
+            if self.list.selected.is_empty() { self.list.search = None } else { self.list.selected.clear() }
+        }
+    }
+
+    fn open_search(&mut self, ctx: &egui::Context) {
+        self.list.search.get_or_insert_default();
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("search")));
+    }
+
+    /// The tabs, and what concerns the whole list.
+    fn tabs(&mut self, ui: &mut Ui, v: &View) {
+        let (_, _, n) = totals(&v.rows);
+        let count = |f: Filter| n.iter().filter(|(s, _)| f.shows(**s)).map(|(_, c)| c).sum::<usize>();
+        ui.spacing_mut().item_spacing.x = 16.0;
+        for (f, label) in [(Filter::All, "All"), (Filter::Active, "Active"), (Filter::Waiting, "Waiting"), (Filter::Done, "Done"), (Filter::Failed, "Failed")] {
+            let c = count(f);
+            if f != Filter::All && c == 0 && self.filter != f {
+                continue;
+            }
+            if w::tab(ui, &format!("{label} {c}"), self.filter == f).clicked() {
+                self.filter = f;
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let paused = v.settings.paused;
+            if paused || v.rows.iter().any(|r| !matches!(r.status, Status::Done | Status::Failed)) {
+                let (label, kind) = if paused { ("Resume all", Kind::Primary) } else { ("Pause all", Kind::Soft) };
+                if w::button(ui, label, kind, true).clicked() {
+                    self.eng.pause_all(!paused);
+                }
+            }
+            let r = icons::button(ui, Icon::Sort, "Sort and tidy");
+            w::menu(&r, 190.0, false, |ui| self.sort_menu(ui, v));
+            if icons::toggle(ui, Icon::Search, "Search (Ctrl+F)", self.list.search.is_some()).clicked() {
+                if self.list.search.take().is_none() {
+                    self.open_search(ui.ctx());
+                }
+            }
+            ui.add_space(4.0);
+            // Also in the menu, for when there's no room here.
+            let (failed, done) = (count(Filter::Failed), count(Filter::Done));
+            if failed > 0 && self.filter != Filter::Done && ui.available_width() > 80.0 {
+                if w::button(ui, "Retry failed", Kind::Quiet, true).clicked() {
+                    self.eng.retry_failed();
+                }
+            } else if done > 0 && ui.available_width() > 90.0 && w::button(ui, "Clear finished", Kind::Quiet, true).on_hover_text("Takes them off this list; the files stay").clicked() {
+                self.eng.clear_done();
             }
         });
     }
 
-    fn row(&mut self, ui: &mut Ui, p: &Palette, v: &View, r: &crate::engine::Row) {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
-        if !ui.is_rect_visible(rect) {
-            return;
+    fn sort_menu(&mut self, ui: &mut Ui, v: &View) {
+        if let Some(o) = order_menu(ui, v.settings.order, Some("Order added")) {
+            self.eng.set(|s| s.order = o);
         }
+        let has = |s: Status| v.rows.iter().any(|r| r.status == s);
+        if has(Status::Failed) || has(Status::Done) {
+            w::menu_line(ui);
+        }
+        if has(Status::Failed) && w::menu_item(ui, "Retry failed", Mark::None) {
+            self.eng.retry_failed();
+        }
+        if has(Status::Done) && w::menu_item(ui, "Clear finished", Mark::None) {
+            self.eng.clear_done();
+        }
+    }
+
+    /// Takes the tabs' place while several files are selected.
+    fn selection_bar(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let rows = self.chosen(v);
+        let size = rows.iter().map(|r| r.size).sum();
+        ui.label(RichText::new(format!("{} selected", rows.len())).font(theme::medium(12.5)));
+        ui.label(RichText::new(fmt::size(size)).font(theme::mono(11.0)).color(p.sub));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            if icons::button(ui, Icon::Close, "Select nothing (Esc)").clicked() {
+                self.list.selected.clear();
+            }
+            for (name, act, _) in acts(&rows).into_iter().rev() {
+                if matches!(act, Act::Pause | Act::Resume | Act::Retry | Act::High(_) | Act::Remove) && w::button(ui, name, Kind::Quiet, true).clicked() {
+                    self.act(ui.ctx(), v, act);
+                }
+            }
+        });
+    }
+
+    fn chosen<'a>(&self, v: &'a View) -> Vec<&'a Row> {
+        self.list.sorted.iter().filter_map(|i| v.rows.get(*i)).filter(|r| self.list.selected.contains(&r.id)).collect()
+    }
+
+    fn file_menu(&mut self, ui: &mut Ui, v: &View, shown: &[&Row]) {
+        let rows = self.chosen(v);
+        for (name, act, key) in acts(&rows) {
+            if matches!(act, Act::Remove) {
+                if rows.len() < shown.len() && w::menu_item(ui, "Select all", Mark::Key("Ctrl+A")) {
+                    self.list.selected = shown.iter().map(|r| r.id).collect();
+                }
+                w::menu_line(ui);
+            }
+            if w::menu_item(ui, name, key) {
+                self.act(ui.ctx(), v, act);
+            }
+        }
+    }
+
+    /// Clicks beside the files: a left one selects nothing, a right one opens
+    /// a menu about the list.
+    fn blank(&mut self, ui: &mut Ui, v: &View, area: Rect, shown: &[&Row]) {
+        let r = ui.interact(area, egui::Id::new("list-blank"), Sense::click());
+        if r.clicked() {
+            self.list.selected.clear();
+        }
+        let new = r.secondary_clicked();
+        if new {
+            self.list.blank_menu = r.interact_pointer_pos();
+        }
+        let mut at = self.list.blank_menu;
+        w::menu_at(ui.ctx(), "list-menu", &mut at, new, 190.0, |ui| {
+            if w::menu_item(ui, "Paste link", Mark::Key("Ctrl+V")) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            if !shown.is_empty() && w::menu_item(ui, "Select all", Mark::Key("Ctrl+A")) {
+                self.list.selected = shown.iter().map(|r| r.id).collect();
+            }
+            if !v.rows.is_empty() {
+                let paused = v.settings.paused;
+                if w::menu_item(ui, if paused { "Resume all" } else { "Pause all" }, Mark::None) {
+                    self.eng.pause_all(!paused);
+                }
+                w::menu_line(ui);
+                self.sort_menu(ui, v);
+            }
+        });
+        self.list.blank_menu = at;
+    }
+
+    /// Does something with the selected files.
+    fn act(&mut self, ctx: &egui::Context, v: &View, act: Act) {
+        let rows = self.chosen(v);
+        let Some(first) = rows.first() else { return };
+        let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
+        let only = |s: Status| rows.iter().filter(|r| r.status == s).map(|r| r.id).collect::<Vec<_>>();
+        match act {
+            Act::Open => open(&first.target),
+            Act::Folder => open(place_of(first)),
+            Act::Pause => self.eng.pause(&ids),
+            Act::Resume => self.eng.resume(&only(Status::Paused)),
+            Act::Retry => self.eng.resume(&only(Status::Failed)),
+            Act::High(on) => self.eng.set_high(&ids, on),
+            Act::Next => self.eng.move_to_top(&ids),
+            Act::Copy => ctx.copy_text(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join("\n")),
+            Act::Remove => self.ask_remove(&rows),
+        }
+    }
+
+    /// Removes files, after a question if that loses anything.
+    fn ask_remove(&mut self, rows: &[&Row]) {
+        let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
+        let open: Vec<_> = rows.iter().filter(|r| r.status != Status::Done).collect();
+        let done = open.iter().map(|r| r.done).sum();
+        if done > 20 << 20 || open.len() > 1 {
+            let name = if rows.len() == 1 { rows[0].name.clone() } else { format!("{} files", rows.len()) };
+            self.removing = Some((ids, name, done));
+        } else {
+            self.eng.remove(&ids);
+        }
+    }
+
+    fn folder_row(&mut self, ui: &mut Ui, p: &Palette, v: &View, path: &Path, f: &Folder, shown: &[&Row]) -> Option<Hit> {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        let resp = ui.interact(rect, egui::Id::new(("folder", path)), Sense::click());
+        let t = w::hover_t(ui, &resp, true);
+        ui.painter().rect_filled(rect, 0, p.sunken.lerp_to_gamma(p.pill, t * 0.6));
+        let mid = rect.center().y - 1.0;
+        let folded = self.list.folded.contains(path);
+        icons::paint(ui.painter(), pos2(rect.left() + 9.0, mid), if folded { Icon::Right } else { Icon::Down }, p.sub);
+        let note = format!("{} of {} files   {} / {}", f.ended, f.files, fmt::size(f.done), fmt::size(f.size));
+        let note = ui.painter().text(pos2(rect.right() - 8.0, mid), Align2::RIGHT_CENTER, note, theme::mono(11.0), p.sub);
+        let x = rect.left() + 21.0;
+        let mut job = egui::text::LayoutJob::simple_singleline(folder_name(v, path), theme::medium(12.5), p.ink);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((note.left() - 14.0 - x).max(30.0));
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(pos2(x, mid - g.size().y / 2.0), g, p.ink);
+        let part = if f.size == 0 { 1.0 } else { f.done as f64 / f.size as f64 } as f32;
+        let line = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.right_bottom());
+        ui.painter().rect_filled(line, 1, p.track);
+        ui.painter().rect_filled(line.with_max_x(line.left() + line.width() * part.min(1.0)), 1, if f.ended == f.files { p.faint } else { p.accent });
+        if resp.secondary_clicked() {
+            let ids = shown.iter().filter(|r| r.folder == path).map(|r| r.id).collect();
+            return Some(Hit::Menu(ids, resp.interact_pointer_pos()?));
+        }
+        resp.clicked().then(|| Hit::Fold(path.into()))
+    }
+
+    fn row(&mut self, ui: &mut Ui, p: &Palette, v: &View, r: &Row, look: &Look) -> Option<Hit> {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        // Known by its file, so a click holds when the list moves under it.
+        let resp = ui.interact(rect, egui::Id::new(("file", r.id)), Sense::click());
         let over = resp.hovered() || resp.contains_pointer();
-        if over {
+        if self.list.selected.contains(&r.id) {
+            ui.painter().rect_filled(rect, 0, p.accent.gamma_multiply(if over { 0.24 } else { 0.18 }));
+        } else if over {
             ui.painter().rect_filled(rect, 0, p.pill.gamma_multiply(0.5));
         }
         let mid = rect.center().y - 1.0;
@@ -79,7 +445,11 @@ impl App {
                     }
                     text(speed_x, fmt::speed(r.speed), p.ink);
                 } else {
-                    text(speed_x, if r.conns > 0 { "Connecting".into() } else { "Starting".into() }, p.sub);
+                    text(speed_x, match r.conns {
+                        0 if look.yielding && !r.high => "Waiting".into(),
+                        0 => "Starting".into(),
+                        _ => "Connecting".into(),
+                    }, p.sub);
                 }
                 text(size_x, format!("{} / {}", fmt::size(r.done), fmt::size(r.size)), p.sub)
             }
@@ -106,12 +476,19 @@ impl App {
                     _ => "Waiting",
                 };
                 text(speed_x, word.into(), p.sub);
+                if look.dates && wide && r.time > 0 && !over {
+                    text(rect.right() - 2.0, fmt::date(r.time), p.sub);
+                }
                 let size = if r.done > 0 && s != Status::Done { format!("{} / {}", fmt::size(r.done), fmt::size(r.size)) } else { fmt::size(r.size) };
                 text(size_x, size, p.sub)
             }
         };
 
-        let x = rect.left();
+        let mut x = rect.left() + 6.0;
+        if r.high && !matches!(r.status, Status::Done | Status::Checking) {
+            icons::paint(&painter, pos2(x + 4.5, mid), Icon::High, p.accent);
+            x += 16.0;
+        }
         let calm = matches!(r.status, Status::Queued | Status::Paused);
         let mut job = egui::text::LayoutJob::simple_singleline(r.name.clone(), theme::sans(13.0), if calm { p.ink.gamma_multiply(0.75) } else { p.ink });
         job.wrap = egui::text::TextWrapping::truncate_at_width((name_end - 14.0 - x).max(30.0));
@@ -143,26 +520,22 @@ impl App {
                 let ui = &mut child;
                 ui.spacing_mut().item_spacing.x = 1.0;
                 if icons::button(ui, Icon::Close, if r.status == Status::Done { "Take off the list" } else { "Remove" }).clicked() {
-                    if r.done > 20 << 20 && r.status != Status::Done {
-                        self.removing = Some((r.id, r.name.clone(), r.done));
-                    } else {
-                        self.eng.remove(r.id);
-                    }
+                    self.ask_remove(&[r]);
                 }
                 match r.status {
                     Status::Active | Status::Queued => {
                         if icons::button(ui, Icon::Pause, "Pause").clicked() {
-                            self.eng.pause(r.id);
+                            self.eng.pause(&[r.id]);
                         }
                     }
                     Status::Paused => {
                         if icons::button(ui, Icon::Play, "Resume").clicked() {
-                            self.eng.resume(r.id);
+                            self.eng.resume(&[r.id]);
                         }
                     }
                     Status::Failed => {
                         if icons::button(ui, Icon::Retry, "Try again").clicked() {
-                            self.eng.resume(r.id);
+                            self.eng.resume(&[r.id]);
                         }
                     }
                     Status::Done => {
@@ -172,14 +545,21 @@ impl App {
                     }
                     Status::Checking => {}
                 }
-                if matches!(r.status, Status::Queued | Status::Paused) && icons::button(ui, Icon::Top, "Download next").clicked() {
-                    self.eng.move_to_top(r.id);
+                if matches!(r.status, Status::Queued | Status::Paused | Status::Active) {
+                    let tip = if r.high { "Back to normal priority" } else { "High priority" };
+                    if icons::toggle(ui, Icon::High, tip, r.high).clicked() {
+                        self.eng.set_high(&[r.id], !r.high);
+                    }
                 }
             }
         }
         if resp.double_clicked() && r.status == Status::Done {
             open(&r.target);
         }
+        let hit = match resp.interact_pointer_pos() {
+            Some(at) if resp.secondary_clicked() => Some(Hit::Menu(vec![r.id], at)),
+            _ => resp.clicked().then_some(Hit::Click(r.id)),
+        };
         if cut || r.error.is_some() {
             let tip = match &r.error {
                 Some(e) => format!("{}\n{e}", r.name),
@@ -187,6 +567,75 @@ impl App {
             };
             resp.on_hover_text(tip);
         }
+        hit
+    }
+}
+
+/// What can be done with these files, in the menu's order.
+fn acts(rows: &[&Row]) -> Vec<(&'static str, Act, Mark<'static>)> {
+    let any = |s: &[Status]| rows.iter().any(|r| s.contains(&r.status));
+    let all_done = rows.iter().all(|r| r.status == Status::Done);
+    let open: Vec<_> = rows.iter().filter(|r| !matches!(r.status, Status::Done | Status::Checking)).collect();
+    let mut v = vec![];
+    if rows.len() == 1 && all_done {
+        v.push(("Open", Act::Open, Mark::None));
+    }
+    if rows.windows(2).all(|r| place_of(r[0]) == place_of(r[1])) && rows.iter().any(|r| r.status == Status::Done || r.done > 0) {
+        v.push(("Open its folder", Act::Folder, Mark::None));
+    }
+    if any(&[Status::Active, Status::Queued]) {
+        v.push(("Pause", Act::Pause, Mark::None));
+    }
+    if any(&[Status::Paused]) {
+        v.push(("Resume", Act::Resume, Mark::None));
+    }
+    if any(&[Status::Failed]) {
+        v.push(("Try again", Act::Retry, Mark::None));
+    }
+    if !open.is_empty() {
+        let high = open.iter().all(|r| r.high);
+        v.push((if high { "Normal priority" } else { "High priority" }, Act::High(!high), Mark::None));
+    }
+    if any(&[Status::Queued, Status::Paused]) {
+        v.push(("Download next", Act::Next, Mark::None));
+    }
+    v.push((if rows.len() == 1 { "Copy name" } else { "Copy names" }, Act::Copy, Mark::None));
+    v.push((if all_done { "Take off the list" } else { "Remove" }, Act::Remove, Mark::Key("Del")));
+    v
+}
+
+/// The sorting part of a menu; returns the new order when it's changed.
+pub(super) fn order_menu(ui: &mut Ui, now: Order, added: Option<&str>) -> Option<Order> {
+    let mut o = now;
+    for (by, name) in [(SortBy::Added, added), (SortBy::Name, Some("Name")), (SortBy::Size, Some("Size")), (SortBy::Date, Some("Date modified"))] {
+        let Some(name) = name else { continue };
+        let mark = match (now.by == by, now.desc) {
+            (false, _) => Mark::None,
+            (_, false) => Mark::Up,
+            (_, true) => Mark::Down,
+        };
+        if w::menu_item(ui, name, mark) {
+            o.pick(by);
+        }
+    }
+    w::menu_line(ui);
+    if w::menu_item(ui, "Group by folder", if now.group { Mark::Tick } else { Mark::None }) {
+        o.group = !o.group;
+    }
+    (o != now).then_some(o)
+}
+
+/// Where the file is now.
+fn place_of(r: &Row) -> &Path {
+    if r.status == Status::Done { r.target.parent().unwrap_or(&r.target) } else { &r.folder }
+}
+
+/// A folder as the list calls it: its path inside the downloads folder.
+fn folder_name(v: &View, path: &Path) -> String {
+    let inside = path.strip_prefix(&v.settings.dest).ok().filter(|p| !p.as_os_str().is_empty());
+    match inside {
+        Some(p) => p.iter().map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" / "),
+        None => path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()),
     }
 }
 

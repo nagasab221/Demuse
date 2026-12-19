@@ -7,6 +7,8 @@ pub mod fmt;
 pub mod install;
 pub mod mega;
 pub mod net;
+pub mod order;
+pub mod power;
 #[cfg(feature = "gui")]
 pub mod single;
 #[cfg(feature = "gui")]

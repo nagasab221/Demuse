@@ -2,7 +2,7 @@
 //! checked from screenshots without a real download.
 //!
 //! `DEMUSE_SCRIPT` holds `;`-separated steps: `wait MS`, `move X Y`,
-//! `click X Y`, `size W H`, `type TEXT`, `paste TEXT`, `key NAME`, `shot NAME` (a PPM in
+//! `click X Y` (or `rclick`, `ctrlclick`, `shiftclick`), `size W H`, `type TEXT`, `paste TEXT`, `key NAME`, `shot NAME` (a PPM in
 //! `DEMUSE_SHOTS`), `close` (like the X), `quit`. `DEMUSE_DEMO=1` fills the list with samples.
 
 use crate::engine::pool::State;
@@ -47,11 +47,17 @@ impl Script {
         match cmd {
             "wait" => self.until = Instant::now() + Duration::from_millis(rest.parse().unwrap_or(100)),
             "move" => raw.events.push(Event::PointerMoved(at())),
-            "click" => {
+            "click" | "rclick" | "ctrlclick" | "shiftclick" => {
                 let pos = at();
+                let button = if cmd == "rclick" { PointerButton::Secondary } else { PointerButton::Primary };
+                raw.modifiers = match cmd {
+                    "ctrlclick" => Modifiers::CTRL | Modifiers::COMMAND,
+                    "shiftclick" => Modifiers::SHIFT,
+                    _ => Modifiers::NONE,
+                };
                 raw.events.push(Event::PointerMoved(pos));
                 for pressed in [true, false] {
-                    raw.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                    raw.events.push(Event::PointerButton { pos, button, pressed, modifiers: raw.modifiers });
                 }
             }
             "size" => {
@@ -61,9 +67,13 @@ impl Script {
             "type" => raw.events.push(Event::Text(rest.into())),
             "paste" => raw.events.push(Event::Paste(rest.into())),
             "key" => {
-                if let Some(key) = Key::from_name(rest) {
+                let (modifiers, name) = match rest.strip_prefix("Ctrl+") {
+                    Some(k) => (Modifiers::CTRL | Modifiers::COMMAND, k),
+                    None => (Modifiers::NONE, rest),
+                };
+                if let Some(key) = Key::from_name(name) {
                     for pressed in [true, false] {
-                        raw.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+                        raw.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
                     }
                 }
             }
@@ -90,13 +100,14 @@ pub fn demo(mut v: View) -> View {
         ("Lecture 04 - Lens.mp4", 875, 310, Status::Paused, 0.0, None),
     ];
     v.rows = sample.iter().enumerate().map(|(i, s)| Row {
-        id: i as u64, name: s.0.into(), folder: "/tmp".into(), target: "/tmp/x".into(), size: s.1 * MB, done: s.2 * MB, status: s.3,
+        id: i as u64, name: s.0.into(), folder: v.settings.dest.join("Ophthalmology").join(if i < 3 { "Lectures" } else { "Extras" }), high: i == 1, time: 1_700_000_000 + i as u64 * 4_000_000, target: "/tmp/x".into(), size: s.1 * MB, done: s.2 * MB, status: s.3,
         speed: s.4 * 1024.0, error: s.5.map(String::from), conns: if s.3 == Status::Active { 6 } else { 0 },
     }).collect();
     for i in 5..40u64 {
         let done = i < 12;
         v.rows.push(Row {
-            id: 100 + i, name: format!("Lecture {i:02} - Recording.mp4"), folder: "/tmp".into(), target: "/tmp/x".into(), size: (600 + i * 13) * MB,
+            id: 100 + i, name: format!("Lecture {i:02} - Recording.mp4"), folder: v.settings.dest.join("Ophthalmology").join(if i < 20 { "Lectures" } else { "Revision" }),
+            high: i == 30, time: 1_710_000_000 + (i * 7 % 11) * 3_000_000, target: "/tmp/x".into(), size: (600 + i * 13) * MB,
             done: if done { (600 + i * 13) * MB } else { 0 }, speed: 0.0, status: if done { Status::Done } else { Status::Queued }, error: None, conns: 0,
         });
     }
@@ -113,6 +124,9 @@ pub fn demo(mut v: View) -> View {
             wait: (s == State::Limited).then_some(3000 + i as u64 * 400),
         }
     }).collect();
+    if std::env::var("DEMUSE_DEMO").is_ok_and(|d| d == "end") {
+        (v.power, v.power_in) = (Some(crate::power::Power::Sleep), Some(42));
+    }
     v.finder.running = true;
     (v.finder.tested, v.finder.total) = (5267, 14237);
     v

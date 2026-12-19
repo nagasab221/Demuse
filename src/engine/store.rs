@@ -2,6 +2,7 @@
 //! progress, and proxies that worked.
 
 use crate::mega::crypto::{b64, to_b64, FileKey};
+use crate::order::{Order, SortBy};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fs;
 use std::io::{self, Write};
@@ -35,6 +36,9 @@ pub struct Settings {
     pub tray: bool,
     /// Starting by itself at login shows only the tray icon.
     pub start_hidden: bool,
+    /// How the download list is ordered, and the list of a link's files.
+    pub order: Order,
+    pub pick_order: Order,
 }
 
 impl Default for Settings {
@@ -54,6 +58,8 @@ impl Default for Settings {
             skin: "blue".into(),
             tray: true,
             start_hidden: true,
+            order: Order::default(),
+            pick_order: Order { by: SortBy::Name, desc: false, group: true },
         }
     }
 }
@@ -88,6 +94,13 @@ pub struct Entry {
     /// Last known progress, for showing files that aren't open.
     #[serde(default)]
     pub done: u64,
+    /// Goes before every file that isn't.
+    #[serde(default)]
+    pub high: bool,
+    /// When it was last changed, in Unix time; 0 if MEGA doesn't know, `None`
+    /// if it hasn't been asked.
+    #[serde(default)]
+    pub time: Option<u64>,
 }
 
 fn key_out<S: Serializer>(k: &FileKey, s: S) -> Result<S::Ok, S::Error> {

@@ -3,7 +3,7 @@
 //! These calls always go over the user's own connection. They don't count
 //! towards MEGA's transfer limit, and no key is ever part of them.
 
-use super::crypto::{b64, decrypt_attrs, decrypt_cbc, decrypt_name, to_b64, unwrap_key, FileKey};
+use super::crypto::{b64, decrypt_attrs, decrypt_cbc, decrypt_name, to_b64, unwrap_key, Attrs, FileKey};
 use super::link::Link;
 use crate::net::{self, NetError, Patience, Url};
 use serde_json::{json, Value};
@@ -60,6 +60,9 @@ pub struct RemoteFile {
     pub print: Option<[u8; 16]>,
     /// Where its thumbnail is: the server's number and the thumbnail's id.
     pub thumb: Option<(u32, [u8; 8])>,
+    /// When it was last changed, or uploaded if that isn't known, in Unix
+    /// time; 0 if neither is.
+    pub time: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -147,8 +150,8 @@ impl Api {
                 let key = FileKey::from_bytes(key).expect("32-byte key");
                 let v = self.call(None, json!({"a": "g", "p": handle, "ssl": 2}), 1 << 20, cancel)?;
                 let attrs = v["at"].as_str().and_then(b64).and_then(|a| decrypt_attrs(&a, &key.aes));
-                let (Some(size), Some((name, print))) = (v["s"].as_u64(), attrs) else { return Err(explain(-14)) };
-                let f = RemoteFile { handle: handle.clone(), folder: None, name: name.clone(), path: vec![], size, key, print, thumb: None };
+                let (Some(size), Some(Attrs { name, print, time })) = (v["s"].as_u64(), attrs) else { return Err(explain(-14)) };
+                let f = RemoteFile { handle: handle.clone(), folder: None, name: name.clone(), path: vec![], size, key, print, thumb: None, time: time.unwrap_or(0) };
                 Ok(Listing { title: name, is_folder: false, files: vec![f] })
             }
             Link::Folder { handle, key, sub } => {
@@ -157,6 +160,17 @@ impl Api {
                 build_listing(nodes, handle, key, sub.as_deref())
             }
         }
+    }
+
+    /// The dates of files in a folder link, found by their handles and keys.
+    pub fn dates(&self, folder: &str, files: &HashMap<String, FileKey>, cancel: &AtomicBool) -> Result<HashMap<String, u64>, ApiError> {
+        let v = self.call(Some(folder), json!({"a": "f", "c": 1, "r": 1, "ca": 1}), 256 << 20, cancel)?;
+        Ok(v["f"].as_array().into_iter().flatten().filter_map(|n| {
+            let h = n["h"].as_str()?;
+            let attrs = n["a"].as_str().and_then(b64).zip(files.get(h)).and_then(|(a, k)| decrypt_attrs(&a, &k.aes));
+            files.contains_key(h).then_some(())?;
+            Some((h.to_string(), attrs.and_then(|a| a.time).or(n["ts"].as_u64())?))
+        }).collect())
     }
 
     /// A fresh download URL; it works from any IP address for a few hours.
@@ -282,11 +296,11 @@ fn build_listing(nodes: &[Value], share: &str, key: &[u8; 16], sub: Option<&str>
         path.reverse();
         let fk = node_key(n["k"].as_str().unwrap_or(""), key, &root).and_then(|k| FileKey::from_bytes(&k));
         let named = fk.and_then(|k| Some((k, decrypt_attrs(&b64(n["a"].as_str()?)?, &k.aes)?)));
-        let Some((key, (name, print))) = named else {
+        let Some((key, Attrs { name, print, time })) = named else {
             unreadable += 1;
             continue;
         };
-        files.push(RemoteFile { handle: h.into(), folder: Some(share.into()), name, path, size, key, print, thumb: n["fa"].as_str().and_then(thumb_at) });
+        files.push(RemoteFile { handle: h.into(), folder: Some(share.into()), name, path, size, key, print, thumb: n["fa"].as_str().and_then(thumb_at), time: time.or(n["ts"].as_u64()).unwrap_or(0) });
     }
     if files.is_empty() {
         return Err(if unreadable > 0 { explain(-14) } else { ApiError::Permanent("This folder is empty".into()) });
