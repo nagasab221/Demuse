@@ -117,6 +117,7 @@ struct Inner {
     finder: Finder,
     /// Proxies that recently didn't work, and since when.
     dead: HashMap<ProxyAddr, Instant>,
+    scores: finder::Scores,
     /// Stopped transfers whose last progress is still to be saved.
     closing: Vec<Arc<Transfer>>,
     proxy_conns: usize,
@@ -241,6 +242,7 @@ impl Engine {
                 direct: Direct::default(),
                 finder: Finder::default(),
                 dead: HashMap::new(),
+                scores: Default::default(),
                 closing: vec![],
                 proxy_conns: 0,
                 offline: false,
@@ -701,7 +703,7 @@ impl Engine {
             _ if g.direct.resets.is_none() && g.settings.proxy_mode == ProxyMode::Auto => good + ready < 10 && since.is_none_or(|s| s > 1800),
             // Searching costs the user's connection, so fruitless rounds space out.
             _ if good + ready == 0 => since.is_none_or(|s| s > [15, 60, 180, 600][f.barren.min(3) as usize]),
-            _ => good < 10 && ready < 10 && since.is_none_or(|s| s > 120),
+            _ => good < 15 && ready < 10 && since.is_none_or(|s| s > 45),
         };
         if !f.running && (due || std::mem::take(&mut f.asked)) {
             (f.running, f.tested, f.total) = (true, 0, 0);

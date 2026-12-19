@@ -9,22 +9,26 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-/// Calls `answer(address, alive)` for each address, in no fixed order, until
-/// the list ends. `pace` is asked all the time how many more connections may
+/// Calls `answer(address, alive)` for each address `next` gives, in no fixed
+/// order, until there are no more. `pace` is asked all the time how many more connections may
 /// start; `None` ends the scan.
-pub(super) fn scan(list: &[ProxyAddr], at_once: usize, timeout: Duration, mut pace: impl FnMut() -> Option<usize>, mut answer: impl FnMut(ProxyAddr, bool)) {
+pub(super) fn scan(mut next: impl FnMut() -> Option<ProxyAddr>, at_once: usize, timeout: Duration, mut pace: impl FnMut() -> Option<usize>, mut answer: impl FnMut(ProxyAddr, bool)) {
     let mut waiting: Vec<(OwnedFd, ProxyAddr, Instant)> = Vec::new();
-    let mut rest = list.iter();
+    let mut more_to_come = true;
     let mut polls: Vec<libc::pollfd> = Vec::new();
     loop {
         let Some(more) = pace() else { return };
-        for a in rest.by_ref().take(at_once.saturating_sub(waiting.len()).min(more)) {
+        for _ in 0..at_once.saturating_sub(waiting.len()).min(more) {
+            let Some(a) = next() else {
+                more_to_come = false;
+                break;
+            };
             match begin(a.addr) {
-                Some(fd) => waiting.push((fd, *a, Instant::now())),
-                None => answer(*a, false),
+                Some(fd) => waiting.push((fd, a, Instant::now())),
+                None => answer(a, false),
             }
         }
-        if waiting.is_empty() && rest.len() == 0 {
+        if waiting.is_empty() && !more_to_come {
             return;
         }
         polls.clear();
@@ -93,9 +97,10 @@ mod tests {
         let list: Vec<ProxyAddr> =
             [up.local_addr().unwrap(), down].map(|addr| ProxyAddr { scheme: Scheme::Http, addr }).to_vec();
         let mut seen = vec![];
-        scan(&list, 10, Duration::from_secs(1), || Some(1), |a, ok| seen.push((a, ok)));
+        let mut left = list.clone().into_iter();
+        scan(|| left.next(), 10, Duration::from_secs(1), || Some(1), |a, ok| seen.push((a, ok)));
         seen.sort_by_key(|s| !s.1);
         assert_eq!(seen, vec![(list[0], true), (list[1], false)]);
-        scan(&list, 10, Duration::from_secs(1), || None, |_, _| panic!("stopped before it began"));
+        scan(|| Some(list[0]), 10, Duration::from_secs(1), || None, |_, _| panic!("stopped before it began"));
     }
 }

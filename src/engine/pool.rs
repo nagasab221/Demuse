@@ -9,6 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Most connections through one proxy.
 const MAX_CONNS: usize = 12;
+/// One that has delivered this much gets another chance after it fails.
+const PROVEN: u64 = 1 << 20;
 /// How many untried proxies may carry a piece at the same time.
 const MAX_TRIALS: usize = 16;
 
@@ -37,11 +39,13 @@ pub struct Proxy {
     /// When a limited or failed proxy may be tried again.
     pub until: Option<Instant>,
     failed_at: Option<Instant>,
+    /// How often it went down.
+    falls: u32,
 }
 
 impl Proxy {
     fn new(state: State) -> Proxy {
-        Proxy { state, conns: 0, cap: 2, fails: 0, speed: 0.0, bytes: Default::default(), sampled: 0, until: None, failed_at: None }
+        Proxy { state, conns: 0, cap: 2, fails: 0, speed: 0.0, bytes: Default::default(), sampled: 0, until: None, failed_at: None, falls: 0 }
     }
 }
 
@@ -102,9 +106,10 @@ impl Pool {
     /// Brings proxies whose waiting time is over back as candidates, and
     /// forgets long-dead ones.
     pub fn refresh(&mut self, now: Instant) {
-        self.map.retain(|_, p| p.state != State::Down || p.conns > 0 || p.until.is_none_or(|u| u > now));
+        let again = |p: &Proxy| p.bytes.load(Ordering::Relaxed) >= PROVEN && p.falls <= 4;
+        self.map.retain(|_, p| p.state != State::Down || p.conns > 0 || p.until.is_none_or(|u| u > now) || again(p));
         for p in self.map.values_mut() {
-            if p.state == State::Limited && p.until.is_some_and(|u| u <= now) {
+            if (p.state == State::Limited || p.state == State::Down && again(p)) && p.until.is_some_and(|u| u <= now) {
                 (p.state, p.fails, p.until, p.cap) = (State::Ready, 0, None, 2);
             }
         }
@@ -163,7 +168,9 @@ impl Pool {
         if p.fails >= patience && matches!(p.state, State::Ready | State::Good) {
             p.state = State::Down;
             p.speed = 0.0;
-            p.until = Some(now + Duration::from_secs(20 * 60));
+            p.falls += 1;
+            let proven = p.bytes.load(Ordering::Relaxed) >= PROVEN;
+            p.until = Some(now + Duration::from_secs(if proven { 60 << p.falls.min(4) } else { 20 * 60 }));
         }
     }
 
@@ -190,7 +197,7 @@ impl Pool {
         let list: Vec<Saved> = self
             .map
             .iter()
-            .filter(|(_, p)| matches!(p.state, State::Good | State::Limited))
+            .filter(|(_, p)| matches!(p.state, State::Good | State::Ready | State::Limited))
             .map(|(a, p)| Saved {
                 proxy: a.to_string(),
                 until: p.until.map(|u| unix_now() + u.saturating_duration_since(now).as_secs()),
@@ -236,6 +243,28 @@ mod tests {
         assert!(!p.worth_testing(&addr(1), now));
         p.forgive(now);
         assert_eq!(p.get(&addr(1)).unwrap().state, State::Ready);
+    }
+
+    #[test]
+    fn a_proven_one_gets_another_chance() {
+        let mut p = Pool::default();
+        let now = Instant::now();
+        for n in [3, 4] {
+            p.add_ready(addr(n));
+            p.succeeded(&addr(n));
+        }
+        p.get(&addr(3)).unwrap().bytes.store(5 << 20, Ordering::Relaxed);
+        for _ in 0..4 {
+            p.failed(&addr(3), now);
+            p.failed(&addr(4), now);
+        }
+        p.refresh(now + Duration::from_secs(60));
+        assert_eq!(p.get(&addr(3)).unwrap().state, State::Down);
+        p.refresh(now + Duration::from_secs(130));
+        assert_eq!(p.get(&addr(3)).unwrap().state, State::Ready);
+        assert_eq!(p.get(&addr(4)).unwrap().state, State::Down);
+        p.refresh(now + Duration::from_secs(21 * 60));
+        assert!(p.get(&addr(4)).is_none());
     }
 
     #[test]

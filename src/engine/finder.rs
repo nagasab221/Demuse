@@ -23,27 +23,73 @@ impl Source {
 
 pub fn default_sources() -> Vec<String> {
     [
+        "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=5000&country=all",
+        "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text",
+        "socks5 https://api.proxyscrape.com/v2/?request=getproxies&protocol=socks5&timeout=5000&country=all",
+        "https://raw.githubusercontent.com/zloi-user/hideip.me/main/connect.txt",
+        "socks5 https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks5.txt",
         "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
         "socks5 https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
-        "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=5000&country=all",
-        "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
-        "socks5 https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks5/data.txt",
         "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
         "socks5 https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt",
+        "socks5 https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks5/data.txt",
     ]
     .map(String::from)
     .to_vec()
 }
 
-const TESTERS: usize = 32;
+/// How well each list has done lately. Their quality differs by a factor of
+/// ten and changes from day to day, so the search draws on whichever delivers.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Scores(Vec<(f64, f64)>, usize);
+
+impl Scores {
+    /// Older results count for less.
+    fn begin(&mut self, lists: usize) {
+        self.0.resize(lists, (0.0, 0.0));
+        for (tried, good) in &mut self.0 {
+            (*tried, *good) = (*tried / 4.0, *good / 4.0);
+        }
+    }
+
+    /// The most promising of the lists that aren't empty. Every third time it's
+    /// the one tried least: with one good entry in 25, a few misses say little.
+    fn choose(&mut self, has_more: impl Fn(usize) -> bool) -> Option<usize> {
+        let worth = |(tried, good): (f64, f64)| (good + 0.6) / (tried + 20.0);
+        self.1 += 1;
+        let explore = self.1 % 3 == 0;
+        let key = |i: &usize| if explore { -self.0[*i].0 } else { worth(self.0[*i]) };
+        let i = (0..self.0.len()).filter(|i| has_more(*i)).max_by(|a, b| key(a).total_cmp(&key(b)))?;
+        self.0[i].0 += 1.0;
+        Some(i)
+    }
+
+    fn worked(&mut self, list: usize) {
+        self.0[list].1 += 1.0;
+    }
+}
+
+const TESTERS: usize = 48;
 /// Addresses tried at the same time.
 const AT_ONCE: usize = 120;
 /// How long an address that didn't work is left alone.
 const DEAD_FOR: Duration = Duration::from_secs(45 * 60);
+/// After this long the lists are fetched again, as new entries work best.
+const ROUND: Duration = Duration::from_secs(6 * 60);
 
 pub(crate) enum Probe {
     Open,
     Limited(Option<u64>),
+}
+
+/// The address in a line; some lists add the country after another colon.
+fn entry(line: &str) -> &str {
+    let line = line.trim();
+    let from = line.find("://").map_or(0, |i| i + 3);
+    match line[from..].match_indices(':').nth(1) {
+        Some((i, _)) => &line[..from + i],
+        None => line,
+    }
 }
 
 /// Asks MEGA's storage for the first KB of a file.
@@ -99,7 +145,7 @@ impl Engine {
                     if let Ok((h, body)) = net::fetch("GET", &u, None, 8 << 20, p) {
                         if h.status == 200 {
                             let text = String::from_utf8_lossy(&body);
-                            let mut found: Vec<_> = text.lines().filter_map(|l| ProxyAddr::parse(l, src.scheme)).collect();
+                            let mut found: Vec<_> = text.lines().filter_map(|l| ProxyAddr::parse(entry(l), src.scheme)).collect();
                             fastrand::shuffle(&mut found);
                             lists.lock().unwrap().push((i, found));
                         }
@@ -107,18 +153,23 @@ impl Engine {
                 });
             }
         });
-        // The best-kept lists come first in `sources`, so they go first here.
         let mut lists = lists.into_inner().unwrap();
-        lists.sort_by_key(|l| l.0);
+        fastrand::shuffle(&mut lists); // who gets the entries that several have
+        let mut queues: Vec<Vec<ProxyAddr>> = vec![vec![]; self.sources.len()];
         let mut seen = HashSet::new();
-        let all: Vec<ProxyAddr> = {
+        let total = {
             let mut g = self.lock();
             let now = Instant::now();
             g.dead.retain(|_, t| now.duration_since(*t) < DEAD_FOR);
-            let all: Vec<_> = lists.into_iter().flat_map(|l| l.1).filter(|a| seen.insert(*a) && !g.dead.contains_key(a) && g.pool.worth_testing(a, now)).collect();
-            g.finder.total = all.len();
-            all
+            for (i, l) in lists {
+                queues[i] = l.into_iter().filter(|a| seen.insert(*a) && !g.dead.contains_key(a) && g.pool.worth_testing(a, now)).collect();
+            }
+            g.scores.begin(queues.len());
+            g.finder.total = queues.iter().map(Vec::len).sum();
+            g.finder.total
         };
+        let from = Mutex::new(HashMap::new());
+        let began = Instant::now();
         let (send, alive) = std::sync::mpsc::sync_channel::<ProxyAddr>(4096);
         let alive = Mutex::new(alive);
         let pace = Mutex::new(Pace::new(usual, Instant::now()));
@@ -142,7 +193,7 @@ impl Engine {
                     last = Instant::now();
                 }
             });
-            for _ in 0..TESTERS.min(all.len()) {
+            for _ in 0..TESTERS.min(total) {
                 let one = || loop {
                     let Ok(a) = alive.lock().unwrap().recv() else { return };
                     if quit.load(Ordering::Relaxed) || self.enough() {
@@ -155,6 +206,9 @@ impl Engine {
                     match r {
                         Ok(Probe::Open) => {
                             g.pool.add_ready(a);
+                            if let Some(i) = from.lock().unwrap().get(&a) {
+                                g.scores.worked(*i);
+                            }
                             found.fetch_add(1, Ordering::Relaxed);
                         }
                         Ok(Probe::Limited(left)) => g.pool.add_limited(a, left, Instant::now()),
@@ -166,8 +220,14 @@ impl Engine {
                 };
                 let _ = std::thread::Builder::new().name("test-proxy".into()).stack_size(256 * 1024).spawn_scoped(s, one);
             }
-            let more = || (!quit.load(Ordering::Relaxed) && !self.enough()).then(|| pace.lock().unwrap().take(Instant::now()));
-            scan::scan(&all, AT_ONCE, Duration::from_millis(2500), more, |a, up| {
+            let next = || {
+                let i = self.lock().scores.choose(|i| !queues[i].is_empty())?;
+                let a = queues[i].pop()?;
+                from.lock().unwrap().insert(a, i);
+                Some(a)
+            };
+            let more = || (!quit.load(Ordering::Relaxed) && !self.enough() && began.elapsed() < ROUND).then(|| pace.lock().unwrap().take(Instant::now()));
+            scan::scan(next, AT_ONCE, Duration::from_millis(2500), more, |a, up| {
                 self.lock().finder.tested += 1;
                 if up {
                     let _ = send.send(a);
@@ -185,5 +245,35 @@ impl Engine {
         let (good, ready) = (g.pool.count(State::Good), g.pool.count(State::Ready));
         // Untried ones often disappoint, so count on them less.
         g.settings.proxy_mode == ProxyMode::Off || g.offline || good * 2 + ready >= 40
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_entries() {
+        for (line, want) in [("1.2.3.4:80", "1.2.3.4:80"), ("1.2.3.4:80:Germany \r", "1.2.3.4:80"), ("socks5://1.2.3.4:80", "socks5://1.2.3.4:80"), ("http://1.2.3.4:80:X:Y", "http://1.2.3.4:80")] {
+            assert_eq!(entry(line), want);
+        }
+    }
+
+    #[test]
+    fn draws_on_the_lists_that_deliver() {
+        let mut s = Scores::default();
+        s.begin(4);
+        let mut picked = [0; 4];
+        for n in 0..1000 {
+            let i = s.choose(|i| i != 3).unwrap();
+            picked[i] += 1;
+            // List 1 gives one in 25, list 0 one in 200, list 2 nothing.
+            if i == 1 && n % 25 == 0 || i == 0 && n % 200 == 0 {
+                s.worked(i);
+            }
+        }
+        assert!(picked[1] > 600, "{picked:?}");
+        assert!(picked[0] > 100 && picked[2] > 100, "the others still get a chance: {picked:?}");
+        assert_eq!((picked[3], s.choose(|_| false)), (0, None));
     }
 }
