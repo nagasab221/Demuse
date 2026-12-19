@@ -4,8 +4,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect x="4" y="4" width="120" height="120" rx="28" fill="#FAF8F4"/><path d="M30 24h32a40 40 0 0 1 0 80H30z" fill="#8A5A2B"/><path d="M60 43v41M43 68l17 17 17-17" fill="none" stroke="#FFFDF9" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/></svg>
-"##;
+const ICON: &str = include_str!("../assets/demuse.svg");
 
 fn home(p: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(p)

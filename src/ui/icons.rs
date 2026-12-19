@@ -2,7 +2,7 @@
 
 use super::theme::Palette;
 use super::widgets as w;
-use eframe::egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
+use eframe::egui::{vec2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -88,18 +88,19 @@ pub fn button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
     resp.on_hover_text(tip)
 }
 
-/// Demuse's mark: a D whose inside is a downward arrow. `size` is its height.
+/// Demuse's mark: MEGA's M turned upside down, so it reads as a W, on a disc.
+/// `size` is the disc's width. Points are those of assets/demuse.svg (24 wide).
 pub fn mark(p: &Painter, c: Pos2, size: f32, color: Color32, inside: Color32) {
-    let h = size / 2.0;
-    let mut pts = vec![pos2(c.x - h * 0.86, c.y - h), pos2(c.x - h * 0.1, c.y - h)];
-    pts.extend((1..24).map(|i| {
-        let a = -TAU / 4.0 + i as f32 / 24.0 * TAU / 2.0;
-        pos2(c.x - h * 0.1 + a.cos() * h, c.y + a.sin() * h)
-    }));
-    pts.extend([pos2(c.x - h * 0.1, c.y + h), pos2(c.x - h * 0.86, c.y + h)]);
-    p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
-    let s = Stroke::new(size * 0.11, inside);
-    let o = c - vec2(h * 0.04, 0.0);
-    p.line_segment([o - vec2(0.0, h * 0.55), o + vec2(0.0, h * 0.5)], s);
-    p.add(Shape::line(vec![o + vec2(-h * 0.42, h * 0.1), o + vec2(0.0, h * 0.52), o + vec2(h * 0.42, h * 0.1)], s));
+    p.circle_filled(c, size / 2.0, color);
+    let k = size / 24.0;
+    let fill = |pts: &[(f32, f32)]| {
+        let pts = pts.iter().map(|&(x, y)| c + vec2(x - 12.0, y - 12.0) * k).collect();
+        p.add(Shape::convex_polygon(pts, inside, Stroke::NONE));
+    };
+    fill(&[(5.76, 7.38), (8.08, 7.38), (8.08, 16.6), (5.76, 16.6)]);
+    fill(&[(15.92, 7.38), (18.24, 7.38), (18.24, 16.6), (15.92, 16.6)]);
+    fill(&[(5.76, 15.0), (12.0, 9.0), (12.0, 12.3), (7.73, 16.6), (5.76, 16.6)]);
+    fill(&[(12.0, 9.0), (18.24, 15.0), (18.24, 16.6), (16.27, 16.6), (12.0, 12.3)]);
+    // Covers the seam where the two slopes meet.
+    fill(&[(10.6, 10.35), (12.0, 9.0), (13.4, 10.35), (12.0, 12.3)]);
 }

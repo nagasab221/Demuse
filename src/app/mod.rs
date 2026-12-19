@@ -119,7 +119,7 @@ impl App {
             let bar = ui.max_rect();
             let x = bar.center().x;
             chrome::drag_region(ui, bar, "rail-drag");
-            icons::mark(ui.painter(), pos2(x, bar.top() + 25.0), 17.0, p.accent, p.sunken);
+            icons::mark(ui.painter(), pos2(x, bar.top() + 25.0), 22.0, p.accent, p.sunken);
             let spots = [
                 (Page::Downloads, Icon::Download, "Downloads", bar.top() + 70.0),
                 (Page::Proxies, Icon::Relay, "Smart proxy", bar.top() + 114.0),
