@@ -24,6 +24,8 @@ link anywhere in the window and it asks what matters for that kind.
   put any more, and have old entries leave the list by themselves.
 - When everything has finished: sleep, hibernate, shut down, lock the screen or run a
   command, once.
+- Converts videos, sound and pictures (MP4, MKV, WebM, MP3, M4A, Opus, FLAC, WAV,
+  JPG, PNG, WebP, AVIF), without loss where only the wrapping changes.
 - Your own HTTP or SOCKS5 proxy for files, videos and torrents, if you have one.
   Nothing goes around it when it doesn't answer.
 - The folders used lately are one click away, and "Later" adds something paused.
@@ -35,6 +37,8 @@ link anywhere in the window and it asks what matters for that kind.
 
 - Up to eight connections per file, fewer when a server doesn't want that.
 - Looks inside a ZIP before it's downloaded, and takes only the files you tick.
+- Models from Hugging Face: find one or paste its link, and pick a version. Parts
+  that belong together come together, and are checked against their checksum.
 - Google Drive files and whole shared folders. Google's own documents arrive as
   Office files. When a file's daily limit is used up, it's tried again later.
 - Checked against the size and, when the server names one, the checksum.

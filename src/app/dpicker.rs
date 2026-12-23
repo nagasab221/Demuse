@@ -200,7 +200,7 @@ impl DPicker {
             self.picks.iter_mut().for_each(|k| k.on = !k.queued);
         }
         self.recheck();
-        let ask: Vec<(usize, Entry)> = self.picks.iter().enumerate().filter(|(_, k)| k.e.source.is_none()).take(LOOKED_UP).map(|(i, k)| (i, k.e.clone())).collect();
+        let ask: Vec<(usize, Entry)> = self.picks.iter().enumerate().filter(|(_, k)| k.e.source.is_none() && k.e.known.is_none()).take(LOOKED_UP).map(|(i, k)| (i, k.e.clone())).collect();
         let (t, c, f) = (self.tx.clone(), self.cancel.clone(), files.clone());
         each(ask.len(), window.clone(), move |n| {
             let (i, e) = &ask[n];

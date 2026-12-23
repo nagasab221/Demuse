@@ -202,6 +202,8 @@ pub struct Reply {
     pub conn: Conn,
     pub head: Head,
     pub at: Address,
+    /// A checksum that was named on the way, as `sha256:…`.
+    pub sum: Option<String>,
 }
 
 impl Session {
@@ -235,15 +237,20 @@ impl Session {
     /// Asks for `link` and follows wherever it leads.
     pub fn open(&self, link: &str, range: Option<(u64, u64)>, p: Patience) -> Result<Reply, Trouble> {
         let mut at = Address::parse(link).ok_or_else(|| Trouble::Final("That isn't a link".into()))?;
+        let mut sum = None;
         for _ in 0..12 {
             let (conn, head) = ask(&at, &self.fields(&at, range), p).map_err(unreachable)?;
             {
                 let mut jar = self.jar.lock().unwrap_or_else(|p| p.into_inner());
                 head.fields.iter().filter(|(k, _)| k == "set-cookie").for_each(|(_, v)| jar.set(&at.url, v));
             }
+            // Hugging Face says it before it passes one on to where files are.
+            if let Some(s) = head.get("x-linked-etag").map(|e| e.trim_matches('"')).filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+                sum = Some(format!("sha256:{}", s.to_ascii_lowercase())).filter(|_| at.url.host == "huggingface.co");
+            }
             match (head.status, head.get("location")) {
                 (301 | 302 | 303 | 307 | 308, Some(to)) => at = at.join(to).ok_or_else(|| Trouble::Final("This link leads somewhere Demuse can't follow".into()))?,
-                _ => return Ok(Reply { conn, head, at }),
+                _ => return Ok(Reply { conn, head, at, sum }),
             }
         }
         Err(Trouble::Final("This link only leads in circles".into()))

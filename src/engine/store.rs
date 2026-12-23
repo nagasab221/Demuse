@@ -75,6 +75,8 @@ pub struct Settings {
     pub browser: String,
     /// Where ordinary downloads go, how many run at a time, and how.
     pub file_dest: PathBuf,
+    /// Where the last model went.
+    pub hub_dest: Option<PathBuf>,
     /// The folders that were chosen last, for all kinds of downloads.
     pub recent: Vec<PathBuf>,
     pub max_downloads: usize,
@@ -235,6 +237,7 @@ impl Default for Settings {
             login: false,
             browser: String::new(),
             file_dest: home.join("Downloads"),
+            hub_dest: None,
             recent: vec![],
             max_downloads: 3,
             conns_per_download: 8,

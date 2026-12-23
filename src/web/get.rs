@@ -94,7 +94,7 @@ pub fn resolve(s: &Arc<Session>, link: &str, p: Patience) -> Result<Source, Trou
         whole: None,
         ranges: part.is_some_and(|p| p.2.is_some()),
         mark: h.get("etag").filter(|e| !e.starts_with("W/")).or(h.get("last-modified")).map(String::from),
-        sum: sum(|k| h.get(k), h.status == 206),
+        sum: r.sum.clone().or_else(|| sum(|k| h.get(k), h.status == 206)),
         page: page && !kept && at.is_none(),
         at: r.at,
         session: s.clone(),

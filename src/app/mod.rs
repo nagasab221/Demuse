@@ -5,6 +5,7 @@ mod cards;
 mod chrome;
 mod convert;
 mod dpicker;
+mod hub;
 mod list;
 mod pane;
 mod panels;
@@ -59,6 +60,7 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
     Convert,
+    Models,
     Proxies,
     After,
 }
@@ -105,6 +107,7 @@ enum Folder {
     VideoPicker,
     Torrent,
     TorrentPicker,
+    Models,
     /// Where these torrents are to be moved.
     Move,
     Watch,
@@ -141,6 +144,7 @@ pub struct App {
     converter: Arc<Converter>,
     /// Files being chosen for it.
     media: Option<Receiver<Option<Vec<std::path::PathBuf>>>>,
+    hub: Option<hub::Hub>,
     dpicker: Option<dpicker::DPicker>,
     tpicker: Option<tpicker::TPicker>,
     /// The details below the list.
@@ -208,6 +212,7 @@ impl App {
             unpacker,
             converter,
             media: None,
+            hub: None,
             dpicker: None,
             tpicker: None,
             panel: torrents::Panel::new(),
@@ -276,6 +281,13 @@ impl App {
             }
         }
         let (videos, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|l| video::link::known(l));
+        // One model alone has versions to pick from.
+        if let ([l], [], false) = (&others[..], &videos[..], mega) {
+            if let Some(r) = crate::web::hub::place(l) {
+                self.open_hub(Some(r));
+                return;
+            }
+        }
         // What came last is shown in the end, so MEGA's come first.
         if !others.is_empty() {
             self.dpicker = Some(dpicker::DPicker::open(&self.eng, &self.files, others, self.window.clone()));
@@ -358,6 +370,7 @@ impl App {
         w::menu(r, 220.0, false, |ui| {
             for (tool, icon, name, about) in [
                 (Tool::Convert, Icon::Swap, "Convert", "Videos, sound and pictures".into()),
+                (Tool::Models, Icon::Cube, "Hugging Face models", "Find one and pick a version".into()),
                 (Tool::Proxies, Icon::Relay, "MEGA proxies", if good > 0 { format!("{good} working") } else { "None working right now".into() }),
                 (Tool::After, Icon::Power, "When everything has finished", after.into()),
             ] {
@@ -557,6 +570,11 @@ impl App {
                         Folder::TorrentPicker => {
                             if let Some(pk) = &mut self.tpicker {
                                 pk.set_dest(&dir);
+                            }
+                        }
+                        Folder::Models => {
+                            if let Some(h) = &mut self.hub {
+                                h.dest = dir.display().to_string();
                             }
                         }
                         Folder::Move => self.torrents.move_to(&self.panel.moving, &dir),
@@ -805,16 +823,19 @@ impl App {
         let Some(tool) = self.tool else { return };
         let size = match tool {
             Tool::Convert => vec2(620.0, 400.0),
+            Tool::Models => vec2(620.0, 460.0),
             Tool::Proxies => vec2(640.0, 460.0),
             Tool::After => vec2(360.0, if v.power == Some(Power::Command) { 218.0 } else { 170.0 }),
         };
+        let mut done = false;
         let closed = self.dialog(ctx, p, "tool", size, |me, ui| match tool {
             Tool::Convert => me.converter(ui, p, v),
+            Tool::Models => done = me.models(ui, p),
             Tool::Proxies => me.proxies(ui, p, v),
             Tool::After => me.after(ui, p, v),
         });
-        if closed || !self.asking() && !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.tool = None;
+        if closed || done || !self.asking() && !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            (self.tool, self.hub) = (None, None);
         }
     }
 

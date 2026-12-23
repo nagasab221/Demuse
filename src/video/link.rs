@@ -4,7 +4,7 @@
 const KNOWN: [&str; 13] = ["youtube.com/", "youtu.be/", "instagram.com/", "reddit.com/", "redd.it/", "tiktok.com/", "twitter.com/", "x.com/", "vimeo.com/", "facebook.com/", "fb.watch/", "twitch.tv/", "kick.com/"];
 
 /// These also count without it, but aren't about videos.
-const DRIVE: [&str; 2] = ["drive.google.com/", "docs.google.com/"];
+const DRIVE: [&str; 4] = ["drive.google.com/", "docs.google.com/", "huggingface.co/", "hf.co/"];
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '|')).filter(|w| !w.is_empty())
@@ -62,8 +62,11 @@ pub fn find_all(text: &str) -> Vec<String> {
     out
 }
 
-/// A channel's front page only holds its tabs; what's meant are its videos.
+/// What's meant by a link, where that isn't what's there: a channel's front page only holds its tabs; what's meant are its videos.
 fn tidy(l: &str) -> String {
+    if let Some(l) = crate::web::hub::direct(l) {
+        return l;
+    }
     let stream = |site: &str| host(l)?.strip_prefix(site).map(|p| p.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').to_string());
     let channel = |p: &String| !p.is_empty() && !p.contains('/') && !matches!(p.as_str(), "directory" | "downloads" | "settings" | "browse" | "search" | "categories");
     if let Some(p) = stream("twitch.tv/").filter(channel) {

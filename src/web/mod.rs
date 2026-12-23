@@ -5,6 +5,7 @@
 pub mod drive;
 pub mod get;
 pub mod http;
+pub mod hub;
 pub mod zip;
 
 use crate::engine::blocks::{Blocks, BLOCK};
@@ -115,6 +116,9 @@ pub fn site(link: &str) -> String {
     if drive::place(link).is_some() {
         return "Google Drive".into();
     }
+    if ["https://huggingface.co/", "https://hf.co/"].iter().any(|h| link.starts_with(h)) {
+        return "Hugging Face".into();
+    }
     http::Address::parse(link).map_or(String::new(), |a| a.url.host.trim_start_matches("www.").to_string())
 }
 
@@ -128,6 +132,8 @@ pub struct Entry {
     pub login: bool,
     /// Only this file out of the ZIP that the link leads to.
     pub inner: Option<zip::Member>,
+    /// Its size, if that was said along with its name.
+    pub known: Option<u64>,
     /// Once its server was asked.
     pub source: Option<Source>,
 }
@@ -137,7 +143,7 @@ impl Entry {
         if let Some(m) = &self.inner {
             return Some(m.size);
         }
-        self.source.as_ref()?.size
+        self.source.as_ref().and_then(|s| s.size).or(self.known)
     }
 }
 
@@ -320,11 +326,32 @@ impl Files {
             }
             return Ok(Found::Folder(all));
         }
+        if let Some(repo) = hub::place(link) {
+            let a = self.hub(&repo, cancel).map_err(offline)?;
+            if a.files.is_empty() {
+                return Err(Trouble::Final("There's nothing in it".into()));
+            }
+            let files = a.entries(&(0..a.files.len()).collect::<Vec<_>>());
+            return Ok(Found::Folder(drive::Listing { name: a.repo.name().into(), files, missing: 0 }));
+        }
         let (r, login) = self.resolve(link, false, cancel);
         let s = r.map_err(offline)?;
         let page = s.page;
-        let e = Entry { link: drive::place(link).map_or_else(|| link.into(), |p| p.link()), name: s.name.clone(), path: vec![], login, inner: None, source: Some(s) };
+        let e = Entry { link: drive::place(link).map_or_else(|| link.into(), |p| p.link()), name: s.name.clone(), path: vec![], login, source: Some(s), ..Default::default() };
         Ok(if page { Found::Page(e) } else { Found::File(e) })
+    }
+
+    /// What's in a model or the like on Hugging Face.
+    pub fn hub(&self, repo: &hub::Repo, cancel: &AtomicBool) -> Result<hub::About, Trouble> {
+        self.signed(false, cancel, |r| matches!(r, Err(Trouble::Login)), |s| hub::about(s, repo, patience(cancel))).0
+    }
+
+    /// Finds models there.
+    pub fn models(&self, words: &str, gguf: bool, cancel: &AtomicBool) -> Result<Vec<hub::Model>, Trouble> {
+        hub::find(&Session::default(), words, gguf, patience(cancel)).map_err(|t| match t {
+            Trouble::Passing(..) if !net::online() => Trouble::Passing(net::offline().into(), None),
+            t => t,
+        })
     }
 
     /// Fetches something small, such as a torrent file, all at once.

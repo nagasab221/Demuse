@@ -97,7 +97,7 @@ impl App {
     pub(super) fn trash(&self, all: Vec<Rubbish>) {
         let s = self.eng.with_settings(|s| s.clone());
         // These stay, whatever is or isn't in them.
-        let mut stay: Vec<PathBuf> = [s.dest, s.file_dest, s.video_dest, s.torrent_dest].into_iter().chain(s.recent).chain(s.watch_folder).chain(dirs()).collect();
+        let mut stay: Vec<PathBuf> = [s.dest, s.file_dest, s.video_dest, s.torrent_dest].into_iter().chain(s.recent).chain(s.watch_folder).chain(s.hub_dest).chain(dirs()).collect();
         stay.retain(|d| d.is_absolute());
         let parts = Parts { eng: self.eng.clone(), vids: self.vids.clone(), files: self.files.clone(), torrents: self.torrents.clone(), unpacker: self.unpacker.clone(), converter: self.converter.clone() };
         crate::engine::spawn("trash", move || {

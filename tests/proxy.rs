@@ -43,9 +43,11 @@ fn proxy(socks: bool, web: u16) -> (u16, Arc<Asked>) {
                 let name = exact(&mut s, n);
                 let n = exact(&mut s, 1)[0] as usize;
                 let good = name == b"me" && exact(&mut s, n) == b"p:w";
-                let _ = s.write_all(&[1, !good as u8]);
                 if !good {
                     a.wrong.fetch_add(1, SeqCst);
+                }
+                let _ = s.write_all(&[1, !good as u8]);
+                if !good {
                     return;
                 }
                 let n = exact(&mut s, 5)[4] as usize;
@@ -156,7 +158,8 @@ fn files_and_videos_go_through_the_users_own_proxy() {
         assert_eq!(asked.wrong.load(SeqCst), 1);
         eng.set(|s| s.own_proxy = mine(socks, 1, "p:w"));
         assert!(why(net::reach("files.example", 80, p)).contains("doesn't answer"));
-        assert!(files.look("http://files.example/again.bin", &no).err().unwrap().to_string().contains("Your proxy"));
+        let said = files.look("http://files.example/again.bin", &no).err().unwrap().to_string();
+        assert!(said.contains("Your proxy"), "{said}");
         eng.set(|s| s.own_proxy.at = "nonsense".into());
         assert!(net::reach("files.example", 80, p).is_err());
     }
