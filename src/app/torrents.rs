@@ -1,7 +1,7 @@
 //! What only torrents have: the details below their list, the tree of files,
 //! and a few questions.
 
-use super::cards::Card;
+use super::pane::peers;
 use super::list::{backdrop, figure, open_path, write};
 use super::*;
 use crate::engine::store::{Encrypt, Share};
@@ -16,7 +16,6 @@ const LINE: f32 = 24.0;
 
 /// What the details keep between frames.
 pub struct Panel {
-    part: Part,
     tree: Tree,
     /// Torrents to be moved, once a folder is chosen.
     pub moving: Vec<u64>,
@@ -29,7 +28,7 @@ pub struct Panel {
 
 impl Panel {
     pub fn new() -> Panel {
-        Panel { part: Part::General, tree: Tree::default(), moving: vec![], trackers: String::new(), files: None, port: None }
+        Panel { tree: Tree::default(), moving: vec![], trackers: String::new(), files: None, port: None }
     }
 }
 
@@ -90,30 +89,6 @@ impl Prompt {
     }
 }
 
-/// The line below a torrent's name.
-pub fn about(r: &Row) -> String {
-    let j = &r.j;
-    let peers = |n: u64, all: i64, one: &str, many: &str| if all > n as i64 { format!("{n} of {all} {many}") } else if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
-    let mut s = vec![];
-    if r.running {
-        if j.status.0 != Status::Done {
-            s.push(peers(r.live.seeds, r.live.known_seeds, "seed", "seeds"));
-        }
-        s.push(peers(r.live.peers.saturating_sub(if j.status.0 != Status::Done { r.live.seeds } else { 0 }), r.live.known_peers, "peer", "peers"));
-        if r.up > 512.0 && j.status.0 != Status::Done {
-            s.push(format!("{} up", fmt::speed(r.up)));
-        }
-    }
-    if j.given > 0 {
-        s.push(format!("shared {}, ratio {:.2}", fmt::size(j.given), r.ratio()));
-    }
-    let files = j.files.len();
-    if s.is_empty() {
-        s.push(if files > 1 { format!("Torrent · {files} files") } else { "Torrent".into() });
-    }
-    s.join(" · ")
-}
-
 /// Why a running torrent has no speed.
 pub fn doing(r: Option<&Row>) -> &'static str {
     match r {
@@ -122,11 +97,6 @@ pub fn doing(r: Option<&Row>) -> &'static str {
         Some(r) if r.live.peers == 0 => "Looking for peers",
         _ => "Connecting",
     }
-}
-
-pub fn icon(j: &Card) -> Option<Icon> {
-    let t = j.torrent.as_ref()?;
-    Some(if t.film { Icon::Video } else if t.packed { Icon::Extract } else { Icon::Magnet })
 }
 
 // ── A torrent's files ────────────────────────────────────────────────────────
@@ -317,24 +287,18 @@ impl Tree {
 }
 
 impl App {
-    /// The box for links, with a button for files.
-    pub(super) fn torrent_box(&mut self, ui: &mut Ui, hint: &str) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-        let mut side = ui.new_child(egui::UiBuilder::new().id_salt("open-file").max_rect(rect).layout(Layout::right_to_left(Align::Center)));
-        let r = w::button(&mut side, "Open file", Kind::Soft, self.panel.files.is_none());
-        let mut line = ui.new_child(egui::UiBuilder::new().id_salt("link-line").max_rect(rect.with_max_x(r.rect.left() - 6.0)));
-        self.link_box(&mut line, hint);
-        {
-            if r.on_hover_text("Choose torrent files from this computer").clicked() {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let ctx = ui.ctx().clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(rfd::FileDialog::new().set_title("Open torrent files").add_filter("Torrent files", &["torrent"]).pick_files());
-                    ctx.request_repaint();
-                });
-                self.panel.files = Some(rx);
-            }
+    /// Asks for torrent files from this computer.
+    pub(super) fn choose_torrents(&mut self, ctx: &egui::Context) {
+        if self.panel.files.is_some() {
+            return;
         }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(rfd::FileDialog::new().set_title("Open torrent files").add_filter("Torrent files", &["torrent"]).pick_files());
+            ctx.request_repaint();
+        });
+        self.panel.files = Some(rx);
     }
 
     pub(super) fn poll_torrent_files(&mut self) {
@@ -350,42 +314,21 @@ impl App {
         }
     }
 
-    /// The details of one torrent at the bottom of `area`; returns what's left
-    /// for the list.
-    pub(super) fn torrent_panel(&mut self, ui: &mut Ui, p: &Palette, r: &Row, area: Rect) -> Rect {
-        if area.height() < 180.0 {
-            return area;
-        }
-        let tall = (area.height() * 0.56).clamp(110.0, 260.0);
-        let rect = area.with_min_y(area.bottom() - tall);
-        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.track));
-        let head = Rect::from_min_size(rect.min + vec2(0.0, 4.0), vec2(rect.width(), 28.0));
-        let mut top = ui.new_child(egui::UiBuilder::new().id_salt("panel-head").max_rect(head).layout(Layout::left_to_right(Align::Center)));
-        top.spacing_mut().item_spacing.x = 18.0;
-        for (part, name) in [(Part::General, "General"), (Part::Files, "Files"), (Part::Peers, "Peers"), (Part::Trackers, "Trackers"), (Part::Pieces, "Progress")] {
-            if w::tab(&mut top, name, self.panel.part == part).clicked() {
-                self.panel.part = part;
-            }
-        }
+    /// What only a torrent has to show, below its tabs. `head` is the strip
+    /// they're in.
+    pub(super) fn torrent_part(&mut self, ui: &mut Ui, head: &mut Ui, p: &Palette, r: &Row, part: Part, body: Rect) {
         let id = r.j.id;
-        top.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if icons::button(ui, Icon::Close, "Hide the details").clicked() {
-                self.cards[Side::Torrents as usize].unselect();
-            }
-            if self.panel.part == Part::Trackers && r.j.extracted.is_none() && w::button(ui, "Add", Kind::Soft, true).clicked() {
-                self.prompt = Some(Prompt { text: self.panel.trackers.clone(), ..Prompt::trackers(vec![id], &r.j.name) });
-            }
-            if self.panel.part == Part::Files && r.j.files.len() > 8 {
-                w::field(ui, "tree-search", &mut self.panel.tree.search, "Filter by name", 170.0);
-            }
-        });
-        let body = Rect::from_min_max(pos2(rect.left(), head.bottom() + 6.0), rect.max);
-        let d = self.torrents.detail(id, self.panel.part);
+        if part == Part::Trackers && r.j.extracted.is_none() && w::button(head, "Add trackers", Kind::Quiet, true).clicked() {
+            self.prompt = Some(Prompt { text: self.panel.trackers.clone(), ..Prompt::trackers(vec![id], &r.j.name) });
+        }
+        if part == Part::Files && r.j.files.len() > 8 {
+            w::field(head, "tree-search", &mut self.panel.tree.search, "Filter by name", 170.0);
+        }
+        let d = self.torrents.detail(id, part);
         // What was asked for before may be about another one.
         let d = if d.id == id { d } else { Arc::default() };
-        match self.panel.part {
-            Part::General => self.torrent_facts(ui, p, r, d.info.as_deref(), body),
+        match part {
+            Part::General => {}
             Part::Files => match self.torrents.contents(id) {
                 Some((j, info)) if !info.files.is_empty() => {
                     let mut tree = std::mem::take(&mut self.panel.tree);
@@ -438,12 +381,13 @@ impl App {
             Part::Pieces if d.map.is_empty() => nothing(ui, p, body, "Pieces show up here while it runs"),
             Part::Pieces => pieces(ui, p, body, &d.map),
         }
-        area.with_max_y(rect.top())
     }
 
-    fn torrent_facts(&mut self, ui: &mut Ui, p: &Palette, r: &Row, info: Option<&Info>, body: Rect) {
+    pub(super) fn torrent_facts(&self, r: &Row) -> Vec<(&'static str, String)> {
         let j = &r.j;
-        let date = |n: u64| if n == 0 { String::new() } else { fmt::date(n) };
+        let d = self.torrents.detail(j.id, Part::General);
+        let info = d.info.as_deref().filter(|_| d.id == j.id);
+        let date = |n: u64| if n == 0 { String::new() } else { fmt::day(n) };
         let live = |s: String| if r.running { s } else { String::new() };
         let done = j.status.0 == Status::Done;
         let share = match j.share {
@@ -452,39 +396,20 @@ impl App {
             _ if done => "Off".into(),
             _ => String::new(),
         };
-        let left = [
-            ("Saved in", self.torrents.target(j.id).unwrap_or(j.dest.clone()).display().to_string()),
-            ("Remaining", if done { String::new() } else { fmt::size(j.size.saturating_sub(j.done)) }),
-            ("Downloaded", if j.got > 0 { fmt::size(j.got) } else { String::new() }),
-            ("Uploaded", format!("{} (ratio {:.2})", fmt::size(j.given), r.ratio())),
-            ("Wasted", if r.live.wasted > 1 << 20 { fmt::size(r.live.wasted) } else { String::new() }),
-            ("Sharing", share),
-            ("Note", info.map(|i| i.comment.replace('\n', " ")).unwrap_or_default()),
-        ];
-        let all = |n: u64, all: i64| if all > n as i64 { format!("{n} connected, {all} in all") } else { format!("{n} connected") };
-        let right = [
-            ("Seeds", live(all(r.live.seeds, r.live.known_seeds))),
-            ("Peers", live(all(r.live.peers.saturating_sub(r.live.seeds), r.live.known_peers))),
-            ("Copies around", if done { String::new() } else { live(format!("{:.2}", r.live.copies as f64 / 1000.0)) }),
-            ("Last seen whole", if done { String::new() } else { date(j.seen) }),
+        vec![
+            ("Seeds", if done { String::new() } else { live(peers(r.live.seeds, r.live.known_seeds)) }),
+            ("Peers", live(peers(r.live.peers.saturating_sub(r.live.seeds), r.live.known_peers))),
+            ("Shared", format!("{}, ratio {:.2}", fmt::size(j.given), r.ratio())),
             ("Added", date(j.added)),
             ("Finished", date(j.finished)),
+            ("Sharing", share),
+            ("Copies around", if done { String::new() } else { live(format!("{:.2}", r.live.copies as f64 / 1000.0)) }),
+            ("Last seen whole", if done { String::new() } else { date(j.seen) }),
+            ("Downloaded", if j.got > 0 { fmt::size(j.got) } else { String::new() }),
+            ("Wasted", if r.live.wasted > 1 << 20 { fmt::size(r.live.wasted) } else { String::new() }),
             ("Private", info.filter(|i| i.private).map(|_| "Only its trackers know who has it".into()).unwrap_or_default()),
-        ];
-        let half = body.width() * 0.56;
-        for (x, w, facts) in [(body.left(), half - 16.0, &left[..]), (body.left() + half, body.width() - half - 6.0, &right[..])] {
-            for (n, (name, text)) in facts.iter().filter(|f| !f.1.is_empty()).enumerate() {
-                let y = body.top() + 11.0 + n as f32 * 21.0;
-                if y + 9.0 > body.bottom() {
-                    break;
-                }
-                write(ui, pos2(x, y), x + 100.0, name, theme::sans(12.5), p.sub);
-                let (cut, end) = write(ui, pos2(x + 104.0, y), x + w, text, theme::sans(12.5), p.ink);
-                if cut {
-                    ui.interact(Rect::from_min_max(pos2(x + 104.0, y - 10.0), pos2(end, y + 10.0)), egui::Id::new(("fact", name)), Sense::hover()).on_hover_text(text);
-                }
-            }
-        }
+            ("Note", info.map(|i| i.comment.replace('\n', " ")).unwrap_or_default()),
+        ]
     }
 
     pub(super) fn prompt_question(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -500,7 +425,7 @@ impl App {
             ui.add(egui::Label::new(RichText::new(&q.name).color(p.sub)).truncate());
             ui.add_space(8.0);
             let field = if many {
-                let f = egui::Frame::NONE.fill(p.sunken).corner_radius(8).inner_margin(10.0).show(ui, |ui| {
+                let f = egui::Frame::NONE.fill(p.field).stroke(Stroke::new(1.0, p.track)).corner_radius(4).inner_margin(9.0).show(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut q.text).id(egui::Id::new("prompt-text")).frame(egui::Frame::NONE).font(theme::sans(12.5)).desired_rows(6).desired_width(f32::INFINITY)
                             .hint_text(RichText::new("One on each line, such as udp://tracker.example.org:1337/announce").font(theme::sans(12.5)).color(p.faint)))
@@ -597,11 +522,7 @@ impl App {
         use panels::{group, setting, stepper};
         let s = &v.settings;
         group(ui, p, "Torrents");
-        setting(ui, p, "Save to", &s.torrent_dest.display().to_string(), |ui| {
-            if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
-                self.choose_folder(ui.ctx(), &s.torrent_dest, Folder::Torrent);
-            }
-        });
+        self.save_to(ui, p, &s.torrent_dest, Folder::Torrent);
         let here = self.default.is();
         setting(ui, p, "Default torrent app", if here == Some(true) { "Magnet links and torrent files open in Demuse" } else { "Opens magnet links and torrent files in Demuse" }, |ui| match here {
             Some(true) => _ = ui.label(RichText::new("Yes").color(p.sub)),
@@ -681,7 +602,7 @@ impl App {
 /// A setting with a list of choices.
 fn pick(ui: &mut Ui, p: &Palette, name: &str, about: &str, all: &[&str], now: Option<usize>, set: &mut dyn FnMut(usize)) {
     panels::setting(ui, p, name, about, |ui| {
-        let r = vpicker::drop_down(ui, now.map_or("Custom", |i| all[i]));
+        let r = w::drop_down(ui, now.map_or("Custom", |i| all[i]), 150.0);
         w::menu(&r, 160.0, false, |ui| {
             for (i, a) in all.iter().enumerate() {
                 if w::menu_item(ui, a, if now == Some(i) { Mark::Tick } else { Mark::None }) {

@@ -260,8 +260,8 @@ fn options() -> eframe::NativeOptions {
             .with_app_id("demuse")
             .with_icon(icon(ICONS[2]))
             .with_decorations(false)
-            .with_inner_size([860.0, 560.0])
-            .with_min_inner_size([660.0, 372.0]),
+            .with_inner_size([980.0, 640.0])
+            .with_min_inner_size([700.0, 400.0]),
         ..Default::default()
     };
     // Waiting for the screen would hang for as long as the window is minimized

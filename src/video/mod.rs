@@ -84,6 +84,11 @@ pub struct Job {
     /// The same for every link to this video.
     #[serde(default)]
     pub key: String,
+    /// When it was added and when it finished, in Unix time; 0 if unknown.
+    #[serde(default)]
+    pub added: u64,
+    #[serde(default)]
+    pub finished: u64,
 }
 
 impl Job {
@@ -328,6 +333,8 @@ impl Videos {
                     high: false,
                     note: None,
                     vod: i.vod,
+                    added: crate::now(),
+                    finished: 0,
                     info: None,
                     key: i.key.clone(),
                 },
@@ -708,7 +715,7 @@ impl Videos {
             Ok(g) => {
                 let size = g.files.iter().filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
                 (s.j.status, s.j.size, s.j.done, s.j.error) = (Status::Done, size, size, None);
-                (s.j.target, s.j.note, s.j.info) = (g.files.into_iter().next(), g.note, g.info);
+                (s.j.target, s.j.note, s.j.info, s.j.finished) = (g.files.into_iter().next(), g.note, g.info, crate::now());
             }
             Err(_) if !mine => {}
             Err(Trouble::Cancelled) => s.j.status = Status::Queued,

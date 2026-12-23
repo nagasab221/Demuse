@@ -1,24 +1,26 @@
 # Demuse
 
 A small, fast download manager for Linux: ordinary links and Google Drive,
-torrents, videos and MEGA. Written in Rust with egui. Paste a link anywhere in the window and it
-opens the right page.
+torrents, videos and MEGA, all on one list. Written in Rust with egui. Paste a
+link anywhere in the window and it asks what matters for that kind.
 
 **Everything**:
 
+- One list for all of it, by state: in progress, waiting, finished, failed. The
+  details below show speed, time left and a graph for what's selected.
 - **Continues with a new link.** When a link stops working, or the site can't
   resume, paste a fresh one: Demuse sees that you have part of that file already,
   compares the contents and offers to go on from there. Works for files, videos
   and MEGA. "Change link" in the right-click menu does the same.
 - Waits when the network is gone and carries on by itself once it's back.
-- One speed limit for all pages, at the bottom left. The snail next to it slows
+- One speed limit for everything, at the bottom left. The snail next to it slows
   everything to 30 KB/s without dropping connections.
 - Pause, resume, reorder, retry; progress survives a crash or a power cut.
 - **Extracts archives** (zip, RAR, 7z, tar, in parts and with passwords) with one
   click, or automatically. The archive is deleted only when the program reported no
   error, every file is there in its full size and all of it is safely on the disk;
   the list then points to the new folder. 3 GB always stay free.
-- Pages that need a login can use the one in your browser (Firefox, Chrome,
+- Sites that need a login can use the one in your browser (Firefox, Chrome,
   Chromium, Brave, Edge, Vivaldi, Opera), if you allow it in the settings.
 
 **Downloads**:
@@ -62,8 +64,7 @@ Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
 **MEGA**:
 
 - Paste a file or folder link, tick what you want, download.
-- Every link is a download of its own, with its files under it and its own
-  progress. New ones wait for those before them.
+- Every folder is one line on the list, with its files in the details. New ones wait for those before them.
 - **Skip copies**: one tick leaves out files the link holds more than once, even
   when they were renamed and uploaded separately.
 - **Smart proxy**: finds, tests and ranks public proxies by itself, and uses
@@ -77,7 +78,7 @@ Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
 - Can sleep or shut down once when everything has finished.
 - Every file is checked against MEGA's own checksum.
 
-The look follows [Ohman](https://github.com/P4R1H/Ohman); the type is IBM Plex (OFL).
+The type is IBM Plex (OFL).
 
 ## Install
 

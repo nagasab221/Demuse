@@ -1,4 +1,4 @@
-//! The proxy and settings pages, and small questions.
+//! The settings, the tools' dialogs, and small questions.
 
 use super::*;
 use crate::engine::pool::State;
@@ -6,14 +6,14 @@ use crate::engine::store::ProxyMode;
 use crate::install;
 
 impl App {
-    pub(super) fn questions(&mut self, ctx: &egui::Context, p: &Palette, v: &View, lists: &[cards::Cards; 3]) {
+    pub(super) fn questions(&mut self, ctx: &egui::Context, p: &Palette, v: &View, lists: &[cards::Cards; 4]) {
         if let (Some(secs), Some(power)) = (v.power_in, v.power) {
             let r = w::modal("power", ctx).show(ctx, |ui| {
                 ui.set_width(330.0);
                 let sleep = power == Power::Sleep;
                 ui.heading(format!("{} in {secs} s", if sleep { "Going to sleep" } else { "Shutting down" }));
                 ui.add_space(2.0);
-                let failed = v.rows.iter().filter(|r| r.status == Status::Failed).count() + lists.iter().map(|b| b.failed()).sum::<usize>();
+                let failed = lists.iter().map(|b| b.failed()).sum::<usize>();
                 let note = if failed > 0 { format!(", but {failed} failed") } else { String::new() };
                 ui.label(RichText::new(format!("The downloads have finished{note}.")).color(p.sub));
                 ui.add_space(10.0);
@@ -43,7 +43,7 @@ impl App {
                 if let Some(on) = gone.files {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let label = |ui: &mut Ui| ui.add(egui::Label::new(RichText::new("Delete its files as well").color(p.ink)).selectable(false).sense(Sense::click()));
+                        let label = |ui: &mut Ui| ui.add(egui::Label::new(RichText::new(if gone.gone.iter().all(|g| g.0 == Side::Torrents) { "Delete its files as well" } else { "Delete the torrents' files as well" }).color(p.ink)).selectable(false).sense(Sense::click()));
                         if w::check(ui, on).clicked() | label(ui).clicked() {
                             if let Some(r) = &mut self.removing {
                                 r.files = Some(!on);
@@ -55,11 +55,12 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     let yes = w::button(ui, if gone.anew { "Start over" } else if gone.files == Some(true) { "Delete" } else { "Remove" }, Kind::Danger, true).clicked();
                     if yes {
-                        match gone.side {
-                            _ if gone.anew => self.files.restart(&gone.ids),
-                            Side::Torrents => self.torrents.remove_with(&gone.ids, gone.files == Some(true)),
-                            Side::Mega => self.eng.remove(&gone.ids),
-                            side => self.keeper(side).remove(&gone.ids),
+                        for (side, ids) in &gone.gone {
+                            match side {
+                                _ if gone.anew => self.files.restart(ids),
+                                Side::Torrents => self.torrents.remove_with(ids, gone.files == Some(true)),
+                                side => self.keeper(*side).remove(ids),
+                            }
                         }
                     }
                     yes | w::button(ui, "Keep", Kind::Soft, true).clicked()
@@ -86,11 +87,7 @@ impl App {
     pub(super) fn proxies(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
         let note = if v.finder.running { format!("checked {} of {}", v.finder.tested, v.finder.total) } else { String::new() };
         header(ui, p, "Proxies for MEGA", &note);
-        let modes = [ProxyMode::Auto, ProxyMode::Always, ProxyMode::Off];
-        let at = modes.iter().position(|m| *m == v.settings.proxy_mode).unwrap_or(0);
-        if let Some(i) = w::segmented(ui, "proxy-mode", &["Automatic", "Proxies only", "Off"], at, ui.available_width()) {
-            self.eng.set(|s| s.proxy_mode = modes[i]);
-        }
+        self.proxy_choice(ui, v);
         ui.add_space(9.0);
         ui.label(RichText::new(match v.settings.proxy_mode {
             ProxyMode::Auto => "Your own connection and proxies together. At MEGA's limit, the proxies carry on alone. Other downloads never use them",
@@ -99,14 +96,14 @@ impl App {
         }).small().color(p.sub));
 
         let count = |s: State| v.proxies.iter().filter(|x| x.state == s).count();
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
         for (i, (n, label)) in [(count(State::Good), "Working"), (count(State::Ready), "To try"), (count(State::Limited), "At their own limit")].into_iter().enumerate() {
             let x = rect.left() + i as f32 * (rect.width() / 3.0).min(190.0);
-            w::on_baseline(ui.painter(), pos2(x - 1.0, rect.top() + 46.0), &n.to_string(), theme::semibold(34.0), if n > 0 { p.ink } else { p.faint });
-            w::on_baseline(ui.painter(), pos2(x, rect.top() + 65.0), label, theme::sans(12.5), p.sub);
+            w::on_baseline(ui.painter(), pos2(x - 1.0, rect.top() + 34.0), &n.to_string(), theme::semibold(25.0), if n > 0 { p.ink } else { p.faint });
+            w::on_baseline(ui.painter(), pos2(x, rect.top() + 52.0), label, theme::sans(12.5), p.sub);
         }
-        let can = !v.finder.running && v.rows.iter().any(|r| r.status == Status::Active);
-        let at = Rect::from_min_max(pos2(rect.right() - 110.0, rect.top() + 20.0), pos2(rect.right(), rect.top() + 48.0));
+        let can = !v.finder.running && !matches!(v.route, RouteView::Idle | RouteView::Offline);
+        let at = Rect::from_min_max(pos2(rect.right() - 110.0, rect.top() + 14.0), pos2(rect.right(), rect.top() + 40.0));
         let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(Layout::right_to_left(Align::Center)));
         let r = w::button(&mut slot, if v.finder.running { "Looking…" } else { "Find more" }, Kind::Soft, can);
         if r.clicked() {
@@ -165,159 +162,243 @@ impl App {
         });
     }
 
+    /// What to do once everything has finished.
+    pub(super) fn after(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        header(ui, p, "When everything has finished", "");
+        ui.label(RichText::new("Happens once, when the whole list is done. Then it switches itself off.").color(p.sub));
+        ui.add_space(12.0);
+        self.after_choice(ui, v, ui.available_width());
+        ui.add_space(14.0);
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| if w::button(ui, "Done", Kind::Primary, true).clicked() {
+            self.tool = None;
+        });
+    }
+
+    fn after_choice(&mut self, ui: &mut Ui, v: &View, width: f32) {
+        let r = w::drop_down(ui, v.power.map_or("Do nothing", power_name), width);
+        w::menu(&r, width.max(150.0) - 6.0, false, |ui| {
+            for to in [None, Some(Power::Sleep), Some(Power::ShutDown)] {
+                if w::menu_item(ui, to.map_or("Do nothing", power_name), if v.power == to { Mark::Tick } else { Mark::None }) {
+                    self.eng.set_power(to);
+                }
+            }
+        });
+    }
+
+    /// The folder where one kind of download goes.
+    pub(super) fn save_to(&mut self, ui: &mut Ui, p: &Palette, at: &std::path::Path, what: Folder) {
+        setting(ui, p, "Save to", &short_path(at), |ui| {
+            if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
+                self.choose_folder(ui.ctx(), at, what);
+            }
+        });
+    }
+
     pub(super) fn settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
-        header(ui, p, "Settings", concat!("demuse ", env!("CARGO_PKG_VERSION")));
+        const SECTIONS: [&str; 6] = ["General", "Downloads", "Torrents", "Videos", "MEGA", "Appearance"];
+        egui::Panel::left("sections").exact_size(150.0).resizable(false).frame(egui::Frame::NONE.fill(p.bar)).show_separator_line(false).show(ui, |ui| {
+            let bar = ui.max_rect();
+            ui.painter().vline(bar.right() - 0.5, bar.y_range(), Stroke::new(1.0, p.line));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(8.0);
+            for (i, name) in SECTIONS.iter().enumerate() {
+                let (rect, r) = ui.allocate_exact_size(vec2(bar.width() - 1.0, 28.0), Sense::click());
+                let on = self.section == i;
+                let t = w::hover_t(ui, &r, !on);
+                list::backdrop(ui, p, rect, r.hovered(), on);
+                ui.painter().text(pos2(rect.left() + 13.0, rect.center().y), Align2::LEFT_CENTER, name, if on { theme::medium(13.0) } else { theme::sans(13.0) }, if on { p.ink } else { mix(p.sub, p.ink, t) });
+                if r.clicked() {
+                    self.section = i;
+                }
+            }
+            ui.painter().text(pos2(bar.left() + 13.0, bar.bottom() - 16.0), Align2::LEFT_CENTER, concat!("Demuse ", env!("CARGO_PKG_VERSION")), theme::sans(12.0), p.faint);
+        });
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && ui.memory(|m| m.focused()).is_none() && !self.covered() {
+            self.go_to(Page::List);
+        }
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(p.card).inner_margin(egui::Margin { left: 24, right: 0, top: 0, bottom: 0 })).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("settings", self.section)).auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.set_max_width((ui.available_width() - 24.0).min(640.0));
+                match self.section {
+                    0 => self.general_settings(ui, p, v),
+                    1 => self.download_settings(ui, p, v),
+                    2 => self.torrent_settings(ui, p, v),
+                    3 => self.video_settings(ui, p, v),
+                    4 => self.mega_settings(ui, p, v),
+                    _ => self.look_settings(ui, p, v),
+                }
+                ui.add_space(20.0);
+            });
+        });
+    }
+
+    fn download_settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let s = &v.settings;
+        group(ui, p, "Downloads");
+        self.save_to(ui, p, &s.file_dest, Folder::File);
+        setting(ui, p, "Files at the same time", "", |ui| {
+            if let Some(n) = stepper(ui, p, s.max_downloads, 1, 10, 1) {
+                self.eng.set(|s| s.max_downloads = n);
+            }
+        });
+        setting(ui, p, "Connections per file", "Where a site allows several", |ui| {
+            if let Some(n) = stepper(ui, p, s.conns_per_download, 1, 16, 1) {
+                self.eng.set(|s| s.conns_per_download = n);
+            }
+        });
+        group(ui, p, "Afterwards");
+        setting(ui, p, "Extract archives", "Of every type. An archive is deleted once all of it came out, and 3 GB always stay free", |ui| {
+            if w::switch(ui, s.extract).clicked() {
+                self.eng.set(|s| s.extract = !s.extract);
+            }
+        });
+        setting(ui, p, "When everything has finished", "Once, then it switches itself off", |ui| self.after_choice(ui, v, 130.0));
+    }
+
+    fn video_settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let s = &v.settings;
+        group(ui, p, "Videos");
+        self.save_to(ui, p, &s.video_dest, Folder::Video);
+        setting(ui, p, "Videos at the same time", "", |ui| {
+            if let Some(n) = stepper(ui, p, s.max_videos, 1, 6, 1) {
+                self.eng.set(|s| s.max_videos = n);
+            }
+        });
+        setting(ui, p, "Files that play everywhere", "Picks H.264 up to 1080p. Off: whatever looks best, for modern players", |ui| {
+            if w::switch(ui, s.video_common).clicked() {
+                self.eng.set(|s| s.video_common = !s.video_common);
+            }
+        });
+    }
+
+    fn mega_settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let s = &v.settings;
+        group(ui, p, "MEGA");
+        self.save_to(ui, p, &s.dest, Folder::Mega);
+        setting(ui, p, "Completed folder", "Finished files from a folder link move into “Completed”", |ui| {
+            if w::switch(ui, s.completed_folder).clicked() {
+                self.eng.set(|s| s.completed_folder = !s.completed_folder);
+            }
+        });
+        setting(ui, p, "Files at the same time", "", |ui| {
+            if let Some(n) = stepper(ui, p, s.max_files, 1, 10, 1) {
+                self.eng.set(|s| s.max_files = n);
+            }
+        });
+        setting(ui, p, "Connections per file", "On your own connection", |ui| {
+            if let Some(n) = stepper(ui, p, s.conns_per_file, 1, 16, 1) {
+                self.eng.set(|s| s.conns_per_file = n);
+            }
+        });
+        group(ui, p, "Proxies");
+        setting(ui, p, "Use proxies", "They only carry MEGA's encrypted files, never anything else", |ui| self.proxy_choice(ui, v));
+        setting(ui, p, "Proxy connections", "In total, over all proxies", |ui| {
+            if let Some(n) = stepper(ui, p, s.proxy_conns, 8, 128, 8) {
+                self.eng.set(|s| s.proxy_conns = n);
+            }
+        });
+    }
+
+    fn proxy_choice(&mut self, ui: &mut Ui, v: &View) {
+        let modes = [ProxyMode::Auto, ProxyMode::Always, ProxyMode::Off];
+        let at = modes.iter().position(|m| *m == v.settings.proxy_mode).unwrap_or(0);
+        if let Some(i) = w::segmented(ui, "proxy-mode", &["Automatic", "Proxies only", "Off"], at, 0.0) {
+            self.eng.set(|s| s.proxy_mode = modes[i]);
+        }
+    }
+
+    fn general_settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
         let s = &v.settings;
         let auto = install::autostart();
-        egui::ScrollArea::vertical().id_salt("settings").auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width(ui.available_width() - 12.0); // the scroll bar's
-            group(ui, p, "Downloads");
-            setting(ui, p, "Save to", &s.file_dest.display().to_string(), |ui| {
-                if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
-                    self.choose_folder(ui.ctx(), &s.file_dest, Folder::File);
-                }
-            });
-            setting(ui, p, "Files at the same time", "", |ui| {
-                if let Some(n) = stepper(ui, p, s.max_downloads, 1, 10, 1) {
-                    self.eng.set(|s| s.max_downloads = n);
-                }
-            });
-            setting(ui, p, "Connections per file", "Where a site allows several", |ui| {
-                if let Some(n) = stepper(ui, p, s.conns_per_download, 1, 16, 1) {
-                    self.eng.set(|s| s.conns_per_download = n);
-                }
-            });
-            setting(ui, p, "Extract archives automatically", "For every list. An archive is deleted once all of it came out, and 3 GB always stay free", |ui| {
-                if w::switch(ui, s.extract).clicked() {
-                    self.eng.set(|s| s.extract = !s.extract);
-                }
-            });
-            self.torrent_settings(ui, p, v);
-            group(ui, p, "Videos");
-            setting(ui, p, "Save to", &s.video_dest.display().to_string(), |ui| {
-                if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
-                    self.choose_folder(ui.ctx(), &s.video_dest, Folder::Video);
-                }
-            });
-            setting(ui, p, "Videos at the same time", "", |ui| {
-                if let Some(n) = stepper(ui, p, s.max_videos, 1, 6, 1) {
-                    self.eng.set(|s| s.max_videos = n);
-                }
-            });
-            setting(ui, p, "Files that play everywhere", "Picks H.264 up to 1080p. Off: whatever looks best, for modern players", |ui| {
-                if w::switch(ui, s.video_common).clicked() {
-                    self.eng.set(|s| s.video_common = !s.video_common);
-                }
-            });
-            group(ui, p, "MEGA");
-            setting(ui, p, "Save to", &s.dest.display().to_string(), |ui| {
-                if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
-                    self.choose_folder(ui.ctx(), &s.dest, Folder::Mega);
-                }
-            });
-            setting(ui, p, "Completed folder", "Finished files from a folder link move into “Completed”", |ui| {
-                if w::switch(ui, s.completed_folder).clicked() {
-                    self.eng.set(|s| s.completed_folder = !s.completed_folder);
-                }
-            });
-            setting(ui, p, "Files at the same time", "", |ui| {
-                if let Some(n) = stepper(ui, p, s.max_files, 1, 10, 1) {
-                    self.eng.set(|s| s.max_files = n);
-                }
-            });
-            setting(ui, p, "Connections per file", "On your own connection", |ui| {
-                if let Some(n) = stepper(ui, p, s.conns_per_file, 1, 16, 1) {
-                    self.eng.set(|s| s.conns_per_file = n);
-                }
-            });
-            setting(ui, p, "Proxy connections", "In total, over all proxies", |ui| {
-                if let Some(n) = stepper(ui, p, s.proxy_conns, 8, 128, 8) {
-                    self.eng.set(|s| s.proxy_conns = n);
-                }
-            });
-            group(ui, p, "Demuse");
-            setting(ui, p, "Use my browser's login", "Only for sites that ask for one, such as Instagram or private Drive files", |ui| {
-                if w::switch(ui, s.login).clicked() {
-                    self.eng.set(|s| s.login = !s.login);
-                }
-                if !s.login {
-                    return;
-                }
-                ui.add_space(6.0);
-                let now = self.browser_name(&s.browser);
-                let all = self.browsers.clone().unwrap_or_default();
-                if all.is_empty() {
-                    ui.label(RichText::new("No browser found").color(p.warn));
-                    return;
-                }
-                let r = vpicker::drop_down(ui, &now);
-                w::menu(&r, 150.0, false, |ui| {
-                    for b in &all {
-                        if w::menu_item(ui, b.name, if b.name == now { Mark::Tick } else { Mark::None }) {
-                            self.eng.set(|s| s.browser = b.key.into());
-                        }
-                    }
-                });
-            });
-            setting(ui, p, "Close to the tray", "The X hides the window and downloads carry on. Quit from the tray icon", |ui| {
-                if w::switch(ui, s.tray).clicked() {
-                    self.eng.set(|s| s.tray = !s.tray);
-                }
-            });
-            let mut change = None;
-            setting(ui, p, "Start with the computer", "When you log in", |ui| {
-                if w::switch(ui, auto).clicked() {
-                    change = Some((!auto, s.start_hidden));
-                }
-            });
-            if auto {
-                setting(ui, p, "Start minimized", "Only the tray icon shows when it starts by itself", |ui| {
-                    if w::switch(ui, s.start_hidden).clicked() {
-                        change = Some((true, !s.start_hidden));
-                        self.eng.set(|s| s.start_hidden = !s.start_hidden);
-                    }
-                });
+        group(ui, p, "Demuse");
+        setting(ui, p, "Close to the tray", "The X hides the window and downloads carry on. Quit from the tray icon", |ui| {
+            if w::switch(ui, s.tray).clicked() {
+                self.eng.set(|s| s.tray = !s.tray);
             }
-            if let Some((on, hidden)) = change {
-                if let Err(e) = install::set_autostart(on, hidden) {
-                    self.eng.notify(format!("Can't change what starts at login: {e}"));
+        });
+        let mut change = None;
+        setting(ui, p, "Start with the computer", "When you log in", |ui| {
+            if w::switch(ui, auto).clicked() {
+                change = Some((!auto, s.start_hidden));
+            }
+        });
+        if auto {
+            setting(ui, p, "Start minimized", "Only the tray icon shows when it starts by itself", |ui| {
+                if w::switch(ui, s.start_hidden).clicked() {
+                    change = Some((true, !s.start_hidden));
+                    self.eng.set(|s| s.start_hidden = !s.start_hidden);
+                }
+            });
+        }
+        if let Some((on, hidden)) = change {
+            if let Err(e) = install::set_autostart(on, hidden) {
+                self.eng.notify(format!("Can't change what starts at login: {e}"));
+            }
+        }
+        group(ui, p, "Logins");
+        setting(ui, p, "Use my browser's login", "Only for sites that ask for one, such as Instagram or private Drive files", |ui| {
+            if w::switch(ui, s.login).clicked() {
+                self.eng.set(|s| s.login = !s.login);
+            }
+            if !s.login {
+                return;
+            }
+            ui.add_space(6.0);
+            let now = self.browser_name(&s.browser);
+            let all = self.browsers.clone().unwrap_or_default();
+            if all.is_empty() {
+                ui.label(RichText::new("No browser found").color(p.warn));
+                return;
+            }
+            let r = w::drop_down(ui, &now, 0.0);
+            w::menu(&r, 150.0, false, |ui| {
+                for b in &all {
+                    if w::menu_item(ui, b.name, if b.name == now { Mark::Tick } else { Mark::None }) {
+                        self.eng.set(|s| s.browser = b.key.into());
+                    }
+                }
+            });
+        });
+    }
+
+    fn look_settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let s = &v.settings;
+        group(ui, p, "Appearance");
+        setting(ui, p, "Theme", "", |ui| {
+            let at = ThemeChoice::ALL.iter().position(|t| *t == ThemeChoice::from_key(&s.theme)).unwrap_or(0);
+            if let Some(i) = w::segmented(ui, "theme", &["Dark", "Light", "System"], at, 0.0) {
+                self.eng.set(|s| s.theme = ThemeChoice::ALL[i].key().into());
+            }
+        });
+        setting(ui, p, "Accent", "", |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let now = theme::accent(&s.skin);
+            for (key, name, _) in theme::ACCENTS.iter().rev() {
+                let c = theme::accent(key);
+                let (rect, r) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                w::hover_t(ui, &r, true);
+                ui.painter().circle_filled(rect.center(), 6.5, c);
+                if c == now {
+                    ui.painter().circle_stroke(rect.center(), 9.5, Stroke::new(1.5, p.ink));
+                }
+                if r.on_hover_text(*name).clicked() {
+                    self.eng.set(|s| s.skin = key.to_string());
                 }
             }
-            setting(ui, p, "Theme", "", |ui| {
-                let at = ThemeChoice::ALL.iter().position(|t| *t == ThemeChoice::from_key(&s.theme)).unwrap_or(0);
-                if let Some(i) = w::segmented(ui, "theme", &["Dark", "Light", "System"], at, 0.0) {
-                    self.eng.set(|s| s.theme = ThemeChoice::ALL[i].key().into());
-                }
-            });
-            setting(ui, p, "Accent", "", |ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let now = theme::accent(&s.skin);
-                for (key, name, _) in theme::ACCENTS.iter().rev() {
-                    let c = theme::accent(key);
-                    let (rect, r) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-                    w::hover_t(ui, &r, true);
-                    ui.painter().circle_filled(rect.center(), 6.5, c);
-                    if c == now {
-                        ui.painter().circle_stroke(rect.center(), 9.5, Stroke::new(1.5, p.ink));
-                    }
-                    if r.on_hover_text(*name).clicked() {
-                        self.eng.set(|s| s.skin = key.to_string());
-                    }
-                }
-            });
         });
     }
 }
 
 /// The name of a few settings that belong together.
 pub(super) fn group(ui: &mut Ui, p: &Palette, name: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-    ui.painter().text(rect.left_bottom() - vec2(0.0, 6.0), Align2::LEFT_BOTTOM, name, theme::semibold(13.0), p.accent);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    ui.painter().text(rect.left_bottom() - vec2(0.0, 7.0), Align2::LEFT_BOTTOM, name, theme::semibold(13.5), p.ink);
 }
 
 /// One line of the settings page: a name, what it does, its control.
 pub(super) fn setting(ui: &mut Ui, p: &Palette, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if about.is_empty() { 40.0 } else { 47.0 }), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
     let mut slot = ui.new_child(egui::UiBuilder::new().id_salt((name, rect.top() as i32)).max_rect(rect).layout(Layout::right_to_left(Align::Center)));
     control(&mut slot);
@@ -330,24 +411,24 @@ pub(super) fn setting(ui: &mut Ui, p: &Palette, name: &str, about: &str, control
         ui.painter().galley(pos2(rect.left(), y + dy - g.size().y / 2.0), g, color);
     };
     if about.is_empty() {
-        line(0.0, name, theme::sans(13.5), p.ink);
+        line(0.0, name, theme::sans(13.0), p.ink);
     } else {
-        line(-8.5, name, theme::sans(13.5), p.ink);
+        line(-8.5, name, theme::sans(13.0), p.ink);
         line(9.5, about, theme::sans(12.0), p.sub);
     }
 }
 
 /// Minus, number, plus, in one sunken tray.
 pub(super) fn stepper(ui: &mut Ui, p: &Palette, n: usize, min: usize, max: usize, step: usize) -> Option<usize> {
-    let (rect, _) = ui.allocate_exact_size(vec2(92.0, 28.0), Sense::hover());
-    ui.painter().rect_filled(rect, 8, p.sunken);
+    let (rect, _) = ui.allocate_exact_size(vec2(86.0, 26.0), Sense::hover());
+    ui.painter().rect(rect, 4, p.field, Stroke::new(1.0, p.track), egui::StrokeKind::Inside);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, n, theme::sans(12.5), p.ink);
     let mut out = None;
     for (plus, x, can) in [(false, rect.left() + 14.0, n > min), (true, rect.right() - 14.0, n < max)] {
-        let b = Rect::from_center_size(pos2(x, rect.center().y), vec2(24.0, 24.0));
+        let b = Rect::from_center_size(pos2(x, rect.center().y), vec2(22.0, 20.0));
         let r = ui.interact(b, ui.id().with(plus), if can { Sense::click() } else { Sense::hover() });
         let t = w::hover_t(ui, &r, can);
-        ui.painter().rect_filled(b, 6, p.pill.gamma_multiply(t));
+        ui.painter().rect_filled(b, 3, p.pill.gamma_multiply(t));
         let s = Stroke::new(1.4, if can { mix(p.sub, p.ink, t) } else { p.track });
         ui.painter().hline(x - 4.0..=x + 4.0, b.center().y, s);
         if plus {

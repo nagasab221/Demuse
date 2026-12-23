@@ -48,6 +48,11 @@ impl App {
         self.removing.is_some() || self.relink.is_some() || self.ask.is_some() || self.prompt.is_some()
     }
 
+    /// Something is open above the list, which gets no keys then.
+    pub(super) fn covered(&self) -> bool {
+        self.asking() || self.adding.is_some() || self.tool.is_some() || self.picking().contains(&true)
+    }
+
     pub(super) fn continue_question(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(ask) = &self.ask else { return };
         let thing = if ask.side == Side::Videos { "video" } else { "file" };

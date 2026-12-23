@@ -4,7 +4,7 @@ use crate::ui::theme::Palette;
 use crate::ui::widgets as w;
 use eframe::egui::{self, pos2, vec2, Color32, Id, Rect, Sense, Stroke, StrokeKind, ViewportCommand};
 
-const BTN_W: f32 = 34.0;
+const BTN_W: f32 = 28.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Btn {
@@ -38,7 +38,7 @@ pub fn window_buttons(ui: &mut egui::Ui, p: &Palette, bar: Rect) -> f32 {
         let fill = if close { Color32::from_rgb(0xD9, 0x3B, 0x30) } else { p.pill }.gamma_multiply(t);
         let ink = if close { p.sub.lerp_to_gamma(Color32::WHITE, t) } else { p.sub };
         let painter = ui.painter();
-        painter.rect_filled(Rect::from_center_size(rect.center(), vec2(32.0, 28.0)), 8, fill);
+        painter.rect_filled(Rect::from_center_size(rect.center(), vec2(28.0, 24.0)), 4, fill);
         let (c, s, h) = (rect.center(), Stroke::new(1.2, ink), 4.5);
         match which {
             Btn::Minimize => {
@@ -47,7 +47,7 @@ pub fn window_buttons(ui: &mut egui::Ui, p: &Palette, bar: Rect) -> f32 {
             Btn::Maximize if maximized => {
                 let square = |d: f32| Rect::from_center_size(c + vec2(d, -d), vec2(7.0, 7.0));
                 painter.rect_stroke(square(1.4), 1, s, StrokeKind::Middle);
-                painter.rect_filled(square(-1.4), 1, p.card.lerp_to_gamma(p.pill, t));
+                painter.rect_filled(square(-1.4), 1, p.bar.lerp_to_gamma(p.pill, t));
                 painter.rect_stroke(square(-1.4), 1, s, StrokeKind::Middle);
             }
             Btn::Maximize => {

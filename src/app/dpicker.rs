@@ -107,6 +107,16 @@ impl DPicker {
         self.picks.len() == 1 && self.folder.is_none()
     }
 
+    /// How large its dialog is.
+    pub fn size(&self) -> egui::Vec2 {
+        match self.picks.len() {
+            0 if self.left == 0 => vec2(480.0, 210.0),
+            0 => vec2(460.0, 138.0),
+            1 if self.single() => vec2(560.0, 262.0),
+            n => vec2(640.0, (n as f32 * ROW + 230.0).min(560.0)),
+        }
+    }
+
     /// Returns true once, when everything has been looked at.
     fn poll(&mut self, files: &Arc<Files>, window: &Arc<Mutex<Option<egui::Context>>>) -> bool {
         while let Ok(n) = self.rx.try_recv() {
@@ -218,7 +228,7 @@ impl App {
             if !torrents.is_empty() {
                 self.tpicker = Some(tpicker::TPicker::open(&self.eng, &self.torrents, &self.files, torrents, self.window.clone()));
                 if pk.picks.is_empty() {
-                    self.go_to(Page::Torrents);
+                    self.front = Side::Torrents;
                     if pk.pages.is_empty() && pk.trouble.is_none() {
                         return;
                     }
@@ -229,13 +239,13 @@ impl App {
                 let alone = pk.picks.is_empty() && pk.trouble.is_none();
                 self.vpicker = Some(vpicker::VPicker::open_pages(&self.eng, &self.vids, std::mem::take(&mut pk.pages), self.window.clone()));
                 if alone {
-                    self.go_to(Page::Videos);
+                    self.front = Side::Videos;
                     return;
                 }
                 let n = pk.links.len();
-                self.eng.notify(format!("Some of these {n} links are web pages. They're being checked for videos on the Videos page."));
+                self.eng.notify(format!("Some of these {n} links are web pages. They're being checked for videos next."));
                 if pk.picks.is_empty() {
-                    self.go_to(Page::Videos);
+                    self.front = Side::Videos;
                     return;
                 }
             }
@@ -243,7 +253,7 @@ impl App {
                 if k.same && k.going {
                     let at = if k.size > 0 { format!(", at {}", percent(k.done, k.size)) } else { String::new() };
                     self.eng.notify(format!("{} is on the list already{at}.", k.name));
-                    self.cards[Side::Files as usize].show_all();
+                    self.show_new();
                     return;
                 }
                 self.ask = Some(Ask { side: Side::Files, kins: vec![(0, k)], then: false });
@@ -364,7 +374,7 @@ impl App {
     }
 
     fn one_file(&mut self, ui: &mut Ui, p: &Palette, pk: &mut DPicker) {
-        let tall = (ui.available_height() - 92.0).max(60.0);
+        let tall = (ui.available_height() - 75.0).max(60.0);
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
         let k = &mut pk.picks[0];
         let tile = Rect::from_min_size(area.min + vec2(0.0, 4.0), egui::Vec2::splat(64.0));
@@ -418,7 +428,7 @@ impl App {
         });
         ui.add_space(6.0);
         w::hairline(ui);
-        let tall = (ui.available_height() - 92.0).max(60.0);
+        let tall = (ui.available_height() - 75.0).max(60.0);
         egui::ScrollArea::vertical().id_salt("dpick").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show_rows(ui, ROW, lines.len(), |ui, range| {
             for l in &lines[range] {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
@@ -461,15 +471,16 @@ impl App {
     /// was done with.
     fn add_files(&mut self, pk: &DPicker, except: &[usize]) {
         let all: Vec<Entry> = pk.picks.iter().enumerate().filter(|(i, k)| k.on && !except.contains(i)).map(|(_, k)| Entry { name: k.e.name.trim().into(), ..k.e.clone() }).collect();
+        self.wake(Side::Files);
         self.files.add(&all, std::path::Path::new(pk.dest.trim()), pk.folder.as_deref());
-        self.cards[Side::Files as usize].show_all();
+        self.show_new();
     }
 
     pub(super) fn settle_files(&mut self, ask: &Ask, yes: bool) {
         let Some(mut pk) = self.dpicker.take() else { return };
         if yes {
             ask.kins.iter().for_each(|(i, k)| self.files.adopt(k.id, &pk.picks[*i].e));
-            self.cards[Side::Files as usize].show_all();
+            self.show_new();
         }
         if ask.then {
             let except: Vec<usize> = if yes { ask.kins.iter().map(|k| k.0).collect() } else { vec![] };

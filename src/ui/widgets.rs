@@ -38,7 +38,7 @@ pub fn on_baseline(painter: &Painter, base: Pos2, text: &str, font: egui::FontId
 pub enum Kind {
     /// Solid accent: the one main action.
     Primary,
-    /// Sunken: everything else that's a button.
+    /// Grey: everything else that's a button.
     Soft,
     /// Accent text.
     Link,
@@ -53,69 +53,68 @@ pub fn button(ui: &mut Ui, text: &str, kind: Kind, enabled: bool) -> Response {
     let plain = matches!(kind, Kind::Link | Kind::Quiet);
     let font = if plain { theme::sans(12.5) } else { theme::medium(12.5) };
     let galley = ui.painter().layout_no_wrap(text.into(), font, Color32::PLACEHOLDER);
-    let size = if plain { vec2(galley.size().x, 22.0) } else { vec2(galley.size().x + 26.0, 28.0) };
+    let size = if plain { vec2(galley.size().x, 22.0) } else { vec2(galley.size().x + 22.0, 26.0) };
     let (rect, r) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let t = hover_t(ui, &r, enabled);
     let (fill, ink) = match kind {
         _ if !enabled && plain => (Color32::TRANSPARENT, p.faint.gamma_multiply(0.6)),
-        _ if !enabled => (p.sunken, p.faint.gamma_multiply(0.7)),
+        _ if !enabled => (p.pill.gamma_multiply(0.6), p.faint.gamma_multiply(0.7)),
         Kind::Primary => (mix(p.accent, p.ink, t * 0.12), Color32::WHITE),
-        Kind::Danger => (mix(p.danger, p.ink, t * 0.12), p.sunken),
-        Kind::Soft => (mix(p.sunken, p.pill, t), p.ink),
+        Kind::Danger => (mix(p.danger, p.ink, t * 0.12), if p.dark { p.field } else { Color32::WHITE }),
+        Kind::Soft => (mix(p.pill, p.track, t), p.ink),
         Kind::Link => (Color32::TRANSPARENT, mix(p.accent, p.ink, t * 0.4)),
         Kind::Quiet => (Color32::TRANSPARENT, mix(p.sub, p.ink, t)),
     };
-    ui.painter().rect_filled(rect, 8, fill);
+    ui.painter().rect_filled(rect, 4, fill);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
     r
 }
 
-/// A choice in a sunken tray; the accent slides to the picked one. `width` is
-/// for the whole tray, or 0 to fit the words. Returns a newly picked index.
+/// A few choices side by side, one of them picked. `width` is for all of them
+/// together, or 0 to fit the words. Returns a newly picked index.
 pub fn segmented(ui: &mut Ui, id: &str, options: &[&str], at: usize, width: f32) -> Option<usize> {
     let p = pal(ui);
-    let texts: Vec<_> = options.iter().map(|o| ui.painter().layout_no_wrap(o.to_string(), theme::medium(12.5), Color32::PLACEHOLDER)).collect();
-    let natural: f32 = texts.iter().map(|g| g.size().x + 24.0).sum();
-    let extra = ((width - 6.0 - natural) / options.len() as f32).max(0.0);
-    let (tray, _) = ui.allocate_exact_size(vec2(natural + extra * options.len() as f32 + 6.0, 32.0), Sense::hover());
-    ui.painter().rect_filled(tray, 10, p.sunken);
-    let mut x = tray.left() + 3.0;
-    let rects: Vec<Rect> = texts
-        .iter()
-        .map(|g| {
-            let r = Rect::from_min_size(pos2(x, tray.top() + 3.0), vec2(g.size().x + 24.0 + extra, tray.height() - 6.0));
-            x = r.right();
-            r
-        })
-        .collect();
-    let id = ui.id().with(id);
-    if let Some(r) = rects.get(at) {
-        let left = ui.ctx().animate_value_with_time(id.with("left"), r.left() - tray.left(), 0.16) + tray.left();
-        let wide = ui.ctx().animate_value_with_time(id.with("wide"), r.width(), 0.16);
-        ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.top()), vec2(wide, r.height())), 7, p.accent);
-    }
-    let mut picked = None;
-    for (i, (g, rect)) in texts.into_iter().zip(rects).enumerate() {
+    let texts: Vec<_> = options.iter().map(|o| ui.painter().layout_no_wrap(o.to_string(), theme::sans(12.5), Color32::PLACEHOLDER)).collect();
+    let natural: f32 = texts.iter().map(|g| g.size().x + 22.0).sum();
+    let extra = ((width - natural) / options.len() as f32).max(0.0);
+    let (tray, _) = ui.allocate_exact_size(vec2(natural + extra * options.len() as f32, 26.0), Sense::hover());
+    ui.painter().rect_filled(tray, 4, p.field);
+    let (mut x, mut picked, id) = (tray.left(), None, ui.id().with(id));
+    for (i, g) in texts.into_iter().enumerate() {
+        let rect = Rect::from_min_size(pos2(x, tray.top()), vec2(g.size().x + 22.0 + extra, tray.height()));
+        x = rect.right();
         let r = ui.interact(rect, id.with(i), Sense::click());
         let t = hover_t(ui, &r, i != at);
-        let ink = if i == at { Color32::WHITE } else { mix(p.sub, p.ink, t) };
-        ui.painter().galley(rect.center() - g.size() / 2.0, g, ink);
+        if i == at {
+            ui.painter().rect_filled(rect, 4, p.pill);
+        }
+        ui.painter().galley(rect.center() - g.size() / 2.0, g, if i == at { p.ink } else { mix(p.sub, p.ink, t) });
         if r.clicked() && i != at {
             picked = Some(i);
         }
     }
+    ui.painter().rect_stroke(tray, 4, Stroke::new(1.0, p.track), StrokeKind::Inside);
     picked
 }
 
-/// A word with an accent rule under it when it's the current one.
-pub fn tab(ui: &mut Ui, text: &str, on: bool) -> Response {
+/// A word with an accent rule under it when it's the current one, and a number
+/// beside it if there's one to tell. As high as the strip it's in.
+pub fn tab(ui: &mut Ui, text: &str, count: Option<usize>, on: bool) -> Response {
     let p = pal(ui);
-    let galley = ui.painter().layout_no_wrap(text.into(), theme::sans(12.5), Color32::PLACEHOLDER);
-    let (rect, r) = ui.allocate_exact_size(vec2(galley.size().x, 24.0), Sense::click());
+    let word = ui.painter().layout_no_wrap(text.into(), if on { theme::medium(12.5) } else { theme::sans(12.5) }, Color32::PLACEHOLDER);
+    let n = count.map(|n| ui.painter().layout_no_wrap(n.to_string(), theme::sans(11.5), Color32::PLACEHOLDER));
+    let wide = word.size().x + n.as_ref().map_or(0.0, |g| g.size().x + 4.0) + 20.0;
+    let (rect, r) = ui.allocate_exact_size(vec2(wide, ui.max_rect().height()), Sense::click());
     let t = hover_t(ui, &r, !on);
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, if on { p.ink } else { mix(p.sub, p.ink, t) });
+    let ink = if on { p.ink } else { mix(p.sub, p.ink, t) };
+    let (x, y) = (rect.left() + 10.0, rect.center().y);
+    let end = x + word.size().x;
+    ui.painter().galley(pos2(x, y - word.size().y / 2.0), word, ink);
+    if let Some(g) = n {
+        ui.painter().galley(pos2(end + 4.0, y - g.size().y / 2.0 + 0.5), g, if on { p.sub } else { p.faint });
+    }
     if on {
-        ui.painter().rect_filled(Rect::from_min_max(pos2(rect.left(), rect.bottom() - 1.5), rect.right_bottom()), 1, p.accent);
+        ui.painter().rect_filled(Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.right_bottom()), 0, p.accent);
     }
     r
 }
@@ -138,16 +137,16 @@ pub enum Mark<'a> {
 }
 
 pub fn menu_frame(p: &Palette) -> egui::Frame {
-    egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(10).inner_margin(egui::Margin::same(4))
+    egui::Frame::NONE.fill(p.bar).stroke(Stroke::new(1.0, p.track)).corner_radius(5).inner_margin(egui::Margin::same(3))
 }
 
 /// One line of a menu; true when it's clicked.
 pub fn menu_item(ui: &mut Ui, text: &str, mark: Mark) -> bool {
     let p = pal(ui);
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::click());
     let t = hover_t(ui, &r, true);
     let paint = ui.painter();
-    paint.rect_filled(rect, 7, p.pill.gamma_multiply(t));
+    paint.rect_filled(rect, 3, mix(p.bar, p.track, 0.8 * t));
     let mut job = egui::text::LayoutJob::simple_singleline(text.into(), theme::sans(12.5), p.ink);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - if mark == Mark::None { 18.0 } else { 32.0 });
     let g = paint.layout_job(job);
@@ -235,10 +234,10 @@ fn field_menu(r: &Response, id: egui::Id, text: &str) {
 pub fn field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32) -> Response {
     let p = pal(ui);
     let id = egui::Id::new(id);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
     let t = ui.ctx().animate_bool_with_time(id.with("focus"), ui.memory(|m| m.has_focus(id)), FADE);
-    ui.painter().rect(rect, 8, p.sunken, Stroke::new(1.0, p.sunken.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
-    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    ui.painter().rect(rect, 4, p.field, Stroke::new(1.0, p.track.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(9.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let r = inner.add(
         egui::TextEdit::singleline(value)
             .id(id)
@@ -272,9 +271,9 @@ pub fn check(ui: &mut Ui, checked: bool) -> Response {
     let (rect, r) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
     let t = ui.ctx().animate_bool_with_time(r.id, checked, FADE);
     let hover = hover_t(ui, &r, true);
-    let b = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
-    let off = mix(p.track, p.faint, hover * 0.6);
-    ui.painter().rect(b, 4, Color32::TRANSPARENT.lerp_to_gamma(p.accent, t), Stroke::new(1.5, off.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
+    let b = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
+    let off = mix(mix(p.track, p.faint, 0.5), p.sub, hover * 0.6);
+    ui.painter().rect(b, 3, Color32::TRANSPARENT.lerp_to_gamma(p.accent, t), Stroke::new(1.5, off.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
     tick(ui.painter(), b.center(), Color32::WHITE.gamma_multiply(t));
     r
 }
@@ -284,16 +283,31 @@ pub fn tick(painter: &Painter, c: Pos2, color: Color32) {
     painter.add(egui::Shape::line(vec![c + vec2(-3.8, 0.2), c + vec2(-1.2, 2.8), c + vec2(3.9, -3.0)], Stroke::new(1.6, color)));
 }
 
-/// A pill switch; the knob slides.
+/// A switch; the knob slides.
 pub fn switch(ui: &mut Ui, on: bool) -> Response {
     let p = pal(ui);
-    let (rect, r) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
-    let t = ui.ctx().animate_bool_with_time(r.id, on, 0.16);
+    let (rect, r) = ui.allocate_exact_size(vec2(28.0, 16.0), Sense::click());
+    let t = ui.ctx().animate_bool_with_time(r.id, on, 0.12);
     hover_t(ui, &r, true);
-    ui.painter().rect_filled(rect, 10, p.track.lerp_to_gamma(p.accent, t));
-    let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
-    let off = if p.dark { p.faint } else { Color32::WHITE };
-    ui.painter().circle_filled(pos2(x, rect.center().y), 7.0, off.lerp_to_gamma(Color32::WHITE, t));
+    ui.painter().rect_filled(rect, 8, p.track.lerp_to_gamma(p.accent, t));
+    let x = egui::lerp(rect.left() + 8.0..=rect.right() - 8.0, t);
+    ui.painter().circle_filled(pos2(x, rect.center().y), 6.0, if p.dark { mix(p.sub, Color32::WHITE, t.max(0.5)) } else { Color32::WHITE });
+    r
+}
+
+/// A button that opens a menu, showing what's chosen; `width` 0 fits the words.
+pub fn drop_down(ui: &mut Ui, text: &str, width: f32) -> Response {
+    let p = pal(ui);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), theme::sans(12.5), p.ink);
+    if width > 0.0 {
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width - 32.0);
+    }
+    let g = ui.painter().layout_job(job);
+    let (rect, r) = ui.allocate_exact_size(vec2(if width > 0.0 { width } else { g.size().x + 34.0 }, 26.0), Sense::click());
+    let t = hover_t(ui, &r, true);
+    ui.painter().rect(rect, 4, p.field, Stroke::new(1.0, mix(p.track, p.faint, t)), StrokeKind::Inside);
+    ui.painter().galley(pos2(rect.left() + 9.0, rect.center().y - g.size().y / 2.0), g, p.ink);
+    super::icons::paint(ui.painter(), pos2(rect.right() - 13.0, rect.center().y), super::icons::Icon::Down, p.sub);
     r
 }
 
@@ -301,5 +315,5 @@ pub fn switch(ui: &mut Ui, on: bool) -> Response {
 pub fn modal(id: &str, ctx: &egui::Context) -> egui::Modal {
     let p = pal_ctx(ctx);
     egui::Modal::new(egui::Id::new(id))
-        .frame(egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(12).inner_margin(egui::Margin::same(18)))
+        .frame(egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(6).inner_margin(egui::Margin::same(16)))
 }

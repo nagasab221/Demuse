@@ -93,6 +93,11 @@ pub struct Job {
     /// It was an archive; `target` is the folder that came out of it.
     #[serde(default)]
     pub extracted: bool,
+    /// When it was added and when it finished, in Unix time; 0 if unknown.
+    #[serde(default)]
+    pub added: u64,
+    #[serde(default)]
+    pub finished: u64,
 }
 
 impl Job {
@@ -466,7 +471,7 @@ impl Files {
             }
             g.jobs.push(Slot::new(Job {
                 id, url: e.link.clone(), name, dest: dir, part, target: None, size: e.size().unwrap_or(0), done: 0, mark: e.source.as_ref().and_then(|s| s.mark.clone()),
-                login: e.login, status: Status::Queued, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false,
+                login: e.login, status: Status::Queued, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false, added: crate::now(), finished: 0,
             }));
             added += 1;
         }
@@ -805,7 +810,7 @@ impl Files {
         if let Some((target, note)) = placed {
             let size = fs::metadata(&target).map_or(s.j.size, |m| m.len());
             (s.j.status, s.j.size, s.j.done, s.j.target, s.j.note) = (Status::Done, size, size, Some(target), note);
-            (s.j.error, s.j.stale) = (None, false);
+            (s.j.error, s.j.stale, s.j.finished) = (None, false, crate::now());
             self.store.drop_progress(j.id);
             return;
         }

@@ -1,4 +1,4 @@
-//! The look: warm near-black, one accent, IBM Plex. Modelled on Ohman's panel.
+//! The look: neutral greys, one accent, IBM Plex, small corners.
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle};
 
@@ -50,9 +50,13 @@ pub struct Palette {
     pub dark: bool,
     /// The page.
     pub card: Color32,
-    /// Set into the page: the rail, fields, segmented controls.
+    /// The strips around it: tabs, the bottom line, menus.
+    pub bar: Color32,
+    /// What's typed in or chosen from.
+    pub field: Color32,
+    /// Set into the page: pictures that aren't there yet, areas of text.
     pub sunken: Color32,
-    /// Raised from the page: hovers, the current rail icon, menus.
+    /// Raised from the page: hovers, what's selected, buttons.
     pub pill: Color32,
     pub line: Color32,
     /// Unfilled progress, switches that are off.
@@ -79,34 +83,38 @@ pub fn palette(accent_key: &str, dark: bool) -> Palette {
     if dark {
         Palette {
             dark,
-            card: hex(0x161311),
-            sunken: hex(0x0F0D0B),
-            pill: hex(0x241F1C),
-            line: hex(0x2A2623),
-            track: hex(0x36322F),
-            ink: hex(0xEDEAE8),
-            sub: hex(0x9B9692),
-            faint: hex(0x847F7B),
+            card: hex(0x1B1C1E),
+            bar: hex(0x232527),
+            field: hex(0x141517),
+            sunken: hex(0x141517),
+            pill: hex(0x2D3033),
+            line: hex(0x303336),
+            track: hex(0x3A3D41),
+            ink: hex(0xE8E9EA),
+            sub: hex(0xA6A9AD),
+            faint: hex(0x8B8F94),
             accent,
-            ok: hex(0x4AC06C),
-            warn: hex(0xF3821D),
-            danger: hex(0xFF5C5C),
+            ok: hex(0x5DBB78),
+            warn: hex(0xF0954A),
+            danger: hex(0xFF6B66),
         }
     } else {
         Palette {
             dark,
-            card: hex(0xFAF8F6),
-            sunken: hex(0xEEEAE6),
-            pill: hex(0xE5E0DB),
-            line: hex(0xE2DDD8),
-            track: hex(0xD3CDC7),
-            ink: hex(0x1E1A17),
-            sub: hex(0x68625D),
-            faint: hex(0x7C7671),
+            card: hex(0xFFFFFF),
+            bar: hex(0xF1F2F4),
+            field: hex(0xFFFFFF),
+            sunken: hex(0xEDEFF1),
+            pill: hex(0xE4E7EB),
+            line: hex(0xDCDFE3),
+            track: hex(0xCDD2D8),
+            ink: hex(0x1C1E21),
+            sub: hex(0x5B6066),
+            faint: hex(0x6E747B),
             accent: mix(accent, Color32::BLACK, 0.1),
-            ok: hex(0x2E9A4E),
-            warn: hex(0xC9630B),
-            danger: hex(0xCF3434),
+            ok: hex(0x22753F),
+            warn: hex(0xA84F0B),
+            danger: hex(0xC02B31),
         }
     }
 }
@@ -182,11 +190,11 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
         let v = &mut s.visuals;
         v.dark_mode = p.dark;
         v.panel_fill = p.card;
-        v.window_fill = p.pill;
+        v.window_fill = p.bar;
         v.extreme_bg_color = p.sunken;
         v.window_stroke = Stroke::new(1.0, p.track);
-        v.window_corner_radius = CornerRadius::same(8);
-        v.menu_corner_radius = CornerRadius::same(8);
+        v.window_corner_radius = CornerRadius::same(4);
+        v.menu_corner_radius = CornerRadius::same(4);
         v.window_shadow = Shadow::NONE;
         v.popup_shadow = Shadow::NONE;
         v.override_text_color = Some(p.ink);
@@ -200,7 +208,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
             w.weak_bg_fill = p.pill;
             w.bg_stroke = Stroke::NONE;
             w.fg_stroke = Stroke::new(1.0, p.ink);
-            w.corner_radius = CornerRadius::same(8);
+            w.corner_radius = CornerRadius::same(4);
         }
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
     });

@@ -23,6 +23,39 @@ pub struct Order {
     pub group: bool,
 }
 
+/// What the list of downloads can be sorted by, which are its columns.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Column {
+    Name,
+    Size,
+    Status,
+    Speed,
+    Left,
+    Added,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sort {
+    pub by: Column,
+    pub desc: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Sort { by: Column::Added, desc: true }
+    }
+}
+
+impl Sort {
+    /// Picking the current one again turns it around.
+    pub fn pick(&mut self, by: Column) {
+        self.desc = if self.by == by { !self.desc } else { matches!(by, Column::Size | Column::Speed | Column::Added) };
+        self.by = by;
+    }
+}
+
 impl Default for Order {
     fn default() -> Self {
         Order { by: SortBy::Added, desc: false, group: false }

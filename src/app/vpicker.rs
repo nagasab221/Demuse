@@ -119,6 +119,16 @@ impl VPicker {
         self.picks.len() == 1
     }
 
+    /// How large its dialog is.
+    pub fn size(&self) -> egui::Vec2 {
+        match self.picks.len() {
+            0 if self.left == 0 => vec2(520.0, 230.0),
+            0 => vec2(460.0, 138.0),
+            1 => vec2(620.0, 540.0),
+            n => vec2(680.0, (n as f32 * ROW + 330.0).min(580.0)),
+        }
+    }
+
     /// Returns true once, when all links have been looked at.
     fn poll(&mut self, vids: &Videos, eng: &Engine) -> bool {
         while let Ok((i, r)) = self.rx.try_recv() {
@@ -227,18 +237,6 @@ fn caption(ui: &mut Ui, text: &str) {
     ui.add_space(6.0);
 }
 
-/// A button that opens a menu, showing what's chosen.
-pub(super) fn drop_down(ui: &mut Ui, text: &str) -> egui::Response {
-    let p = w::pal(ui);
-    let g = ui.painter().layout_no_wrap(text.into(), theme::medium(12.5), Color32::PLACEHOLDER);
-    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 34.0, 28.0), Sense::click());
-    let t = w::hover_t(ui, &r, true);
-    ui.painter().rect_filled(rect, 8, mix(p.sunken, p.pill, t));
-    ui.painter().galley(pos2(rect.left() + 11.0, rect.center().y - g.size().y / 2.0), g, p.ink);
-    icons::paint(ui.painter(), pos2(rect.right() - 14.0, rect.center().y), Icon::Down, p.sub);
-    r
-}
-
 impl App {
     pub(super) fn pick_video(&mut self, ui: &mut Ui, p: &Palette) {
         let Some(mut pk) = self.vpicker.take() else { return };
@@ -315,8 +313,9 @@ impl App {
                 let named = |e: Entry| if e.name.to_lowercase().ends_with(".html") { e } else { Entry { name: format!("{}.html", e.name), ..e } };
                 let all: Vec<Entry> = pk.pages.drain(..).filter(|e| e.source.is_some()).map(named).collect();
                 let dest = self.eng.with_settings(|s| s.file_dest.clone());
+                self.wake(Side::Files);
                 self.files.add(&all, &dest, None);
-                self.go_to(Page::Downloads);
+                self.show_new();
                 return true;
             }
             if *t == Trouble::Missing && w::button(ui, "Copy command", Kind::Soft, true).clicked() {
@@ -331,7 +330,7 @@ impl App {
     fn pick_one(&mut self, ui: &mut Ui, p: &Palette, pk: &mut VPicker, menu: bool) -> bool {
         header(ui, p, "Download video", "");
         let i = pk.picks[0].item.clone();
-        let bottom = 92.0;
+        let bottom = 75.0;
         let tall = (ui.available_height() - bottom).max(80.0);
         egui::ScrollArea::vertical().id_salt("one-video").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show(ui, |ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 126.0), Sense::hover());
@@ -417,7 +416,7 @@ impl App {
             let title = |s: &Subs, flag: bool| if s.auto && flag { format!("{} (automatic)", s.name) } else { s.name.clone() };
             // Which are automatic isn't known for a whole playlist.
             let told = pk.single();
-            let r = drop_down(ui, &pk.subs.as_ref().map_or("None".into(), |s| title(s, told)));
+            let r = w::drop_down(ui, &pk.subs.as_ref().map_or("None".into(), |s| title(s, told)), 0.0);
             let mut chosen = None;
             let open = w::menu(&r, 230.0, true, |ui| {
                 if all.len() > 12 {
@@ -490,7 +489,7 @@ impl App {
         ui.add_space(6.0);
         w::hairline(ui);
         let audio = pk.quality.audio();
-        let tall = (ui.available_height() - 92.0 - 98.0).max(ROW);
+        let tall = (ui.available_height() - 75.0 - 98.0).max(ROW);
         egui::ScrollArea::vertical().id_salt("vpick").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show_rows(ui, ROW, shown.len(), |ui, range| {
             for i in &shown[range] {
                 self.pick_row(ui, p, &mut pk.picks[*i]);
@@ -605,17 +604,18 @@ impl App {
 
     fn add_videos(&mut self, pk: &VPicker, except: &[usize]) {
         let items: Vec<Item> = pk.picks.iter().enumerate().filter(|(i, k)| k.on && !except.contains(i)).map(|(_, k)| k.item.clone()).collect();
+        self.wake(Side::Videos);
         if self.vids.add(&items, &pk.wish()) == 0 && except.is_empty() {
             self.eng.notify("That's already on the list, in the same quality.".into());
         }
-        self.cards[Side::Videos as usize].show_all();
+        self.show_new();
     }
 
     pub(super) fn settle_videos(&mut self, ask: &Ask, yes: bool) {
         let Some(mut pk) = self.vpicker.take() else { return };
         if yes {
             ask.kins.iter().for_each(|(i, k)| self.vids.adopt(k.id, &pk.picks[*i].item));
-            self.cards[Side::Videos as usize].show_all();
+            self.show_new();
         }
         if ask.then {
             let except: Vec<usize> = if yes { ask.kins.iter().map(|k| k.0).collect() } else { vec![] };

@@ -2,7 +2,7 @@
 //! progress, and proxies that worked.
 
 use crate::mega::crypto::{b64, to_b64, FileKey};
-use crate::order::{Order, SortBy};
+use crate::order::{Order, Sort, SortBy};
 use crate::video::ytdlp::{Quality, Subs};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +43,11 @@ pub struct Settings {
     /// How the download list is ordered, and the list of a link's files.
     pub order: Order,
     pub pick_order: Order,
+    /// The order of the list of downloads.
+    pub sort: Sort,
+    /// How high the details below the list are, and whether they show.
+    pub pane: u32,
+    pub pane_open: bool,
     /// Where videos go, and how many download at a time.
     pub video_dest: PathBuf,
     pub max_videos: usize,
@@ -137,6 +142,9 @@ impl Default for Settings {
             start_hidden: true,
             order: Order::default(),
             pick_order: Order { by: SortBy::Name, desc: false, group: true },
+            sort: Sort::default(),
+            pane: 206,
+            pane_open: true,
             video_dest: home.join("Videos"),
             max_videos: 2,
             videos_paused: false,
@@ -263,6 +271,11 @@ pub struct Entry {
     /// It was an archive; `target` is the folder that came out of it.
     #[serde(default)]
     pub extracted: bool,
+    /// When it was added and when it finished, in Unix time; 0 if unknown.
+    #[serde(default)]
+    pub added: u64,
+    #[serde(default)]
+    pub finished: u64,
 }
 
 fn key_out<S: Serializer>(k: &FileKey, s: S) -> Result<S::Ok, S::Error> {
@@ -381,7 +394,7 @@ mod tests {
         let e = |id, share: Option<&str>, part: &str| Entry {
             id, op: 0, name: format!("{id}.bin"), size: 1, handle: id.to_string(), folder: share.map(String::from),
             key: FileKey::from_bytes(&[0; 32]).unwrap(), part: part.into(), target: "/x".into(), status: Status::Done,
-            error: None, done: 1, high: false, time: None, extracted: false,
+            error: None, done: 1, high: false, time: None, extracted: false, added: 0, finished: 0,
         };
         let mut l = [e(1, Some("s"), "/d/One/Sub/1.part"), e(2, None, "/d/2.part"), e(3, Some("s"), "/d/One/Sub/3.part"), e(4, Some("t"), "/old/Two/a/4.part"), e(5, Some("t"), "/old/Two/b/5.part"), e(6, None, "/d/6.part")];
         let mut ops = vec![];

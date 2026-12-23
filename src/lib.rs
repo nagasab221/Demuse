@@ -19,3 +19,8 @@ pub mod pace;
 pub mod unpack;
 pub mod video;
 pub mod web;
+
+/// The time in seconds since 1970, by this computer's clock.
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}

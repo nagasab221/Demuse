@@ -36,6 +36,15 @@ pub enum Icon {
     /// A box with a lid, for archives.
     Extract,
     Up,
+    Plus,
+    Trash,
+    Tools,
+    /// One kind into another.
+    Swap,
+    Cube,
+    /// Data coming in, and going out.
+    Receive,
+    Send,
 }
 
 /// Draws `icon` about 12 points wide around `c`.
@@ -56,9 +65,9 @@ pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
             p.add(Shape::convex_polygon([(-2.0, -3.1), (3.3, 0.0), (-2.0, 3.1)].map(|(x, y)| c + vec2(x, y) * k).to_vec(), color, Stroke::NONE));
         }
         Icon::Mega => {
-            let s = Stroke::new(1.7, color);
-            p.circle_stroke(c, 8.0, s);
-            p.add(Shape::line([(-3.6, 3.4), (-3.6, -3.0), (0.0, 0.8), (3.6, -3.0), (3.6, 3.4)].map(|(x, y)| c + vec2(x, y)).to_vec(), s));
+            let s = Stroke::new(1.7 * k, color);
+            p.circle_stroke(c, 8.0 * k, s);
+            p.add(Shape::line([(-3.6, 3.4), (-3.6, -3.0), (0.0, 0.8), (3.6, -3.0), (3.6, 3.4)].map(|(x, y)| c + vec2(x, y) * k).to_vec(), s));
         }
         Icon::Sound => {
             p.circle_filled(c + vec2(-2.6, 3.8), 2.4, color);
@@ -101,6 +110,38 @@ pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
             line(&[(-5.0, -2.0), (-5.0, 5.6), (5.0, 5.6), (5.0, -2.0)]);
             line(&[(-1.8, 1.0), (1.8, 1.0)]);
         }
+        Icon::Plus => {
+            line(&[(-4.5, 0.0), (4.5, 0.0)]);
+            line(&[(0.0, -4.5), (0.0, 4.5)]);
+        }
+        Icon::Trash => {
+            line(&[(-5.0, -3.4), (5.0, -3.4)]);
+            line(&[(-2.0, -3.4), (-2.0, -5.4), (2.0, -5.4), (2.0, -3.4)]);
+            line(&[(-3.9, -3.4), (-3.4, 5.4), (3.4, 5.4), (3.9, -3.4)]);
+        }
+        // Three knobs to turn, each to its own place.
+        Icon::Tools => {
+            for (y, x) in [(-4.0, 2.2), (0.0, -2.2), (4.0, 1.0)] {
+                line(&[(-5.6, y), (x - 1.7, y)]);
+                line(&[(x + 1.7, y), (5.6, y)]);
+                p.circle_stroke(c + vec2(x, y) * k, 1.7 * k, s);
+            }
+        }
+        Icon::Swap => {
+            line(&[(-5.5, -2.4), (5.0, -2.4), (2.4, -5.0)]);
+            line(&[(5.5, 2.4), (-5.0, 2.4), (-2.4, 5.0)]);
+        }
+        Icon::Cube => {
+            line(&[(0.0, -6.0), (5.2, -3.0), (5.2, 3.0), (0.0, 6.0), (-5.2, 3.0), (-5.2, -3.0), (0.0, -6.0)]);
+            line(&[(-5.2, -3.0), (0.0, 0.0), (5.2, -3.0)]);
+            line(&[(0.0, 0.0), (0.0, 6.0)]);
+        }
+        Icon::Receive | Icon::Send => {
+            let d = if icon == Icon::Send { -1.0 } else { 1.0 };
+            line(&[(0.0, -5.0 * d), (0.0, 2.0 * d)]);
+            line(&[(-3.0, -1.0 * d), (0.0, 2.0 * d), (3.0, -1.0 * d)]);
+            line(&[(-4.4, 5.0 * d), (4.4, 5.0 * d)]);
+        }
         Icon::Up => line(&[(-3.4, 1.8), (0.0, -1.6), (3.4, 1.8)]),
         Icon::Tick => line(&[(-4.0, 0.2), (-1.2, 3.0), (4.2, -3.2)]),
         Icon::Pause => {
@@ -136,9 +177,9 @@ pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
         Icon::Gear => {
             for i in 0..8 {
                 let d = vec2((i as f32 * TAU / 8.0).cos(), (i as f32 * TAU / 8.0).sin());
-                p.line_segment([c + d * 4.0, c + d * 7.4], Stroke::new(2.6, color));
+                p.line_segment([c + d * 4.6 * k, c + d * 7.6 * k], Stroke::new(2.2 * k, color));
             }
-            p.circle_stroke(c, 3.8, Stroke::new(2.6, color));
+            p.circle_stroke(c, 4.2 * k, Stroke::new(1.9 * k, color));
         }
         Icon::Download => {
             let s = Stroke::new(1.8, color);
@@ -194,7 +235,7 @@ pub fn toggle(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> Response {
     let p: Palette = w::pal(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
     let t = w::hover_t(ui, &resp, true);
-    ui.painter().rect_filled(rect, 6, p.track.gamma_multiply(t));
+    ui.painter().rect_filled(rect, 4, p.track.gamma_multiply(t));
     paint(ui.painter(), rect.center(), icon, if on { p.accent } else { p.sub.lerp_to_gamma(p.ink, t) });
     resp.on_hover_text(tip)
 }

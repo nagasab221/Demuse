@@ -240,6 +240,9 @@ pub struct Row {
     pub time: u64,
     /// It was an archive; `target` is the folder that came out of it.
     pub extracted: bool,
+    /// When it was added and when it finished, in Unix time; 0 if unknown.
+    pub added: u64,
+    pub finished: u64,
 }
 
 /// A download: the files added from one link.
@@ -535,6 +538,8 @@ impl Engine {
                     done: 0,
                     high: false,
                     extracted: false,
+                    added: crate::now(),
+                    finished: 0,
                     time: Some(f.time),
                 },
                 run: None,
@@ -902,6 +907,8 @@ impl Engine {
                 folder: i.e.part.parent().unwrap_or(Path::new("")).into(),
                 target: i.e.target.clone(),
                 extracted: i.e.extracted,
+                added: i.e.added,
+                finished: i.e.finished,
                 size: i.e.size,
                 done: match (&i.run, i.e.status) {
                     (Some(t), Status::Checking) => t.checked.load(Ordering::Relaxed),
@@ -1181,6 +1188,7 @@ impl Engine {
                 it.e.status = Status::Done;
                 it.e.done = e.size;
                 it.e.target = target;
+                it.e.finished = crate::now();
             }
             Err(m) => {
                 it.e.status = Status::Failed;

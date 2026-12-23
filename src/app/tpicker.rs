@@ -98,6 +98,16 @@ impl TPicker {
         t
     }
 
+    /// How large its dialog is.
+    pub fn size(&self) -> egui::Vec2 {
+        match &self.now {
+            _ if self.same.is_some() => vec2(480.0, 250.0),
+            Now::Failed(_) => vec2(480.0, 250.0),
+            Now::Ready(_, i) => vec2(640.0, (i.files.len() as f32 * 24.0 + 260.0).clamp(320.0, 560.0)),
+            _ => vec2(560.0, 330.0),
+        }
+    }
+
     /// Everything that isn't settled yet, for starting over with more.
     pub fn rest(&self) -> Vec<Src> {
         std::iter::once(&self.src).chain(&self.queue).cloned().collect()
@@ -243,10 +253,14 @@ impl App {
                 }
                 pk.next()
             }
-            Some(Choice::Download { later, all }) => loop {
+            Some(Choice::Download { later, all }) => {
+                if !later {
+                    self.wake(Side::Torrents);
+                }
+                loop {
                 match pk.add(later) {
                     Ok(id) => {
-                        self.cards[Side::Torrents as usize].show_all();
+                        self.show_new();
                         if pk.play {
                             if let Err(e) = self.torrents.play(id, None) {
                                 self.eng.notify(e);
@@ -274,7 +288,8 @@ impl App {
                 if matches!(pk.now, Now::Reading(..) | Now::Failed(_)) || pk.same.is_some() {
                     break true;
                 }
-            },
+                }
+            }
         };
         if on {
             self.tpicker = Some(pk);
@@ -299,7 +314,7 @@ impl App {
     }
 
     fn new_torrent(&mut self, ui: &mut Ui, p: &Palette, pk: &mut TPicker, busy: bool) -> Option<Choice> {
-        let bottom = 116.0;
+        let bottom = 98.0;
         let mut size = None;
         let mut film = false;
         let mut any = true;

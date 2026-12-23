@@ -1,27 +1,23 @@
-//! The pages for downloads and videos: what's running, waiting and finished.
-//! Both lists look and work the same.
+//! Downloads as the list sees them. Files, videos, MEGA and torrents all
+//! become a [`Card`], and what belongs together becomes one [`Line`].
 
-use super::list::{backdrop, buttons, figure, open_path, progress, slide, tile, under, write, NAME};
-use super::thumbs::Key;
-use super::vpicker::stamp;
+use super::list::{open_path, thousands};
 use super::*;
+use crate::order::{natural, Column, Sort};
 use crate::torrent;
 use crate::unpack::{self, List, Progress, State};
 use crate::web;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
-const HEAD: f32 = 34.0;
-const PIC: egui::Vec2 = vec2(80.0, 45.0);
-
-/// One download, whichever list it's on.
+/// One download, wherever it's from; of a MEGA folder it's one of its files.
 #[derive(Default)]
 pub struct Card {
+    pub side: Side,
     pub id: u64,
+    /// Empty for what MEGA has, whose links lead to whole folders.
     pub url: String,
     pub name: String,
-    /// What it is and where it's from.
-    pub about: String,
     pub status: Option<Status>,
     pub error: Option<String>,
     pub note: Option<String>,
@@ -34,12 +30,17 @@ pub struct Card {
     pub stale: bool,
     pub high: bool,
     pub set: Option<(u64, String)>,
+    /// Where it's downloaded to.
     pub dest: PathBuf,
     pub target: Option<PathBuf>,
-    pub secs: Option<u64>,
-    pub thumb: Option<String>,
-    pub audio: bool,
-    /// What's special about a torrent.
+    pub added: u64,
+    pub finished: u64,
+    /// When a file on MEGA was last changed, 0 if unknown.
+    pub time: u64,
+    pub conns: usize,
+    /// What's special about a video.
+    pub video: Option<Box<video::Job>>,
+    /// And about a torrent.
     pub torrent: Option<Box<torrent::Row>>,
     /// It's an archive that can be extracted, or already was.
     pub packed: bool,
@@ -48,12 +49,25 @@ pub struct Card {
 }
 
 impl Card {
-    /// What extracting it takes; a question if it needs a password.
-    fn can_extract(&self) -> bool {
-        self.packed && !self.extracted && self.is(Status::Done) && !matches!(self.unpack, Some(State::Waiting | State::Running(_)))
+    pub fn is(&self, s: Status) -> bool {
+        self.status == Some(s)
     }
 
-    fn extracting(&self) -> Option<Progress> {
+    /// Still to come.
+    pub fn open(&self) -> bool {
+        !self.is(Status::Done) && !self.is(Status::Failed)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.is(Status::Active) || self.is(Status::Checking) || self.extracting().is_some()
+    }
+
+    /// What extracting it takes; a question if it needs a password.
+    pub fn can_extract(&self) -> bool {
+        self.packed && !self.extracted && self.is(Status::Done) && self.extracting().is_none()
+    }
+
+    pub fn extracting(&self) -> Option<Progress> {
         match self.unpack {
             Some(State::Running(p)) => Some(p),
             Some(State::Waiting) => Some(Progress::default()),
@@ -61,7 +75,7 @@ impl Card {
         }
     }
 
-    fn shares(&self) -> bool {
+    pub fn shares(&self) -> bool {
         self.torrent.as_ref().is_some_and(|t| t.j.sharing)
     }
 
@@ -71,91 +85,118 @@ impl Card {
         match s {
             Some(State::Password) => self.note = Some("Needs a password to be extracted".into()),
             Some(State::Failed(e)) => self.note = Some(e.clone()),
-            _ if self.extracted && self.note.is_none() => {
-                let to = self.target.as_ref().and_then(|t| t.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.about = format!("Extracted to {to}");
-            }
             _ => {}
         }
         self
     }
 
-    fn is(&self, s: Status) -> bool {
-        self.status == Some(s)
+    fn list(&self) -> List {
+        match self.side {
+            Side::Torrents => List::Torrents,
+            Side::Mega => List::Mega,
+            _ => List::Files,
+        }
     }
 
-    /// Still to come.
-    fn open(&self) -> bool {
-        !self.is(Status::Done) && !self.is(Status::Failed)
+    pub fn icon(&self) -> Icon {
+        match self.side {
+            _ if self.extracted => Icon::Folder,
+            Side::Torrents => Icon::Magnet,
+            Side::Videos if self.video.as_ref().is_some_and(|v| v.quality.audio()) => Icon::Sound,
+            Side::Videos => Icon::Video,
+            _ if self.packed => Icon::Extract,
+            Side::Mega => Icon::Mega,
+            Side::Files => icon_for(&self.name),
+        }
+    }
+
+    /// The folder it's in, as far as it's known.
+    fn place(&self) -> &Path {
+        match &self.target {
+            Some(t) if self.extracted => t,
+            Some(t) if self.is(Status::Done) => t.parent().unwrap_or(t),
+            _ => &self.dest,
+        }
     }
 }
 
+/// Everything of one kind.
 pub struct Cards {
-    side: Side,
-    rows: Vec<Card>,
-    speed: f64,
+    pub side: Side,
+    pub rows: Vec<Card>,
+    pub speed: f64,
     /// The speed to count on.
-    average: f64,
-    history: Vec<f32>,
-    left: u64,
-    paused: bool,
-    up: Option<f64>,
+    pub average: f64,
+    pub history: Vec<f32>,
+    pub paused: bool,
+    pub up: f64,
 }
+
+type Busy = HashMap<(List, u64), State>;
 
 impl Cards {
     pub fn videos(v: video::View, paused: bool, telling: usize) -> Cards {
         Cards {
-            side: Side::Videos, speed: v.speed, average: average(&lately(&v.history, telling)), left: v.left(), paused, up: None, history: v.history,
+            side: Side::Videos, speed: v.speed, average: average(&lately(&v.history, telling)), paused, up: 0.0, history: v.history,
             rows: v.rows.into_iter().map(|r| {
                 let j = r.j;
-                let done = j.status == Status::Done;
-                let quality = j.kind();
                 Card {
-                    about: [quality.as_str(), &j.site, &j.by, j.info.as_deref().filter(|_| done).unwrap_or("")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
-                    id: j.id, url: j.url, name: j.title, status: Some(j.status), error: j.error, note: j.note, size: j.size, done: j.done, speed: r.speed, again: r.again,
-                    task: r.synced.map(|n| ("Fixing the sync", n)), stale: false, high: j.high, set: j.set, dest: j.dest, target: j.target, secs: j.secs, thumb: j.thumb, audio: j.quality.audio(), ..Default::default()
+                    side: Side::Videos, id: j.id, url: j.url.clone(), name: j.title.clone(), status: Some(j.status), error: j.error.clone(), note: j.note.clone(), size: j.size, done: j.done, speed: r.speed, again: r.again,
+                    task: r.synced.map(|n| ("Fixing the sync", n)), high: j.high, set: j.set.clone(), dest: j.dest.clone(), target: j.target.clone(), added: j.added, finished: j.finished, video: Some(Box::new(j)), ..Default::default()
                 }
             }).collect(),
         }
     }
 
-    pub fn torrents(v: torrent::View, paused: bool, telling: usize, busy: &HashMap<(List, u64), State>) -> Cards {
-        let left = |r: &torrent::Row| if matches!(r.j.status.0, Status::Queued | Status::Active) { r.j.size.saturating_sub(r.j.done) } else { 0 };
+    pub fn torrents(v: torrent::View, paused: bool, telling: usize, busy: &Busy) -> Cards {
         Cards {
-            side: Side::Torrents, speed: v.speed, average: average(&lately(&v.history, telling)), left: v.rows.iter().map(left).sum(), paused, up: Some(v.up), history: v.history,
+            side: Side::Torrents, speed: v.speed, average: average(&lately(&v.history, telling)), paused, up: v.up, history: v.history,
             rows: v.rows.into_iter().map(|r| {
                 let j = &r.j;
                 Card {
-                    about: torrents::about(&r), id: j.id, url: j.magnet.clone(), name: j.name.clone(), status: Some(j.status.0), error: j.error.clone(), note: j.note.clone(), size: j.size, done: j.done, speed: r.speed, again: r.again,
-                    task: r.task, high: j.high, dest: j.dest.clone(), target: j.extracted.clone(), packed: r.packed, extracted: j.extracted.is_some(), torrent: Some(Box::new(r.clone())), ..Default::default()
+                    side: Side::Torrents, id: j.id, url: j.magnet.clone(), name: j.name.clone(), status: Some(j.status.0), error: j.error.clone(), note: j.note.clone(), size: j.size, done: j.done, speed: r.speed, again: r.again,
+                    task: r.task, high: j.high, dest: j.dest.clone(), target: j.extracted.clone(), packed: r.packed, extracted: j.extracted.is_some(), added: j.added, finished: j.finished, torrent: Some(Box::new(r.clone())), ..Default::default()
                 }.unpacking(busy.get(&(List::Torrents, r.j.id)))
             }).collect(),
         }
     }
 
-    pub fn files(v: web::View, paused: bool, telling: usize, busy: &HashMap<(List, u64), State>) -> Cards {
-        let left = |r: &web::Row| if matches!(r.j.status, Status::Queued | Status::Active) { r.j.size.saturating_sub(r.j.done) } else { 0 };
+    pub fn files(v: web::View, paused: bool, telling: usize, busy: &Busy) -> Cards {
         Cards {
-            side: Side::Files, speed: v.speed, average: average(&lately(&v.history, telling)), left: v.rows.iter().map(left).sum(), paused, up: None, history: v.history,
+            side: Side::Files, speed: v.speed, average: average(&lately(&v.history, telling)), paused, up: 0.0, history: v.history,
             rows: v.rows.into_iter().map(|r| {
-                let site = r.j.site();
                 let j = r.j;
                 let (packed, id) = (unpack::is_archive(&j.name), j.id);
                 Card {
-                    about: format!("{} · {site}", kind_of(&j.name)),
-                    id: j.id, url: j.url, name: j.name, status: Some(j.status), error: j.error, note: j.note, size: j.size, done: j.done, speed: r.speed, again: r.again,
-                    task: r.passing.map(|n| ("Catching up", n)), stale: j.stale, high: j.high, set: j.set, dest: j.dest, target: j.target, extracted: j.extracted, packed, ..Default::default()
+                    side: Side::Files, id: j.id, url: j.url, name: j.name, status: Some(j.status), error: j.error, note: j.note, size: j.size, done: j.done, speed: r.speed, again: r.again,
+                    task: r.passing.map(|n| ("Catching up", n)), stale: j.stale, high: j.high, set: j.set, dest: j.dest, target: j.target, extracted: j.extracted, packed, added: j.added, finished: j.finished, ..Default::default()
                 }.unpacking(busy.get(&(List::Files, id)))
             }).collect(),
         }
     }
 
-    pub fn active(&self) -> bool {
-        self.rows.iter().any(|r| r.is(Status::Active) || r.is(Status::Checking))
-    }
-
-    pub fn speed(&self) -> f64 {
-        self.speed
+    /// Takes the files out of `v`.
+    pub fn mega(v: &mut View, average: f64, busy: &Busy) -> Cards {
+        // A link to one file has no folder around it.
+        let titles: HashMap<u64, &OpRow> = v.ops.iter().map(|o| (o.id, o)).collect();
+        // A file with high priority is taking the connections.
+        let yielding = v.rows.iter().any(|r| r.high && r.status == Status::Active && r.conns > 0);
+        let place: HashMap<u64, usize> = v.ops.iter().enumerate().map(|(n, o)| (o.id, n)).collect();
+        let mut rows = std::mem::take(&mut v.rows);
+        rows.sort_by_key(|r| place.get(&r.op).copied());
+        Cards {
+            side: Side::Mega, speed: v.speed, average, paused: v.settings.paused, up: 0.0, history: v.history.clone(),
+            rows: rows.into_iter().map(|r| {
+                let set = titles.get(&r.op).filter(|o| o.files > 1 || o.title != r.name).map(|o| (o.id, o.title.clone()));
+                let id = r.id;
+                let idle = r.status == Status::Active && r.conns == 0 && yielding && !r.high;
+                Card {
+                    side: Side::Mega, id, packed: unpack::is_archive(&r.name), name: r.name, status: Some(if idle { Status::Queued } else { r.status }), error: r.error, size: r.size, done: r.done, speed: r.speed, high: r.high, set,
+                    task: (r.status == Status::Checking && r.size > 0).then(|| ("Checking", (r.done * 100 / r.size) as u32)),
+                    dest: r.folder, target: Some(r.target), extracted: r.extracted, time: r.time, conns: r.conns, added: r.added, finished: r.finished, ..Default::default()
+                }.unpacking(busy.get(&(List::Mega, id)))
+            }).collect(),
+        }
     }
 
     pub fn coming(&self) -> bool {
@@ -164,6 +205,21 @@ impl Cards {
 
     pub fn failed(&self) -> usize {
         self.rows.iter().filter(|r| r.is(Status::Failed)).count()
+    }
+
+    /// A download's share of the speed above, so the two never disagree.
+    pub fn speed_of(&self, rows: &[&Card]) -> f64 {
+        self.part_of(rows, self.speed)
+    }
+
+    /// The same of the speed to count on.
+    pub fn average_of(&self, rows: &[&Card]) -> f64 {
+        self.part_of(rows, self.average)
+    }
+
+    fn part_of(&self, rows: &[&Card], whole: f64) -> f64 {
+        let all: f64 = self.rows.iter().map(|r| r.speed).sum();
+        if all > 0.0 { whole * rows.iter().map(|r| r.speed).sum::<f64>() / all } else { 0.0 }
     }
 }
 
@@ -175,10 +231,304 @@ fn lately(history: &[f32], telling: usize) -> Vec<f32> {
 
 /// "ZIP file", from its name.
 pub(super) fn kind_of(name: &str) -> String {
-    std::path::Path::new(name).extension().filter(|e| e.len() <= 5).map_or("File".into(), |e| format!("{} file", e.to_string_lossy().to_uppercase()))
+    Path::new(name).extension().filter(|e| e.len() <= 5).map_or("File".into(), |e| format!("{} file", e.to_string_lossy().to_uppercase()))
 }
 
-/// What both kinds of downloads can be told.
+fn icon_for(name: &str) -> Icon {
+    let e = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase());
+    match e.as_str() {
+        "mp4" | "mkv" | "webm" | "avi" | "mov" => Icon::Video,
+        "mp3" | "flac" | "m4a" | "ogg" | "opus" | "wav" => Icon::Sound,
+        _ => Icon::File,
+    }
+}
+
+// ── Lines ────────────────────────────────────────────────────────────────────
+
+/// What a line is about: one download, or several that came together.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Key {
+    One(Side, u64),
+    Set(Side, u64),
+}
+
+pub struct Line<'a> {
+    pub key: Key,
+    pub name: &'a str,
+    pub rows: Vec<&'a Card>,
+}
+
+/// The tabs at the top.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    Active,
+    Waiting,
+    Done,
+    Failed,
+}
+
+impl Line<'_> {
+    pub fn side(&self) -> Side {
+        self.rows[0].side
+    }
+
+    pub fn has(&self, s: Status) -> bool {
+        self.rows.iter().any(|r| r.is(s))
+    }
+
+    pub fn busy(&self) -> bool {
+        self.rows.iter().any(|r| r.busy())
+    }
+
+    pub fn finished(&self) -> bool {
+        self.rows.iter().all(|r| r.is(Status::Done))
+    }
+
+    pub fn is_in(&self, f: Filter) -> bool {
+        match f {
+            Filter::All => true,
+            Filter::Active => self.busy(),
+            Filter::Waiting => !self.busy() && self.rows.iter().any(|r| r.open()),
+            Filter::Done => self.finished() && !self.busy(),
+            Filter::Failed => self.has(Status::Failed),
+        }
+    }
+
+    pub fn added(&self) -> u64 {
+        self.rows.iter().map(|r| r.added).max().unwrap_or(0)
+    }
+
+    /// The size, once it's known of all.
+    pub fn size(&self) -> Option<u64> {
+        self.rows.iter().map(|r| (r.size > 0).then_some(r.size)).sum()
+    }
+}
+
+/// How far these are. Counted by files if not all of their sizes are known.
+pub fn part(rows: &[&Card]) -> f64 {
+    let done = |r: &&Card| if r.is(Status::Done) { r.size } else { r.done.min(r.size) };
+    if rows.iter().all(|r| r.size > 0) {
+        rows.iter().map(done).sum::<u64>() as f64 / rows.iter().map(|r| r.size).sum::<u64>() as f64
+    } else {
+        rows.iter().map(|r| if r.is(Status::Done) { 1.0 } else { r.done as f64 / r.size.max(r.done).max(1) as f64 }).sum::<f64>() / rows.len().max(1) as f64
+    }
+}
+
+/// Everything as lines, what came together in one.
+pub fn lines(all: &[Cards; 4]) -> Vec<Line<'_>> {
+    let mut out: Vec<Line> = vec![];
+    for c in all {
+        let mut at: HashMap<u64, usize> = HashMap::new();
+        for r in &c.rows {
+            match &r.set {
+                Some((id, name)) => {
+                    let i = *at.entry(*id).or_insert_with(|| {
+                        out.push(Line { key: Key::Set(c.side, *id), name, rows: vec![] });
+                        out.len() - 1
+                    });
+                    out[i].rows.push(r);
+                }
+                None => out.push(Line { key: Key::One(c.side, r.id), name: &r.name, rows: vec![r] }),
+            }
+        }
+    }
+    // One left of several is just itself.
+    for l in out.iter_mut().filter(|l| l.rows.len() == 1 && l.side() != Side::Mega) {
+        (l.key, l.name) = (Key::One(l.side(), l.rows[0].id), &l.rows[0].name);
+    }
+    out
+}
+
+pub fn sort(lines: &mut [Line], all: &[Cards; 4], by: Sort) {
+    let newest = |l: &Line| (l.added(), l.rows.iter().map(|r| r.id).max());
+    let speed = |l: &Line| all[l.side() as usize].speed_of(&l.rows);
+    let left = |l: &Line| {
+        let s = all[l.side() as usize].average_of(&l.rows);
+        let n: u64 = l.rows.iter().filter(|r| r.open()).map(|r| r.size.saturating_sub(r.done)).sum();
+        if s > 2048.0 { (n as f64 / s) as u64 } else { u64::MAX }
+    };
+    let rank = |l: &Line| [Filter::Active, Filter::Waiting, Filter::Failed].iter().position(|f| l.is_in(*f)).unwrap_or(3);
+    macro_rules! by {
+        ($f:expr) => {{
+            let mut k: Vec<_> = lines.iter().map($f).enumerate().map(|(i, k)| (k, i)).collect();
+            k.sort_by(|a, b| { let o = a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal); if by.desc { o.reverse() } else { o } });
+            k.into_iter().map(|k| k.1).collect::<Vec<usize>>()
+        }};
+    }
+    lines.sort_by_key(|l| std::cmp::Reverse(newest(l)));
+    let order = match by.by {
+        Column::Name => {
+            lines.sort_by(|a, b| { let o = natural(a.name, b.name); if by.desc { o.reverse() } else { o } });
+            return;
+        }
+        Column::Added => {
+            if !by.desc {
+                lines.reverse();
+            }
+            return;
+        }
+        Column::Size => by!(|l: &Line| l.rows.iter().map(|r| r.size).sum::<u64>()),
+        Column::Status => by!(rank),
+        Column::Speed => by!(speed),
+        Column::Left => by!(left),
+    };
+    let mut place = vec![0; order.len()];
+    order.iter().enumerate().for_each(|(n, i)| place[*i] = n);
+    let mut n = 0;
+    lines.sort_by_cached_key(|_| { n += 1; place[n - 1] });
+}
+
+// ── What a line says ─────────────────────────────────────────────────────────
+
+/// What the column for the state shows.
+pub enum Stat {
+    Bar(f64, Color32),
+    Word(String, Color32),
+}
+
+/// A line's words, for the list as well as for a folder's files.
+pub struct Look {
+    pub icon: Icon,
+    pub name: String,
+    pub high: bool,
+    /// Said beside the name.
+    pub note: Option<(String, Color32)>,
+    pub size: String,
+    pub stat: Stat,
+    pub speed: (String, Color32),
+    pub left: String,
+    pub extract: bool,
+    pub added: String,
+}
+
+/// `all` is everything of the same kind.
+pub fn look(p: &Palette, all: &Cards, name: &str, rows: &[&Card]) -> Look {
+    let r = rows[0];
+    let one = rows.len() == 1;
+    let n = rows.len();
+    let count = |f: &dyn Fn(&Card) -> bool| rows.iter().filter(|r| f(r)).count();
+    let (done, failed, open) = (count(&|r| r.is(Status::Done)), count(&|r| r.is(Status::Failed)), count(&|r| r.open()));
+    let part = part(rows);
+    let mut l = Look {
+        icon: if one { r.icon() } else if r.side == Side::Mega { Icon::Mega } else if r.side == Side::Videos { Icon::Video } else { Icon::Folder },
+        name: name.into(),
+        high: open > 0 && rows.iter().filter(|r| r.open()).all(|r| r.high),
+        note: None,
+        size: if rows.iter().all(|r| r.size > 0) { fmt::size(rows.iter().map(|r| r.size).sum()) } else { String::new() },
+        stat: Stat::Word(String::new(), p.sub),
+        speed: (String::new(), p.sub),
+        left: String::new(),
+        extract: rows.iter().any(|r| r.can_extract()),
+        added: fmt::day(rows.iter().map(|r| r.added).max().unwrap_or(0)),
+    };
+    // The one that's being extracted has the word, however many there are.
+    if let Some((r, x)) = rows.iter().filter_map(|r| Some((r, r.extracting()?))).max_by_key(|x| x.1.size) {
+        l.extract = false;
+        l.note = Some((if one { extracting_line(x) } else { format!("{}, {}", extracting_line(x), r.name) }, p.sub));
+        l.stat = if x.size == 0 { Stat::Word("Waiting".into(), p.sub) } else { Stat::Bar(x.done as f64 / x.size as f64, p.accent) };
+        if x.size > 0 && x.done > 0 && x.done < x.size {
+            l.speed = if x.still { ("Disk is busy".into(), p.sub) } else { (fmt::speed(x.speed), p.ink) };
+            l.left = x.left.map(|s| fmt::time(s.max(1))).unwrap_or_default();
+        }
+        return l;
+    }
+    let far = if n == 1 { None } else if done == 0 || done == n { Some(format!("{} {}", thousands(n), things(r.side))) } else { Some(format!("{} of {} {}", thousands(done), thousands(n), things(r.side))) };
+    if open == 0 {
+        if failed == 0 {
+            let up: f64 = rows.iter().filter_map(|r| r.torrent.as_ref()).map(|t| t.up).sum();
+            let shares = rows.iter().any(|r| r.shares()) && !all.paused;
+            l.stat = if shares { Stat::Word("Sharing".into(), p.ok) } else { Stat::Word(if rows.iter().all(|r| r.extracted) { "Extracted" } else { "Done" }.into(), p.sub) };
+            if shares && up > 512.0 {
+                l.speed = (format!("{} up", fmt::speed(up)), p.sub);
+            }
+            l.note = match rows.iter().find_map(|r| r.note.clone()) {
+                Some(s) => Some((s, p.warn)),
+                None => far.map(|f| (f, p.sub)),
+            };
+        } else {
+            l.stat = Stat::Word("Failed".into(), p.danger);
+            l.note = if one { r.error.clone().map(|e| (e, p.danger)) } else { Some((format!("{} of {} {} failed", thousands(failed), thousands(n), things(r.side)), p.danger)) };
+        }
+        return l;
+    }
+    let speed = all.speed_of(rows);
+    let average = all.average_of(rows);
+    let busy = rows.iter().any(|r| r.busy());
+    if part > 0.0 || rows.iter().any(|r| r.done > 0) {
+        l.stat = Stat::Bar(part, if busy { p.accent } else { p.sub });
+    }
+    l.note = far.map(|f| (if failed > 0 { format!("{f}, {} failed", thousands(failed)) } else { f }, p.sub));
+    let word = if busy {
+        if speed > 512.0 {
+            l.speed = (fmt::speed(speed), p.ink);
+            let left: u64 = rows.iter().filter(|r| r.open()).map(|r| r.size.saturating_sub(r.done)).sum();
+            if average > 2048.0 && left > 0 && !all.paused {
+                l.left = fmt::time((left as f64 / average) as u64);
+            }
+            None
+        } else if let (true, Some((t, x))) = (one, r.task) {
+            l.stat = Stat::Bar(x as f64 / 100.0, p.accent);
+            l.note = Some((t.into(), p.sub));
+            None
+        } else if rows.iter().all(|r| !r.is(Status::Active)) {
+            Some(if r.side == Side::Videos { "Finishing" } else { "Checking" }.to_string())
+        } else if r.torrent.is_some() {
+            // Too long for a column.
+            let s = torrents::doing(r.torrent.as_deref());
+            if s.len() > 16 {
+                l.note = Some((s.into(), p.sub));
+                Some("Starting".into())
+            } else {
+                Some(s.into())
+            }
+        } else if r.done > 0 || r.conns > 0 {
+            Some("Connecting".into())
+        } else {
+            Some("Starting".into())
+        }
+    } else {
+        if let Some(e) = r.error.as_ref().filter(|_| one) {
+            l.note = Some((e.clone(), p.warn));
+        }
+        Some(match r.again.filter(|_| one && r.is(Status::Queued) && !all.paused) {
+            Some(s) => format!("Again in {}", fmt::time(s)),
+            None if all.paused || rows.iter().filter(|r| r.open()).all(|r| r.is(Status::Paused)) => "Paused".into(),
+            None => "Waiting".into(),
+        })
+    };
+    if let Some(w) = word {
+        if let Stat::Word(s, _) = &mut l.stat { *s = w } else { l.speed.0 = w }
+    }
+    l
+}
+
+/// What a kind of download is called when there are several.
+pub(super) fn things(side: Side) -> &'static str {
+    match side {
+        Side::Videos => "videos",
+        Side::Torrents => "torrents",
+        _ => "files",
+    }
+}
+
+/// What's said beside the name of an archive meanwhile.
+pub(super) fn extracting_line(x: Progress) -> String {
+    let n = |n: u64| thousands(n as usize);
+    match x.files {
+        _ if x.size == 0 => "Waiting to be extracted".into(),
+        _ if x.done >= x.size => "Finishing".into(),
+        _ if x.at.1 > 1 => format!("Extracting {} of {}", x.at.0, x.at.1),
+        (a, b) if b > 1 => format!("Extracting, {} of {} files", n(a), n(b)),
+        (a, _) if a > 1 => format!("Extracting, {} files", n(a)),
+        _ => "Extracting".into(),
+    }
+}
+
+// ── What can be done ─────────────────────────────────────────────────────────
+
+/// What every kind of download can be told.
 pub trait Keeper {
     fn pause(&self, ids: &[u64]);
     fn resume(&self, ids: &[u64]);
@@ -202,57 +552,20 @@ macro_rules! keeper {
         fn clear_done(&self) { <$t>::clear_done(self) }
     })*};
 }
-keeper!(Videos, web::Files, torrent::Torrents);
+keeper!(Videos, web::Files, torrent::Torrents, Engine);
 
-/// What a page keeps between frames.
-#[derive(Default)]
-pub struct CardList {
-    filter: Filter,
-    selected: HashSet<u64>,
-    anchor: Option<u64>,
-    /// Folders and playlists opened or closed by hand; the others are open
-    /// until finished.
-    opened: HashMap<u64, bool>,
-    search: Option<String>,
-    menu: Option<egui::Pos2>,
-    blank_menu: Option<egui::Pos2>,
-}
-
-impl CardList {
-    /// Shows what was just added.
-    pub fn show_all(&mut self) {
-        self.filter = Filter::All;
-    }
-
-    pub fn unselect(&mut self) {
-        self.selected.clear();
-    }
-}
-
-/// A playlist's videos together, or a folder's files.
-struct Set<'a> {
-    id: u64,
-    name: &'a str,
-    rows: Vec<&'a Card>,
-}
-
-enum Line<'a> {
-    Set(usize),
-    Card(&'a Card, bool),
-}
-
-#[derive(Clone, Copy)]
-enum Do {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Do {
     Open,
     Folder,
     Pause,
     Resume,
-    Retry,
     Restart,
     High(bool),
     Next,
     Relink,
     CopyLink,
+    CopyName,
     Remove,
     Extract,
     StopExtracting,
@@ -270,353 +583,103 @@ enum Do {
     Delete,
 }
 
-enum Hit {
-    Click(u64),
-    Menu(Vec<u64>, egui::Pos2),
-    Show(u64, bool),
-}
-
-/// Unfinished ones first, in the order they'll run; then failed ones, then
-/// finished ones, the latest first.
-fn place(r: &Card, n: usize) -> (u8, i64) {
-    match r.status {
-        Some(Status::Failed) => (1, -(r.id as i64)),
-        Some(Status::Done) => (2, -(r.id as i64)),
-        _ => (0, n as i64),
-    }
-}
-
-/// Everything in order, a playlist where the first of its videos belongs.
-fn arrange(v: &Cards) -> Vec<(Option<(u64, &str)>, Vec<&Card>)> {
-    let mut at: HashMap<u64, usize> = HashMap::new();
-    let mut out: Vec<((u8, i64), Option<(u64, &str)>, Vec<&Card>)> = vec![];
-    for (n, r) in v.rows.iter().enumerate() {
-        let key = place(r, n);
-        match &r.set {
-            Some((id, name)) => {
-                let i = *at.entry(*id).or_insert_with(|| {
-                    out.push((key, Some((*id, name)), vec![]));
-                    out.len() - 1
-                });
-                out[i].0 = out[i].0.min(key);
-                out[i].2.push(r);
-            }
-            None => out.push((key, None, vec![r])),
-        }
-    }
-    out.sort_by_key(|o| o.0);
-    out.into_iter().map(|o| (o.1, o.2)).collect()
+/// The ids of each kind among these.
+fn apart(rows: &[&Card]) -> Vec<(Side, Vec<u64>)> {
+    Side::ALL.into_iter().map(|s| (s, rows.iter().filter(|r| r.side == s).map(|r| r.id).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).collect()
 }
 
 impl App {
-    pub(super) fn cards(&mut self, ui: &mut Ui, p: &Palette, v: &View, vv: &Cards) {
-        let video = vv.side == Side::Videos;
-        let torrent = vv.side == Side::Torrents;
-        let [name, hint, none, how] = match vv.side {
-            Side::Videos => ["Videos", "Paste a video link: YouTube, Twitch, Kick, Instagram and many more", "No videos yet", "Copy a video's link, then press Ctrl+V anywhere in this window"],
-            Side::Torrents => ["Torrents", "Paste a magnet link, or a link to a torrent file", "No torrents yet", "Copy a magnet link, then press Ctrl+V anywhere in this window"],
-            _ => ["Downloads", "Paste any link: a file, a torrent, Google Drive, a video or MEGA", "No downloads yet", "Copy a link, then press Ctrl+V anywhere in this window"],
-        };
-        header(ui, p, name, "");
-        if torrent { self.torrent_box(ui, hint) } else { self.link_box(ui, hint) }
-        if video {
-            // Pictures of pages that are closed, and of videos that are gone.
-            self.thumbs.keep(|k| matches!(k, Key::Job(id) if vv.rows.iter().any(|r| r.id == *id)));
-            let missing = self.missing_tools();
-            if !missing.is_empty() {
-                self.install_hint(ui, p, &missing);
-            }
-        }
-        if vv.rows.is_empty() {
-            let rect = ui.available_rect_before_wrap();
-            let c = rect.center() - vec2(0.0, 16.0);
-            icons::paint_large(ui.painter(), c - vec2(0.0, 34.0), if video { Icon::Video } else if torrent { Icon::Magnet } else { Icon::Download }, 2.4, p.faint);
-            ui.painter().text(c + vec2(0.0, 4.0), Align2::CENTER_CENTER, none, theme::medium(14.0), p.ink);
-            ui.painter().text(c + vec2(0.0, 26.0), Align2::CENTER_CENTER, how, theme::sans(12.5), p.sub);
-            self.blank_cards(ui, vv, rect, &[]);
-            return;
-        }
-        self.figures(ui, p, &Figures { speed: vv.speed, average: vv.average, history: &vv.history, left: if vv.paused { 0 } else { vv.left }, up: vv.up });
-
-        let side = vv.side;
-        let find = self.cl(side).search.as_deref().unwrap_or("").trim().to_lowercase();
-        let filter = self.cl(side).filter;
-        let shows = |r: &&Card| r.status.is_some_and(|s| filter.shows(s)) && (find.is_empty() || [&r.name, &r.about].iter().any(|t| t.to_lowercase().contains(&find)) || r.set.as_ref().is_some_and(|s| s.1.to_lowercase().contains(&find)));
-        let mut sets: Vec<Set> = vec![];
-        let mut lines: Vec<Line> = vec![];
-        for (set, rows) in arrange(vv) {
-            let Some((id, name)) = set.filter(|_| rows.len() > 1) else {
-                lines.extend(rows.into_iter().filter(shows).map(|r| Line::Card(r, false)));
-                continue;
-            };
-            let shown: Vec<&Card> = rows.iter().copied().filter(|r| shows(&r)).collect();
-            if shown.is_empty() {
-                continue;
-            }
-            lines.push(Line::Set(sets.len()));
-            sets.push(Set { id, name, rows });
-            let set = sets.last().expect("just added");
-            if !find.is_empty() || self.set_open(side, set) {
-                lines.extend(shown.into_iter().map(|r| Line::Card(r, true)));
-            }
-        }
-        let shown: Vec<&Card> = lines.iter().filter_map(|l| if let Line::Card(r, _) = l { Some(*r) } else { None }).collect();
-        // Nothing is selected out of sight, except in a closed playlist.
-        let mut ids: HashSet<u64> = shown.iter().map(|r| r.id).collect();
-        ids.extend(sets.iter().filter(|s| !self.set_open(side, s)).flat_map(|s| s.rows.iter().map(|r| r.id)));
-        self.cl(side).selected.retain(|i| ids.contains(i));
-        self.card_keys(ui, v, vv, &shown);
-
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-            if self.cl(side).selected.len() > 1 { self.chosen_bar(ui, vv) } else { self.card_tabs(ui, v, vv) }
-        });
-        if let Some(mut s) = self.cl(side).search.take() {
-            ui.add_space(2.0);
-            let r = w::field(ui, "card-search", &mut s, if video { "Search titles, channels and playlists" } else if torrent { "Search torrents" } else { "Search names and sites" }, ui.available_width());
-            ui.add_space(4.0);
-            if !(r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
-                self.cl(side).search = Some(s);
-            }
-        }
-        ui.add_space(4.0);
-        w::hairline(ui);
-
-        let mut area = ui.available_rect_before_wrap();
-        // One torrent alone shows its details below the list.
-        if torrent {
-            let one = self.cl(side).selected.iter().next().copied().filter(|_| self.cl(side).selected.len() == 1);
-            if let Some(r) = one.and_then(|id| vv.rows.iter().find(|r| r.id == id)).and_then(|r| r.torrent.as_deref()) {
-                area = self.torrent_panel(ui, p, r, area);
-            }
-        }
-        if lines.is_empty() {
-            ui.painter().text(area.center(), Align2::CENTER_CENTER, if find.is_empty() { "Nothing here" } else { "Nothing matches" }, theme::sans(12.5), p.sub);
-        }
-        self.blank_cards(ui, vv, area, &shown);
-        let tall = |l: &Line| if let Line::Set(_) = l { HEAD } else if video { 56.0 } else { 52.0 };
-        let mut hit = None;
-        let mut inner = ui.new_child(egui::UiBuilder::new().id_salt("cards-list").max_rect(area));
-        egui::ScrollArea::vertical().id_salt(("cards", side)).auto_shrink(false).max_height(area.height()).show(&mut inner, |ui| {
-            let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), lines.iter().map(tall).sum()), Sense::hover());
-            let (mut y, seen) = (all.top(), ui.clip_rect());
-            for l in &lines {
-                let rect = Rect::from_min_size(pos2(all.left(), y), vec2(all.width(), tall(l)));
-                y = rect.bottom();
-                if !rect.intersects(seen) {
-                    continue;
-                }
-                let h = match l {
-                    Line::Set(i) => self.set_row(ui, p, vv, &sets[*i], rect),
-                    Line::Card(r, inside) => self.card_row(ui, p, vv, r, rect, *inside),
-                };
-                hit = hit.take().or(h);
-            }
-        });
-        let right = matches!(hit, Some(Hit::Menu(..)));
-        match hit {
-            Some(Hit::Click(id)) => self.select_card(side, ui.input(|i| i.modifiers), id, &shown),
-            Some(Hit::Menu(ids, at)) => {
-                if !ids.iter().all(|i| self.cl(side).selected.contains(i)) {
-                    self.cl(side).anchor = ids.first().copied();
-                    self.cl(side).selected = ids.into_iter().collect();
-                }
-                self.cl(side).menu = Some(at);
-            }
-            Some(Hit::Show(id, open)) => _ = self.cl(side).opened.insert(id, open),
-            None => {}
-        }
-        let mut at = self.cl(side).menu;
-        w::menu_at(ui.ctx(), "card-menu", &mut at, right, 200.0, |ui| {
-            let rows = self.chosen_cards(vv);
-            for (name, act, key) in doable(side, &rows) {
-                if matches!(act, Do::Remove) {
-                    if rows.len() < shown.len() && w::menu_item(ui, "Select all", Mark::Key("Ctrl+A")) {
-                        self.cl(side).selected = shown.iter().map(|r| r.id).collect();
-                    }
-                    w::menu_line(ui);
-                }
-                if w::menu_item(ui, name, key) {
-                    self.do_cards(ui.ctx(), side, &rows, act);
-                }
-            }
-        });
-        self.cl(side).menu = at;
-    }
-
-    fn set_open(&self, side: Side, s: &Set) -> bool {
-        self.cards[side as usize].opened.get(&s.id).copied().unwrap_or(s.rows.iter().any(|r| !r.is(Status::Done)))
-    }
-
-    fn cl(&mut self, side: Side) -> &mut CardList {
-        &mut self.cards[side as usize]
-    }
-
     pub(super) fn keeper(&self, side: Side) -> &dyn Keeper {
         match side {
             Side::Videos => &self.vids,
             Side::Torrents => &self.torrents,
-            _ => &self.files,
+            Side::Files => &self.files,
+            Side::Mega => &self.eng,
         }
     }
 
-    fn chosen_cards<'a>(&self, v: &'a Cards) -> Vec<&'a Card> {
-        v.rows.iter().filter(|r| self.cards[v.side as usize].selected.contains(&r.id)).collect()
-    }
-
-    fn select_card(&mut self, side: Side, keys: egui::Modifiers, id: u64, shown: &[&Card]) {
-        let at = |id: u64| shown.iter().position(|r| r.id == id);
-        let l = self.cl(side);
-        match l.anchor.and_then(at).zip(at(id)) {
-            Some((a, b)) if keys.shift => {
-                if !keys.command {
-                    l.selected.clear();
-                }
-                l.selected.extend(shown[a.min(b)..=a.max(b)].iter().map(|r| r.id));
-                return;
-            }
-            _ if keys.command => {
-                if !l.selected.remove(&id) {
-                    l.selected.insert(id);
-                }
-            }
-            _ => l.selected = HashSet::from([id]),
-        }
-        l.anchor = Some(id);
-    }
-
-    fn card_keys(&mut self, ui: &Ui, v: &View, vv: &Cards, shown: &[&Card]) {
-        let side = vv.side;
-        let ctx = ui.ctx();
-        let menu = self.cl(side).menu.is_some() || self.cl(side).blank_menu.is_some() || egui::Popup::is_any_open(ctx);
-        if ctx.memory(|m| m.focused()).is_some() || menu || self.asking() || v.power_in.is_some() || v.notice.is_some() {
-            return;
-        }
-        let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
-        if key(egui::Modifiers::COMMAND, egui::Key::F) {
-            self.search_cards(ctx, side);
-        }
-        if key(egui::Modifiers::COMMAND, egui::Key::A) {
-            self.cl(side).selected = shown.iter().map(|r| r.id).collect();
-        }
-        if key(egui::Modifiers::NONE, egui::Key::Delete) {
-            let rows = self.chosen_cards(vv);
-            self.do_cards(ctx, side, &rows, Do::Remove);
-        }
-        if key(egui::Modifiers::NONE, egui::Key::Escape) {
-            if self.cl(side).selected.is_empty() { self.cl(side).search = None } else { self.cl(side).selected.clear() }
-        }
-    }
-
-    fn search_cards(&mut self, ctx: &egui::Context, side: Side) {
-        self.cl(side).search.get_or_insert_default();
-        ctx.memory_mut(|m| m.request_focus(egui::Id::new("card-search")));
-    }
-
-    fn card_tabs(&mut self, ui: &mut Ui, v: &View, vv: &Cards) {
-        let side = vv.side;
-        let count = |f: Filter| vv.rows.iter().filter(|r| r.status.is_some_and(|s| f.shows(s))).count();
-        ui.spacing_mut().item_spacing.x = 16.0;
-        for (f, label) in [(Filter::All, "All"), (Filter::Active, "Active"), (Filter::Waiting, "Waiting"), (Filter::Done, "Done"), (Filter::Failed, "Failed")] {
-            let c = count(f);
-            if f != Filter::All && c == 0 && self.cl(side).filter != f {
-                continue;
-            }
-            if w::tab(ui, &format!("{label} {c}"), self.cl(side).filter == f).clicked() {
-                self.cl(side).filter = f;
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (paused, coming) = (vv.paused, vv.coming());
-            if paused || coming {
-                let (label, kind) = if paused { ("Resume all", Kind::Primary) } else { ("Pause all", Kind::Soft) };
-                if w::button(ui, label, kind, true).clicked() {
-                    self.keeper(side).pause_all(!paused);
-                }
-            }
-            if coming || v.power.is_some() {
-                self.after(ui, v);
-            }
-            if icons::toggle(ui, Icon::Search, "Search (Ctrl+F)", self.cl(side).search.is_some()).clicked() && self.cl(side).search.take().is_none() {
-                self.search_cards(ui.ctx(), side);
-            }
-            ui.add_space(4.0);
-            if count(Filter::Failed) > 0 && self.cl(side).filter != Filter::Done && ui.available_width() > 80.0 {
-                if w::button(ui, "Retry failed", Kind::Quiet, true).clicked() {
-                    self.keeper(side).retry_failed();
-                }
-            } else if count(Filter::Done) > 0 && ui.available_width() > 90.0 && w::button(ui, "Clear finished", Kind::Quiet, true).on_hover_text("Takes finished downloads off this list; the files stay").clicked() {
-                self.keeper(side).clear_done();
-            }
+    pub(super) fn set_paused(&self, side: Side, on: bool) {
+        self.eng.set(|s| match side {
+            Side::Files => s.downloads_paused = on,
+            Side::Videos => s.videos_paused = on,
+            Side::Mega => s.paused = on,
+            Side::Torrents => s.torrents_paused = on,
         });
     }
 
-    fn chosen_bar(&mut self, ui: &mut Ui, vv: &Cards) {
-        let side = vv.side;
-        let rows = self.chosen_cards(vv);
-        ui.label(RichText::new(format!("{} selected", rows.len())).font(theme::medium(12.5)));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            if icons::button(ui, Icon::Close, "Select nothing (Esc)").clicked() {
-                self.cl(side).selected.clear();
-            }
-            for (name, act, _) in doable(side, &rows).into_iter().rev() {
-                if matches!(act, Do::Pause | Do::Resume | Do::Retry | Do::High(_) | Do::Remove) && w::button(ui, name, Kind::Quiet, true).clicked() {
-                    self.do_cards(ui.ctx(), side, &rows, act);
-                }
-            }
-        });
+    /// Whether these can be started, and paused.
+    pub(super) fn can(all: &[Cards; 4], rows: &[&Card]) -> (bool, bool) {
+        let held = |r: &Card| all[r.side as usize].paused;
+        (
+            rows.iter().any(|r| r.is(Status::Paused) || r.is(Status::Failed) || r.is(Status::Queued) && held(r)),
+            rows.iter().any(|r| r.is(Status::Active) || (r.is(Status::Queued) || r.is(Status::Checking) && r.side == Side::Torrents) && !held(r)),
+        )
     }
 
-    /// Clicks beside the downloads.
-    fn blank_cards(&mut self, ui: &mut Ui, vv: &Cards, area: Rect, shown: &[&Card]) {
-        let side = vv.side;
-        let r = ui.interact(area, egui::Id::new("cards-blank"), Sense::click());
-        if r.clicked() {
-            self.cl(side).selected.clear();
+    /// Starts these, and only these: if everything was paused, the rest stays
+    /// so.
+    pub(super) fn start(&self, all: &[Cards; 4], rows: &[&Card]) {
+        for (side, ids) in apart(rows) {
+            self.release(&all[side as usize], &ids);
+            self.keeper(side).resume(&ids);
         }
-        let new = r.secondary_clicked();
-        if new {
-            self.cl(side).blank_menu = r.interact_pointer_pos();
-        }
-        let mut at = self.cl(side).blank_menu;
-        w::menu_at(ui.ctx(), "cards-menu", &mut at, new, 190.0, |ui| {
-            if w::menu_item(ui, "Paste link", Mark::Key("Ctrl+V")) {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-            }
-            if !shown.is_empty() && w::menu_item(ui, "Select all", Mark::Key("Ctrl+A")) {
-                self.cl(side).selected = shown.iter().map(|r| r.id).collect();
-            }
-            if vv.rows.iter().any(|r| r.is(Status::Done)) {
-                w::menu_line(ui);
-                if w::menu_item(ui, "Clear finished", Mark::None) {
-                    self.keeper(side).clear_done();
-                }
-            }
-        });
-        self.cl(side).blank_menu = at;
     }
 
-    fn do_cards(&mut self, ctx: &egui::Context, side: Side, rows: &[&Card], act: Do) {
-        let Some(first) = rows.first() else { return };
-        let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
-        let only = |s: Status| rows.iter().filter(|r| r.is(s)).map(|r| r.id).collect::<Vec<_>>();
-        match act {
-            Do::Open => self.where_it_is(side, first).iter().for_each(|t| open_path(t)),
-            Do::Folder if first.extracted => self.where_it_is(side, first).iter().for_each(|t| open_path(t)),
-            Do::Folder => match self.where_it_is(side, first) {
+    fn release(&self, c: &Cards, but: &[u64]) {
+        if c.paused {
+            let others: Vec<u64> = c.rows.iter().filter(|r| r.is(Status::Queued) && !but.contains(&r.id)).map(|r| r.id).collect();
+            self.keeper(c.side).pause(&others);
+            self.set_paused(c.side, false);
+        }
+    }
+
+    /// Something new of this kind is about to be added, which should start
+    /// even if everything was paused.
+    pub(super) fn wake(&self, side: Side) {
+        let v = &mut self.view();
+        if let Some(c) = self.lists(v).iter().find(|c| c.side == side) {
+            self.release(c, &[]);
+        }
+    }
+
+    /// Where a download is, or will be.
+    fn where_it_is(&self, r: &Card) -> Option<PathBuf> {
+        if r.side == Side::Torrents { self.torrents.target(r.id) } else { r.target.clone() }
+    }
+
+    fn open_folder(&self, rows: &[&Card]) {
+        let mut at: Option<PathBuf> = None;
+        for r in rows {
+            let here = match self.where_it_is(r) {
                 // A torrent's own folder is what's meant.
-                Some(t) if side == Side::Torrents && t.is_dir() => open_path(&t),
-                t => open_path(t.as_deref().and_then(|t| t.parent()).unwrap_or(&first.dest)),
-            },
-            Do::Extract => {
-                let list = if side == Side::Torrents { List::Torrents } else { List::Files };
-                match rows {
-                    [r] if r.unpack == Some(State::Password) => self.prompt = Some(torrents::Prompt::password(list, r.id, &r.name)),
-                    _ => rows.iter().filter(|r| r.can_extract()).for_each(|r| self.unpacker.add(list, r.id, None)),
-                }
+                Some(t) if r.side == Side::Torrents && t.is_dir() => t,
+                Some(t) if r.side == Side::Torrents => t.parent().filter(|d| d.is_dir()).unwrap_or(&r.dest).into(),
+                _ => r.place().to_path_buf(),
+            };
+            match &mut at {
+                Some(c) => while !here.starts_with(&*c) && c.pop() {},
+                None => at = Some(here),
             }
-            Do::StopExtracting => ids.iter().for_each(|i| self.unpacker.cancel(if side == Side::Torrents { List::Torrents } else { List::Files }, *i)),
+        }
+        if let Some(d) = at {
+            // One that hasn't been made yet has a folder around it.
+            open_path(d.ancestors().find(|d| d.exists()).unwrap_or(&d));
+        }
+    }
+
+    pub(super) fn act(&mut self, ctx: &egui::Context, all: &[Cards; 4], rows: &[&Card], act: Do) {
+        let Some(first) = rows.first() else { return };
+        let each = apart(rows);
+        // For what only one kind can do.
+        let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
+        match act {
+            Do::Open => self.where_it_is(first).iter().for_each(|t| open_path(t)),
+            Do::Folder => self.open_folder(rows),
+            Do::Extract => match rows {
+                [r] if r.unpack == Some(State::Password) => self.prompt = Some(torrents::Prompt::password(r.list(), r.id, &r.name)),
+                _ => rows.iter().filter(|r| r.can_extract()).for_each(|r| self.unpacker.add(r.list(), r.id, None)),
+            },
+            Do::StopExtracting => rows.iter().for_each(|r| self.unpacker.cancel(r.list(), r.id)),
             Do::Play => if let Err(e) = self.torrents.play(first.id, None) {
                 self.eng.notify(e);
             },
@@ -626,393 +689,96 @@ impl App {
             Do::Recheck => self.torrents.recheck(&ids),
             Do::Announce => self.torrents.announce(&ids),
             Do::Track => self.prompt = Some(torrents::Prompt::trackers(ids, &first.name)),
-            Do::Rename => self.prompt = Some(torrents::Prompt::rename(first.id, &self.where_it_is(side, first).and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or(first.name.clone()))),
+            Do::Rename => self.prompt = Some(torrents::Prompt::rename(first.id, &self.where_it_is(first).and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or(first.name.clone()))),
             Do::Move => {
                 self.panel.moving = ids;
                 self.choose_folder(ctx, &first.dest, Folder::Move);
             }
             Do::Delete => {
                 let name = if rows.len() == 1 { first.name.clone() } else { format!("{} torrents", rows.len()) };
-                self.removing = Some(Removal { ids, question: "Delete with all files?", name, lost: 0, kept: 0, side, anew: false, files: Some(true) });
+                self.removing = Some(Removal { gone: each, question: "Delete with all files?", name, lost: 0, kept: 0, anew: false, files: Some(true) });
             }
-            Do::Pause => self.keeper(side).pause(&ids),
-            Do::Resume => self.keeper(side).resume(&only(Status::Paused)),
-            Do::Retry => self.keeper(side).resume(&only(Status::Failed)),
-            Do::High(on) => self.keeper(side).set_high(&ids, on),
-            Do::Next => self.keeper(side).move_to_top(&ids),
+            Do::Pause => each.iter().for_each(|(s, ids)| self.keeper(*s).pause(ids)),
+            Do::Resume => self.start(all, rows),
+            Do::High(on) => each.iter().for_each(|(s, ids)| self.keeper(*s).set_high(ids, on)),
+            Do::Next => each.iter().for_each(|(s, ids)| self.keeper(*s).move_to_top(ids)),
             Do::Restart => {
                 let (name, lost) = (if rows.len() == 1 { first.name.clone() } else { format!("{} files", rows.len()) }, rows.iter().map(|r| r.done).sum());
-                self.removing = Some(Removal { ids, question: "Start over?", name, lost, kept: 0, side, anew: true, files: None });
+                self.removing = Some(Removal { gone: each, question: "Start over?", name, lost, kept: 0, anew: true, files: None });
             }
-            Do::Relink => self.relink = Some(relink::Relink::new(side, first.id, &first.name)),
+            Do::Relink => self.relink = Some(relink::Relink::new(first.side, first.id, &first.name)),
             Do::CopyLink => ctx.copy_text(rows.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join("\n")),
-            Do::Remove => {
-                let left: Vec<_> = rows.iter().filter(|r| !r.is(Status::Done)).collect();
-                let lost = left.iter().map(|r| r.done).sum();
-                let found = rows.iter().any(|r| r.torrent.as_ref().is_some_and(|t| t.j.found));
-                if side == Side::Torrents && !left.is_empty() && lost > 0 {
-                    let (question, name) = if rows.len() == 1 { ("Remove this torrent?", first.name.clone()) } else { ("Remove these torrents?", format!("{} torrents", rows.len())) };
-                    // What was there before it came isn't its to delete.
-                    self.removing = Some(Removal { ids, question, name, lost: 0, kept: 0, side, anew: false, files: Some(!found && left.len() == rows.len()) });
-                    return;
-                }
-                if lost > 20 << 20 || left.len() > 1 {
-                    let (question, name) = if rows.len() == 1 { ("Remove this download?", first.name.clone()) } else { ("Remove these downloads?", format!("{} {}", rows.len(), things(side))) };
-                    self.removing = Some(Removal { ids, question, name, lost, kept: rows.len() - left.len(), side, anew: false, files: None });
-                } else {
-                    self.keeper(side).remove(&ids);
-                }
-            }
+            Do::CopyName => ctx.copy_text(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join("\n")),
+            Do::Remove => self.ask_remove(rows),
         }
     }
 
-    /// A playlist's heading, or a folder's.
-    fn set_row(&mut self, ui: &mut Ui, p: &Palette, vv: &Cards, s: &Set, rect: Rect) -> Option<Hit> {
-        let side = vv.side;
-        let resp = ui.interact(rect, egui::Id::new(("set", side, s.id)), Sense::click());
-        let over = resp.hovered() || resp.contains_pointer();
-        let has = |x: Status| s.rows.iter().any(|r| r.is(x));
-        let selected = !self.cl(side).selected.is_empty() && s.rows.iter().all(|r| self.cl(side).selected.contains(&r.id));
-        backdrop(ui, p, rect, over, selected);
-        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
-        let (mid, is_open) = (rect.center().y - 1.0, self.set_open(side, s));
-        icons::paint(ui.painter(), pos2(rect.left() + 9.0, mid), if is_open { Icon::Down } else { Icon::Right }, p.sub);
-        let (n, done) = (s.rows.len(), s.rows.iter().filter(|r| r.is(Status::Done)).count());
-        let failed = s.rows.iter().filter(|r| r.is(Status::Failed)).count();
-        let mut text = if done == n { format!("{n} {}", things(side)) } else { format!("{done} of {n} {}", things(side)) };
-        if failed > 0 {
-            text += &format!(" · {failed} failed");
+    /// Takes these off the list, after a question if that loses anything.
+    fn ask_remove(&mut self, rows: &[&Card]) {
+        let gone = apart(rows);
+        let left: Vec<&&Card> = rows.iter().filter(|r| !r.is(Status::Done)).collect();
+        // What was there before a torrent came isn't its to delete.
+        let whole = left.len() == rows.len() && !rows.iter().any(|r| r.torrent.as_ref().is_some_and(|t| t.j.found));
+        let files = left.iter().any(|r| r.side == Side::Torrents && r.done > 0).then_some(whole);
+        let lost: u64 = left.iter().filter(|r| r.side != Side::Torrents).map(|r| r.done).sum();
+        if files.is_none() && lost <= 20 << 20 && left.len() < 2 {
+            gone.iter().for_each(|(s, ids)| self.keeper(*s).remove(ids));
+            return;
         }
-        let end = figure(ui, pos2(rect.right() - 10.0 - slide(ui, &resp, over), mid), text, p.sub);
-        let (cut, _) = write(ui, pos2(rect.left() + 21.0, mid), end - 14.0, s.name, theme::semibold(13.0), p.ink);
-        if done < n && (done > 0 || has(Status::Active)) {
-            // Counted by videos, as most of their sizes aren't known yet.
-            let part = |r: &&Card| if r.is(Status::Done) { 1000 } else { r.done * 1000 / r.size.max(r.done).max(1) };
-            under(ui, p, rect, ("set-bar", side, s.id), s.rows.iter().map(part).sum(), n as u64 * 1000, if has(Status::Active) { p.accent } else { p.faint });
-        }
-        if over {
-            let mut child = buttons(ui, rect, ("set-acts", side, s.id));
-            let ui = &mut child;
-            if icons::button(ui, Icon::Close, if done == n { "Take off the list" } else { "Remove" }).clicked() {
-                self.do_cards(ui.ctx(), side, &s.rows, Do::Remove);
-            }
-            if has(Status::Active) || has(Status::Queued) {
-                if icons::button(ui, Icon::Pause, "Pause").clicked() {
-                    self.do_cards(ui.ctx(), side, &s.rows, Do::Pause);
-                }
-            } else if has(Status::Paused) {
-                if icons::button(ui, Icon::Play, "Resume").clicked() {
-                    self.do_cards(ui.ctx(), side, &s.rows, Do::Resume);
-                }
-            } else if failed > 0 && icons::button(ui, Icon::Retry, "Try again").clicked() {
-                self.do_cards(ui.ctx(), side, &s.rows, Do::Retry);
-            }
-            if done > 0 && icons::button(ui, Icon::Folder, "Open its folder").clicked() {
-                self.do_cards(ui.ctx(), side, &s.rows, Do::Folder);
-            }
-        }
-        let hit = match resp.interact_pointer_pos() {
-            Some(at) if resp.secondary_clicked() => Some(Hit::Menu(s.rows.iter().map(|r| r.id).collect(), at)),
-            _ => resp.clicked().then_some(Hit::Show(s.id, !is_open)),
+        let set = rows[0].set.as_ref().filter(|s| rows.iter().all(|r| r.side == rows[0].side && r.set.as_ref().is_some_and(|x| x.0 == s.0)));
+        let name = match set {
+            _ if rows.len() == 1 => rows[0].name.clone(),
+            Some(s) => s.1.clone(),
+            None if gone.len() == 1 => format!("{} {}", rows.len(), things(rows[0].side)),
+            None => format!("{} downloads", rows.len()),
         };
-        if cut {
-            resp.on_hover_text(s.name);
-        }
-        hit
-    }
-
-    fn card_row(&mut self, ui: &mut Ui, p: &Palette, vv: &Cards, r: &Card, full: Rect, inside: bool) -> Option<Hit> {
-        let (side, j) = (vv.side, r);
-        let video = side == Side::Videos;
-        let rect = if inside { full.with_min_x(full.left() + 15.0) } else { full };
-        let resp = ui.interact(rect, egui::Id::new(("card", side, j.id)), Sense::click());
-        let over = resp.hovered() || resp.contains_pointer();
-        backdrop(ui, p, rect, over, self.cl(side).selected.contains(&j.id));
-        let left = if video { self.picture(ui, p, r, rect) } else {
-            tile(ui, p, rect, if j.extracted { Icon::Folder } else if j.packed && side != Side::Torrents { Icon::Extract } else if side == Side::Torrents && j.torrent.as_ref().is_some_and(|t| !t.film && !t.packed) { Icon::Magnet } else { torrents::icon(j).unwrap_or_else(|| icon_for(&j.name)) });
-            rect.left() + NAME
-        };
-        let done = j.is(Status::Done);
-
-        let by = if video { 9.5 } else { 9.0 };
-        let (up, low) = (rect.center().y - by, rect.center().y + by);
-        // It stays where it is when the rest makes room for the buttons.
-        let (room, extract) = if j.can_extract() {
-            let (x, clicked) = pill(ui, p, pos2(rect.right() - 10.0, rect.center().y), "Extract", ("extract", side, j.id));
-            (rect.with_max_x(x - 2.0), clicked)
-        } else {
-            (rect, false)
-        };
-        let right = room.right() - 10.0 - slide(ui, &resp, over);
-        let put = |y: f32, s: String, c: Color32| figure(ui, pos2(right, y), s, c);
-        let paused = vv.paused;
-        let status = j.status.unwrap_or(Status::Queued);
-        let extracting = j.extracting();
-        let (word, color) = match status {
-            _ if extracting.is_some() => self::extracting(p, extracting.unwrap_or_default()),
-            _ if j.task.is_some() => j.task.map(|(t, n)| (format!("{t} {n}%"), p.sub)).unwrap_or_default(),
-            Status::Active if r.speed > 512.0 && j.done > 0 => {
-                // Its share of the figure above, so the two never disagree.
-                let all: f64 = vv.rows.iter().map(|r| r.speed).sum();
-                let left = if r.speed > 2048.0 && j.size > j.done { format!(" · {}", fmt::time(((j.size - j.done) as f64 / r.speed) as u64)) } else { String::new() };
-                (fmt::speed(vv.speed * r.speed / all) + &left, p.ink)
-            }
-            Status::Active if j.torrent.is_some() => (torrents::doing(j.torrent.as_deref()).into(), p.sub),
-            Status::Active if j.done > 0 => ("Connecting".into(), p.sub),
-            Status::Active => ("Starting".into(), p.sub),
-            Status::Checking => (if video { "Finishing" } else { "Checking" }.into(), p.sub),
-            Status::Queued if paused => ("Paused".into(), p.sub),
-            Status::Queued => (r.again.map_or("Waiting".into(), |s| format!("Again in {}", fmt::time(s))), p.sub),
-            Status::Paused => ("Paused".into(), p.sub),
-            Status::Done if j.shares() && !paused => (j.torrent.as_ref().map(|t| t.up).filter(|u| *u > 512.0).map_or("Sharing".into(), |u| format!("{} up", fmt::speed(u))), p.ok),
-            Status::Done => ("Done".into(), p.sub),
-            Status::Failed => ("Failed".into(), p.danger),
-        };
-        let mut size = if let Some(x) = extracting { if x.size == 0 { fmt::size(j.size) } else { progress(x.done, x.size) } } else if j.size == 0 { String::new() } else if done || j.is(Status::Checking) { fmt::size(j.size) } else { progress(j.done, j.size) };
-        if j.is(Status::Failed) {
-            size.clear();
-        }
-        let (end_up, end_low) = (put(up, word, color), put(low, size, p.sub));
-        let mut x = left;
-        if j.high && j.open() {
-            icons::paint(ui.painter(), pos2(x + 4.5, up), Icon::High, p.accent);
-            x += 16.0;
-        }
-        let (cut, _) = write(ui, pos2(x, up), end_up - 14.0, &j.name, theme::semibold(13.0), p.ink);
-        let x = left;
-        let trouble = j.error.as_ref().filter(|_| !done && matches!(status, Status::Failed | Status::Queued));
-        let (cut_low, _) = match (trouble, &j.note) {
-            (Some(e), _) => write(ui, pos2(x, low), end_low - 14.0, e, theme::sans(12.0), if j.is(Status::Failed) { p.danger } else { p.warn }),
-            _ if extracting.is_some() => {
-                let s = extracting_line(extracting.unwrap_or_default());
-                write(ui, pos2(left, low), end_low - 14.0, &s, theme::sans(12.0), p.sub)
-            }
-            (None, Some(n)) if done => write(ui, pos2(x, low), end_low - 14.0, n, theme::sans(12.0), p.warn),
-            _ => write(ui, pos2(x, low), end_low - 14.0, &j.about, theme::sans(12.0), p.sub),
-        };
-        if let Some(x) = extracting.filter(|x| x.size > 0) {
-            under(ui, p, rect, ("unpack-bar", side, j.id), x.done, x.size, p.accent);
-        } else if j.done > 0 && !done {
-            let color = match status {
-                Status::Active | Status::Checking => p.accent,
-                Status::Failed => p.danger,
-                _ => p.faint,
-            };
-            let (part, all) = j.task.filter(|_| video).map_or((j.done, j.size), |(_, n)| (n as u64, 100));
-            under(ui, p, rect, ("card-bar", side, j.id), part, all, color);
-        } else {
-            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
-        }
-
-        if over {
-            let mut child = buttons(ui, room, ("card-acts", side, j.id));
-            let ui = &mut child;
-            let mut act = None;
-            if extracting.is_some() {
-                if icons::button(ui, Icon::Close, "Stop extracting; the archive stays").clicked() {
-                    self.do_cards(ui.ctx(), side, &[r], Do::StopExtracting);
-                }
-                return self.card_hit(r, resp, cut || cut_low, trouble);
-            }
-            if icons::button(ui, Icon::Close, if done { "Take off the list" } else { "Remove" }).clicked() {
-                act = Some(Do::Remove);
-            }
-            let (icon, tip, does) = match status {
-                Status::Active | Status::Queued => (Icon::Pause, "Pause", Some(Do::Pause)),
-                Status::Paused => (Icon::Play, "Resume", Some(Do::Resume)),
-                Status::Failed => (Icon::Retry, "Try again", Some(Do::Retry)),
-                Status::Done => (Icon::Folder, "Open its folder", Some(Do::Folder)),
-                Status::Checking => (Icon::Pause, "", None),
-            };
-            if does.is_some() && icons::button(ui, icon, tip).clicked() {
-                act = does;
-            }
-            let film = j.torrent.as_ref().is_some_and(|t| t.film) && !j.extracted;
-            if side == Side::Torrents {
-                if film && status != Status::Checking && icons::button(ui, Icon::Play, if done { "Play" } else { "Play while it downloads" }).clicked() {
-                    act = Some(Do::Play);
-                }
-                if done && !j.extracted && icons::toggle(ui, Icon::Up, if j.shares() { "Stop sharing" } else { "Share with others" }, j.shares()).clicked() {
-                    act = Some(Do::Share(!j.shares()));
-                }
-            } else if done && !j.extracted && icons::button(ui, if video { Icon::Play } else { Icon::File }, if video { "Play" } else { "Open" }).clicked() {
-                act = Some(Do::Open);
-            }
-            if status == Status::Failed && side != Side::Torrents && icons::toggle(ui, Icon::Link, "Continue with a new link", j.stale).clicked() {
-                act = Some(Do::Relink);
-            }
-            // There's only room for three.
-            if !(film && side == Side::Torrents) && matches!(status, Status::Queued | Status::Paused | Status::Active) && icons::toggle(ui, Icon::High, if j.high { "Back to normal priority" } else { "High priority" }, j.high).clicked() {
-                act = Some(Do::High(!j.high));
-            }
-            if let Some(a) = act {
-                self.do_cards(ui.ctx(), side, &[r], a);
-            }
-        }
-        if extract {
-            self.do_cards(ui.ctx(), side, &[r], Do::Extract);
-        }
-        if resp.double_clicked() && done && !extract {
-            self.do_cards(ui.ctx(), side, &[r], Do::Open);
-        }
-        self.card_hit(r, resp, cut || cut_low, trouble)
-    }
-
-    fn card_hit(&self, j: &Card, resp: egui::Response, cut: bool, trouble: Option<&String>) -> Option<Hit> {
-        let hit = match resp.interact_pointer_pos() {
-            Some(at) if resp.secondary_clicked() => Some(Hit::Menu(vec![j.id], at)),
-            _ => resp.clicked().then_some(Hit::Click(j.id)),
-        };
-        if cut {
-            let more = trouble.or(j.note.as_ref()).map(|e| format!("\n{e}")).unwrap_or_default();
-            resp.on_hover_text(format!("{}{more}", j.name));
-        }
-        hit
-    }
-
-    /// Where a finished download is, or its folder.
-    fn where_it_is(&self, side: Side, r: &Card) -> Option<PathBuf> {
-        if side == Side::Torrents { self.torrents.target(r.id) } else { r.target.clone() }
-    }
-
-    /// A video's picture, which plays it once it's there; returns where the
-    /// text beside it starts.
-    fn picture(&mut self, ui: &mut Ui, p: &Palette, j: &Card, rect: Rect) -> f32 {
-        let r = j;
-        let pic = Rect::from_min_size(pos2(rect.left() + 6.0, rect.center().y - PIC.y / 2.0 - 0.5), PIC);
-        ui.painter().rect_filled(pic, 6, p.sunken);
-        if !self.thumbs.paint(ui, pic, Key::Job(j.id), j.thumb.as_deref(), 6) {
-            icons::paint(ui.painter(), pic.center(), if j.audio { Icon::Sound } else { Icon::Video }, p.faint);
-        }
-        if let Some(s) = j.secs {
-            stamp(ui, pic, &fmt::clock(s), 9.5);
-        }
-        if j.is(Status::Done) {
-            let play = ui.interact(pic, egui::Id::new(("play", j.id)), Sense::click());
-            let t = w::hover_t(ui, &play, true);
-            if t > 0.0 {
-                ui.painter().rect_filled(pic, 6, Color32::from_black_alpha((130.0 * t) as u8));
-                icons::paint_large(ui.painter(), pic.center(), Icon::Play, 1.5, Color32::WHITE.gamma_multiply(t));
-            }
-            if play.clicked() {
-                self.do_cards(ui.ctx(), Side::Videos, &[r], Do::Open);
-            }
-        }
-        pic.right() + 12.0
-    }
-
-    /// Says how to install what's missing.
-    fn install_hint(&mut self, ui: &mut Ui, p: &Palette, missing: &[&str]) {
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let many = missing.len() > 1;
-            ui.label(RichText::new(format!("{} {} needed for videos, but {} installed.", missing.join(" and "), if many { "are" } else { "is" }, if many { "aren't" } else { "isn't" })).color(p.warn));
-            ui.add_space(6.0);
-            if w::button(ui, "Copy the command to install", Kind::Link, true).on_hover_text(INSTALL).clicked() {
-                ui.ctx().copy_text(INSTALL.into());
-            }
-        });
-    }
-}
-
-/// What a list's downloads are called.
-fn things(side: Side) -> &'static str {
-    match side {
-        Side::Videos => "videos",
-        Side::Torrents => "torrents",
-        _ => "files",
-    }
-}
-
-/// How extracting goes, in a word or with its speed.
-pub(super) fn extracting(p: &Palette, x: Progress) -> (String, Color32) {
-    match x {
-        x if x.size == 0 => ("Waiting".into(), p.sub),
-        x if x.done >= x.size => ("Finishing".into(), p.sub),
-        x if x.done == 0 => ("Starting".into(), p.sub),
-        x => {
-            let now = if x.still { "Waiting for the disk".into() } else { fmt::speed(x.speed) };
-            (x.left.map_or(now.clone(), |l| format!("{now} · {}", fmt::time(l.max(1)))), if x.still { p.sub } else { p.ink })
-        }
-    }
-}
-
-/// "12 of 114 files", as far as that's known.
-pub(super) fn files_out(x: Progress) -> Option<String> {
-    let n = |n: u64| list::thousands(n as usize);
-    match x.files {
-        (_, 0 | 1) if x.files.0 < 2 => None,
-        (a, 0) => Some(format!("{} files", n(a))),
-        (a, b) => Some(format!("{} of {} files", n(a), n(b))),
-    }
-}
-
-/// What the line below the name says meanwhile.
-pub(super) fn extracting_line(x: Progress) -> String {
-    let mut s = if x.size == 0 { "Waiting to be extracted".into() } else if x.at.1 > 1 { format!("Extracting {} of {}", x.at.0, x.at.1) } else { "Extracting".to_string() };
-    if let Some(f) = files_out(x).filter(|_| x.size > 0) {
-        s += &format!(" · {f}");
-    }
-    s
-}
-
-/// A small button in a row that's always in sight, ending at `at`; returns
-/// where it starts, and whether it was clicked.
-pub(super) fn pill(ui: &Ui, p: &Palette, at: egui::Pos2, text: &str, id: impl std::hash::Hash + std::fmt::Debug) -> (f32, bool) {
-    let g = ui.painter().layout_no_wrap(text.into(), theme::medium(12.0), Color32::PLACEHOLDER);
-    let rect = Rect::from_min_max(pos2(at.x - g.size().x - 20.0, at.y - 12.0), pos2(at.x, at.y + 12.0));
-    let r = ui.interact(rect, egui::Id::new(id), Sense::click());
-    let t = w::hover_t(ui, &r, true);
-    ui.painter().rect_filled(rect, 7, p.accent.gamma_multiply(0.16 + 0.84 * t));
-    ui.painter().galley(rect.center() - g.size() / 2.0, g, mix(p.accent, Color32::WHITE, t));
-    (rect.left(), r.clicked())
-}
-
-fn icon_for(name: &str) -> Icon {
-    let e = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase());
-    match e.as_str() {
-        "mp4" | "mkv" | "webm" | "avi" | "mov" => Icon::Video,
-        "mp3" | "flac" | "m4a" | "ogg" | "opus" | "wav" => Icon::Sound,
-        _ => Icon::File,
+        let question = if rows.len() == 1 || set.is_some() { "Remove this download?" } else { "Remove these downloads?" };
+        self.removing = Some(Removal { gone, question, name, lost, kept: rows.len() - left.len(), anew: false, files });
     }
 }
 
 /// What can be done with these, in the menu's order.
-fn doable(side: Side, rows: &[&Card]) -> Vec<(&'static str, Do, Mark<'static>)> {
-    let any = |s: &[Status]| rows.iter().any(|r| r.status.is_some_and(|x| s.contains(&x)));
-    let all_done = rows.iter().all(|r| r.is(Status::Done));
-    let same = rows.windows(2).all(|r| r[0].dest == r[1].dest);
+pub(super) fn doable(all: &[Cards; 4], rows: &[&Card]) -> Vec<(&'static str, Do, Mark<'static>)> {
+    if rows.is_empty() {
+        return vec![];
+    }
+    let every = |f: &dyn Fn(&Card) -> bool| rows.iter().all(|r| f(r));
+    let some = |f: &dyn Fn(&Card) -> bool| rows.iter().any(|r| f(r));
+    let one = rows.len() == 1;
+    let (start, pause) = App::can(all, rows);
+    let all_done = every(&|r| r.is(Status::Done));
     let coming: Vec<_> = rows.iter().filter(|r| r.open() && !r.is(Status::Checking)).collect();
     let high = coming.iter().all(|r| r.high);
-    let one = rows.len() == 1;
-    let torrent = side == Side::Torrents;
-    let whole = rows.iter().all(|r| !r.extracted);
-    let busy = rows.iter().any(|r| r.extracting().is_some());
-    let shares = rows.iter().any(|r| r.shares());
+    let torrent = every(&|r| r.side == Side::Torrents);
+    let video = rows[0].side == Side::Videos;
+    let whole = every(&|r| !r.extracted);
+    let shares = some(&|r| r.shares());
     let kept = |t: &torrent::Row| t.j.share == Some(crate::engine::store::Share::Forever);
-    let all_t = |f: &dyn Fn(&torrent::Row) -> bool| rows.iter().all(|r| r.torrent.as_ref().is_some_and(|t| f(t)));
+    let all_t = |f: &dyn Fn(&torrent::Row) -> bool| every(&|r| r.torrent.as_ref().is_some_and(|t| f(t)));
+    let failed = every(&|r| r.is(Status::Failed));
+    let links = every(&|r| !r.url.is_empty());
     [
-        (busy, "Stop extracting", Do::StopExtracting, Mark::None),
-        (rows.iter().any(|r| r.can_extract()), "Extract", Do::Extract, Mark::None),
+        (some(&|r| r.extracting().is_some()), "Stop extracting", Do::StopExtracting, Mark::None),
+        (some(&|r| r.can_extract()), "Extract", Do::Extract, Mark::None),
         (one && torrent && whole && all_t(&|t| t.film), if all_done { "Play" } else { "Play while it downloads" }, Do::Play, Mark::None),
-        (one && all_done, if side == Side::Videos { "Play" } else { "Open" }, Do::Open, Mark::None),
-        (same && any(&[Status::Done]), "Open its folder", Do::Folder, Mark::None),
-        (any(&[Status::Active, Status::Queued]), "Pause", Do::Pause, Mark::None),
-        (any(&[Status::Paused]), "Resume", Do::Resume, Mark::None),
-        (any(&[Status::Failed]), "Try again", Do::Retry, Mark::None),
+        (one && all_done, if video { "Play" } else { "Open" }, Do::Open, Mark::None),
+        (true, "Open folder", Do::Folder, Mark::None),
+        (start, if failed { "Try again" } else { "Start" }, Do::Resume, Mark::None),
+        (pause, "Pause", Do::Pause, Mark::None),
         (!coming.is_empty(), if high { "Normal priority" } else { "High priority" }, Do::High(!high), Mark::None),
-        (any(&[Status::Queued, Status::Paused]), "Download next", Do::Next, Mark::None),
+        (some(&|r| r.is(Status::Queued) || r.is(Status::Paused)), "Download next", Do::Next, Mark::None),
         (torrent && all_done && whole, if shares { "Stop sharing" } else { "Share with others" }, Do::Share(!shares), Mark::None),
         (torrent && whole, "Never stop sharing", Do::KeepSharing(!all_t(&kept)), if all_t(&kept) { Mark::Tick } else { Mark::None }),
         (torrent && !all_done, "Download in order", Do::InOrder(!all_t(&|t| t.j.sequential)), if all_t(&|t| t.j.sequential) { Mark::Tick } else { Mark::None }),
-        (torrent && any(&[Status::Active]) || shares, "Look for more peers", Do::Announce, Mark::None),
+        (torrent && (some(&|r| r.is(Status::Active)) || shares), "Look for more peers", Do::Announce, Mark::None),
         (torrent && whole, "Add trackers…", Do::Track, Mark::None),
         (torrent && whole && all_t(&|t| t.j.known), "Check the files", Do::Recheck, Mark::None),
         (torrent && whole, "Move to…", Do::Move, Mark::None),
         (torrent && whole && one && all_t(&|t| t.j.placed), "Rename…", Do::Rename, Mark::None),
-        (one && !torrent && !all_done && !rows[0].is(Status::Checking), "Change link", Do::Relink, Mark::None),
-        (side == Side::Files && rows.iter().all(|r| r.is(Status::Failed) && r.done > 0), "Start over", Do::Restart, Mark::None),
-        (true, if one { "Copy link" } else { "Copy links" }, Do::CopyLink, Mark::None),
+        (one && !torrent && !all_done && !rows[0].is(Status::Checking), "Change link…", Do::Relink, Mark::None),
+        (every(&|r| r.side == Side::Files && r.is(Status::Failed) && r.done > 0), "Start over", Do::Restart, Mark::None),
+        (links, if one { "Copy link" } else { "Copy links" }, Do::CopyLink, Mark::None),
+        (!links, if one { "Copy name" } else { "Copy names" }, Do::CopyName, Mark::None),
         (true, if all_done { "Take off the list" } else { "Remove" }, Do::Remove, Mark::Key("Del")),
         (torrent && all_done && whole, "Delete with files…", Do::Delete, Mark::None),
     ].into_iter().filter(|x| x.0).map(|x| (x.1, x.2, x.3)).collect()

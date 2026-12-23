@@ -234,6 +234,14 @@ impl Picker {
         ask && !self.kins.is_empty()
     }
 
+    /// How large its dialog is.
+    pub fn size(&self) -> egui::Vec2 {
+        match self.files.len() {
+            0 => vec2(460.0, 150.0),
+            n => vec2(680.0, (n as f32 * PICK_ROW + 250.0).min(580.0)),
+        }
+    }
+
     /// Whether everything "All" would tick is ticked.
     fn all_ticked(&self, which: &[usize]) -> bool {
         let mut w = which.iter().filter(|i| self.wanted(**i)).peekable();
@@ -362,7 +370,7 @@ impl App {
         });
         ui.add_space(6.0);
         w::hairline(ui);
-        let tall = (ui.available_height() - 92.0).max(60.0);
+        let tall = (ui.available_height() - 75.0).max(60.0);
         let mut right = false;
         egui::ScrollArea::vertical().id_salt("pick").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show_rows(ui, PICK_ROW, lines.len(), |ui, range| {
             for l in &lines[range] {
@@ -429,10 +437,12 @@ impl App {
                 for (n, l) in pk.listings.iter().enumerate() {
                     let want: Vec<RemoteFile> = pk.files.iter().enumerate().filter(|(i, f)| f.listing == n && pk.picked.contains(i) && !except.contains(i)).map(|(_, f)| f.f.clone()).collect();
                     if !want.is_empty() {
+                        self.wake(Side::Mega);
                         self.eng.add(l, &want, &dest);
                     }
                 }
                 self.eng.set(|s| s.dest = dest);
+                self.show_new();
     }
 
     pub(super) fn settle_mega(&mut self, ask: &Ask, yes: bool) {

@@ -56,6 +56,26 @@ pub fn date(unix: u64) -> String {
     format!("{} {month} {}", t.tm_mday, t.tm_year + 1900)
 }
 
+/// When something happened, as short as that can be said: `Today 13:20`,
+/// `Yesterday`, `21 Dec`, and with its year if that's another one.
+pub fn day(unix: u64) -> String {
+    let local = |n: u64| {
+        let mut t: libc::tm = unsafe { std::mem::zeroed() };
+        let at = n as libc::time_t;
+        (!unsafe { libc::localtime_r(&at, &mut t) }.is_null()).then_some(t)
+    };
+    let now = crate::now();
+    let (Some(t), Some(n)) = (local(unix), local(now)) else { return String::new() };
+    let same = |x: &libc::tm| (x.tm_year, x.tm_yday) == (t.tm_year, t.tm_yday);
+    match () {
+        _ if unix == 0 => String::new(),
+        _ if same(&n) => format!("Today {}:{:02}", t.tm_hour, t.tm_min),
+        _ if local(now.saturating_sub(86400)).is_some_and(|y| same(&y)) => "Yesterday".into(),
+        _ if t.tm_year == n.tm_year => date(unix).rsplit_once(' ').map_or(String::new(), |d| d.0.into()),
+        _ => date(unix),
+    }
+}
+
 /// `45 s`, `12 min`, `3 h 20 min`, `2 d 4 h`.
 /// How long a video is: "4:05", "1:02:33".
 pub fn clock(s: u64) -> String {
