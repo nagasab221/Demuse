@@ -23,13 +23,17 @@ jobs:
           sudo apt-get install -yq nsis libboost-dev 7zip cmake
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnullvm
           rustup default stable
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
+        id: parts
         with:
-          path: |
-            ~/.cache/demuse-build/windows
-            ~/.cargo/registry
+          path: ~/.cache/demuse-build/windows
           key: windows-${{ hashFiles('scripts/windows-deps.sh') }}
       - run: ./scripts/windows-deps.sh
+      - uses: actions/cache/save@v6
+        if: steps.parts.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/demuse-build/windows
+          key: ${{ steps.parts.outputs.cache-primary-key }}
       - name: Installer
         run: ./scripts/windows.sh
       - name: Tests

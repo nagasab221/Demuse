@@ -33,7 +33,7 @@ rm -rf "$FROM"; mkdir -p "$FROM/tools" "$FROM/licenses"
 cp "target/$T/release/demuse.exe" assets/demuse.ico "$FROM/"
 cp "$BASE"/tools/* "$FROM/tools/"
 cp "$BASE"/licenses/* "$FROM/licenses/"
-(cd "$FROM" && for f in tools/* licenses/*; do echo "Delete \"\$INSTDIR\\$(echo "$f" | tr / '\\')\""; done) > "$FROM/remove.nsh"
+(cd "$FROM" && for f in tools/* licenses/*; do printf 'Delete "$INSTDIR\\%s"\n' "$(printf %s "$f" | tr / '\\')"; done) > "$FROM/remove.nsh"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
 SETUP=$OUT/Demuse-Setup-$VERSION.exe
 rm -f "$SETUP"
