@@ -32,18 +32,20 @@ if ((Get-FileHash mesa.7z).Hash -ne "C84F03AB5732298821E9D72C9D459F5301A1F1A98CE
 foreach ($d in $app, $Tests) { Copy-Item mesa\x64\opengl32.dll, mesa\x64\libgallium_wgl.dll $d }
 $env:GALLIUM_DRIVER = "llvmpipe"
 
-# The tests, side by side.
+# The tests, side by side. Those that look at the clock come after the ones that
+# keep the whole machine busy.
 $env:PATH = "$app\tools;$env:PATH"
-$runs = foreach ($t in "lib", "engine", "files", "torrents", "videos", "unpack", "login", "proxy") {
-    @{ name = $t; p = Start-Process "$Tests\$t.exe" -WorkingDirectory $Tests -PassThru -NoNewWindow -RedirectStandardOutput "$out\test-$t.txt" -RedirectStandardError "$out\test-$t.err.txt" }
-
-}
-foreach ($r in $runs) {
-    $null = $r.p.Handle
-    $over = $r.p.WaitForExit(300000)
-    if (!$over) { $r.p.Kill() }
-    Check "tests: $($r.name)" ($over -and $r.p.ExitCode -eq 0)
-    Select-String "^test result|FAILED|panicked" "$out\test-$($r.name).txt" -Context 0, 4 | ForEach-Object { Write-Host "      $_" }
+foreach ($group in @("lib", "engine", "files", "unpack", "login", "proxy"), @("torrents", "videos")) {
+    $runs = foreach ($t in $group) {
+        @{ name = $t; p = Start-Process "$Tests\$t.exe" -WorkingDirectory $Tests -PassThru -NoNewWindow -RedirectStandardOutput "$out\test-$t.txt" -RedirectStandardError "$out\test-$t.err.txt" }
+    }
+    foreach ($r in $runs) {
+        $null = $r.p.Handle
+        $over = $r.p.WaitForExit(300000)
+        if (!$over) { $r.p.Kill() }
+        Check "tests: $($r.name)" ($over -and $r.p.ExitCode -eq 0)
+        Select-String "^test result|FAILED|panicked" "$out\test-$($r.name).txt" -Context 0, 4 | ForEach-Object { Write-Host "      $_" }
+    }
 }
 
 # The window, with input from a script.

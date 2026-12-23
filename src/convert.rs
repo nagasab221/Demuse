@@ -538,17 +538,18 @@ mod tests {
         let is = |f: &Path, v: &str, s: &str| assert_eq!(codecs(f), (v.to_string(), s.to_string()), "{}", f.display());
 
         // An odd size, an awkward name, and subtitles.
-        let (srt, film) = (d.join("s.srt"), d.join("-a: film.mkv"));
+        let odd = if cfg!(windows) { "-a; film" } else { "-a: film" };
+        let (srt, film) = (d.join("s.srt"), d.join(format!("{odd}.mkv")));
         fs::write(&srt, "1\n00:00:00,500 --> 00:00:01,000\nHello\n").unwrap();
         ffmpeg(&["-f", "lavfi", "-i", "testsrc=s=161x121:d=2", "-f", "lavfi", "-i", "sine=d=2", "-i", srt.to_str().unwrap(), "-c:v", "libvpx-vp9", "-c:a", "libopus", "-c:s", "srt", "-metadata", "title=Film"], &film);
         let mp4 = go(&film, Format::Mp4).unwrap();
-        assert_eq!(mp4, d.join("-a: film.mp4"));
+        assert_eq!(mp4, d.join(format!("{odd}.mp4")));
         is(&mp4, "h264", "aac");
         assert!(see(&mp4).subs == Some(true) && (see(&mp4).secs - 2.0).abs() < 0.2);
         is(&go(&film, Format::Webm).unwrap(), "vp9", "opus");
         let back = go(&mp4, Format::Mkv).unwrap();
         is(&back, "h264", "aac");
-        assert_eq!(back, d.join("-a: film (2).mkv"), "nothing is replaced");
+        assert_eq!(back, d.join(format!("{odd} (2).mkv")), "nothing is replaced");
         is(&go(&mp4, Format::Webm).unwrap(), "av1", "opus");
         is(&go(&film, Format::Mp3).unwrap(), "", "mp3");
 

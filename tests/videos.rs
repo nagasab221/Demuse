@@ -42,12 +42,14 @@ fn server(rate: u64, fail_first: usize) -> (String, Arc<AtomicUsize>) {
                     return write!(out, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").ok();
                 }
                 write!(out, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", to + 1 - from).ok()?;
-                let mut left = to + 1 - from;
+                let (all, start) = (to + 1 - from, Instant::now());
+                let mut left = all;
                 while left > 0 {
                     let k = left.min(16384);
                     out.write_all(&vec![7; k as usize]).ok()?;
                     left -= k;
-                    if rate > 0 { std::thread::sleep(Duration::from_secs_f64(k as f64 / rate as f64)) }
+                    // By the clock, as a busy Windows wakes up late every time.
+                    if rate > 0 { std::thread::sleep(Duration::from_secs_f64((all - left) as f64 / rate as f64).saturating_sub(start.elapsed())) }
                 }
                 Some(())
             });
@@ -76,7 +78,7 @@ impl Bench {
     fn files(&self) -> Vec<String> {
         fn all(d: &Path, base: &Path, v: &mut Vec<String>) {
             for f in std::fs::read_dir(d).unwrap().flatten() {
-                if f.path().is_dir() { all(&f.path(), base, v) } else { v.push(f.path().strip_prefix(base).unwrap().display().to_string()) }
+                if f.path().is_dir() { all(&f.path(), base, v) } else { v.push(f.path().strip_prefix(base).unwrap().display().to_string().replace('\\', "/")) }
             }
         }
         let mut v = vec![];

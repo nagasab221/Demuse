@@ -193,16 +193,39 @@ fn tells_how_far_it_is() {
 }
 
 /// A tar with links and names that try to get out of their folder.
+/// An archive with one file by any name, also one that no program would give it.
+fn tar(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut h = [0u8; 512];
+    let mut put = |at: usize, s: &str| h[at..at + s.len()].copy_from_slice(s.as_bytes());
+    put(0, name);
+    put(100, "0000644\0");
+    put(108, "0000000\0");
+    put(116, "0000000\0");
+    put(124, &format!("{:011o}\0", data.len()));
+    put(136, "00000000000\0");
+    put(148, "        0");
+    put(257, "ustar\x0000");
+    let sum: u32 = h.iter().map(|b| *b as u32).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut v = h.to_vec();
+    v.extend(data);
+    v.resize(v.len().next_multiple_of(512) + 1024, 0);
+    v
+}
+
 #[test]
 fn nothing_gets_out_of_its_folder() {
     let d = dir("escape");
     std::fs::create_dir(d.join("box")).unwrap();
-    std::fs::write(d.join("x"), "evil").unwrap();
     std::fs::write(d.join("precious"), "mine").unwrap();
-    pack(&d, &["tar", "-cf", "box/evil.tar", if cfg!(windows) { "-s,^x$,../precious," } else { "--transform=s,^x$,../precious," }, "-P", "x"]);
-    let r = go(&d.join("box/evil.tar"), "");
-    assert_eq!(std::fs::read_to_string(d.join("precious")).unwrap(), "mine", "{r:?}");
-    assert!(r.is_err() && names(&d.join("box")) == ["evil.tar"], "{r:?}");
+    // Windows also goes up with the other slash.
+    for name in if cfg!(windows) { &["../precious", "..\\precious"][..] } else { &["../precious"] } {
+        std::fs::write(d.join("box/evil.tar"), tar(name, b"evil")).unwrap();
+        pack(&d, &["tar", "-tf", "box/evil.tar"]);
+        let r = go(&d.join("box/evil.tar"), "");
+        assert_eq!(std::fs::read_to_string(d.join("precious")).unwrap(), "mine", "{name}: {r:?}");
+        assert!(r.is_err() && names(&d.join("box")) == ["evil.tar"], "{name}: {r:?}");
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }
 
