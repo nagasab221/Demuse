@@ -279,7 +279,7 @@ impl App {
         slot.spacing_mut().item_spacing.x = 2.0;
         let ui = &mut slot;
         if primary(ui, Icon::Plus, "Add").on_hover_text("Any link, or a torrent file. Ctrl+V works everywhere").clicked() {
-            self.adding = Some(String::new());
+            self.start_adding(ui.ctx());
         }
         ui.add_space(8.0);
         ui.painter().vline(ui.cursor().left(), bar.center().y - 8.0..=bar.center().y + 8.0, Stroke::new(1.0, p.line));
@@ -423,7 +423,7 @@ impl App {
         ui.painter().text(pos2(c.x, y), Align2::CENTER_CENTER, "Paste a link", theme::semibold(14.0), p.ink);
         ui.painter().text(pos2(c.x, y + 21.0), Align2::CENTER_CENTER, "Ctrl+V works anywhere: files, torrents, videos, MEGA", theme::sans(12.5), p.sub);
         if r.clicked() {
-            self.adding = Some(String::new());
+            self.start_adding(ui.ctx());
         }
     }
 

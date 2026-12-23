@@ -176,6 +176,9 @@ pub struct App {
     front: Side,
     /// The box for links, while it's open.
     adding: Option<String>,
+    /// For so many frames, what comes from the clipboard was asked for by the
+    /// box itself.
+    offer: u8,
     tool: Option<Tool>,
     /// The custom limit while it's being typed.
     custom: Option<String>,
@@ -205,6 +208,7 @@ impl App {
             section: 0,
             front: Side::Files,
             adding: None,
+            offer: 0,
             tool: None,
             thumbs: thumbs::Thumbs::new(vids.clone(), window.clone()),
             eng,
@@ -747,6 +751,7 @@ impl App {
             ui.set_style(ctx.global_style());
         }
         self.poll_inbox(&ctx);
+        self.take_offer(&ctx);
         // A link pasted anywhere counts, not just into the box.
         if self.picker.is_none() && !self.asking() && ctx.memory(|m| m.focused()).is_none() {
             let pasted = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }));
@@ -885,21 +890,47 @@ impl App {
         ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("dialog-x"))).is_some()
     }
 
+    /// Opens the box for links, and looks whether there's one to put into it.
+    fn start_adding(&mut self, ctx: &egui::Context) {
+        (self.adding, self.offer) = (Some(String::new()), 3);
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        ctx.request_repaint();
+    }
+
+    /// Puts what was copied into the box if it's a link. It's selected, so that
+    /// anything typed or pasted takes its place.
+    fn take_offer(&mut self, ctx: &egui::Context) {
+        if self.offer == 0 {
+            return;
+        }
+        self.offer -= 1;
+        ctx.request_repaint();
+        let mut got = None;
+        ctx.input_mut(|i| i.events.retain(|e| if let egui::Event::Paste(t) = e { got = Some(t.clone()); false } else { true }));
+        let Some(text) = got else { return };
+        self.offer = 0;
+        if let (Some(t), Some(links)) = (&mut self.adding, only_links(&text)) {
+            if t.is_empty() {
+                w::select_all(ctx, egui::Id::new("link"), &links);
+                *t = links;
+            }
+        }
+    }
+
     /// The box for links. What's in it decides where it leads. Returns false
     /// once it's done with.
     fn add_box(&mut self, ui: &mut Ui, p: &Palette, text: &mut String) -> bool {
         header(ui, p, "Add", "");
-        let before = text.len();
         let r = w::field(ui, "link", text, "Paste a link", ui.available_width());
-        if before == 0 && text.is_empty() && !r.has_focus() {
+        if text.is_empty() && !r.has_focus() {
             r.request_focus();
         }
         ui.add_space(6.0);
         ui.label(RichText::new("Files, torrents, videos, MEGA or Google Drive, one or more at a time").font(theme::sans(12.0)).color(p.sub));
         ui.add_space(14.0);
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        // A whole link arriving at once was pasted: open it right away.
-        let pasted = r.changed() && text.len() > before + 12 && has_link(text);
+        // A link that's pasted opens right away.
+        let pasted = r.has_focus() && has_link(text) && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
         let some = !text.trim().is_empty();
         let mut keep = true;
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -996,6 +1027,20 @@ fn has_link(text: &str) -> bool {
     !crate::mega::link::find_all(text).is_empty() || !video::link::find_all(text).is_empty() || !tpicker::sources(text).0.is_empty()
 }
 
+/// What was copied, if it's links and nothing else, on one line.
+fn only_links(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 20_000 {
+        return None;
+    }
+    // A torrent file, whose path may have spaces in it.
+    if !text.contains('\n') && (text.starts_with('/') || text.starts_with("file://")) {
+        return has_link(text).then(|| text.into());
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.iter().all(|w| has_link(w)).then(|| words.join(" "))
+}
+
 /// Whether nothing else than torrents was given.
 fn torrents_only(rest: &str, torrents: bool) -> bool {
     torrents && rest.is_empty()
@@ -1014,4 +1059,21 @@ fn short_path(p: &std::path::Path) -> String {
 /// Rounded down, so it only says 100% when that's true.
 fn percent(done: u64, size: u64) -> String {
     if done >= size { "100%".into() } else { format!("{:.1}%", (done as f64 / size as f64 * 1000.0).floor() / 10.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::only_links;
+
+    #[test]
+    fn only_links_are_offered() {
+        let magnet = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&dn=x";
+        for good in ["https://example.org/a.zip", "https://youtu.be/dQw4w9WgXcQ", magnet, "/home/me/My files/a b.torrent"] {
+            assert_eq!(only_links(&format!(" {good}\n")).as_deref(), Some(good));
+        }
+        assert_eq!(only_links("https://a.org/1\n\nhttps://a.org/2").as_deref(), Some("https://a.org/1 https://a.org/2"));
+        for bad in ["", "hello", "my password 123", "look at https://example.org/a.zip", "/home/me/notes.txt", "https://", "magnet:"] {
+            assert_eq!(only_links(bad), None, "{bad}");
+        }
+    }
 }

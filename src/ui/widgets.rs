@@ -303,7 +303,7 @@ pub fn select_all_on_focus(ui: &Ui, r: &Response, text: &str) {
     }
 }
 
-fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+pub fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
     if let Some(mut s) = egui::text_edit::TextEditState::load(ctx, id) {
         use egui::text::{CCursor, CCursorRange};
         s.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()))));
