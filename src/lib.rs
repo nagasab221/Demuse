@@ -5,6 +5,7 @@ pub mod engine;
 pub mod fmt;
 #[cfg(feature = "gui")]
 pub mod install;
+pub mod login;
 pub mod mega;
 pub mod net;
 pub mod order;
@@ -14,3 +15,4 @@ pub mod single;
 #[cfg(feature = "gui")]
 pub mod ui;
 pub mod video;
+pub mod web;

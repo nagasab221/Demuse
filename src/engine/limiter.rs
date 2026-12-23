@@ -1,8 +1,11 @@
-//! One speed limit shared by every connection.
+//! One speed limit shared by every connection, and a crawl to fall back to.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Bytes per second in snail mode, for everything together.
+pub const SNAIL: u64 = 30 * 1024;
 
 #[derive(Debug)]
 pub struct Limiter {
@@ -10,17 +13,41 @@ pub struct Limiter {
     rate: AtomicU64,
     /// Bytes that may pass now (negative: owed) and when that was true.
     bucket: Mutex<(f64, Instant)>,
+    snail: AtomicBool,
+    changed: Mutex<Option<Instant>>,
 }
 
 impl Limiter {
     pub fn new(rate: u64) -> Limiter {
-        Limiter { rate: rate.into(), bucket: Mutex::new((0.0, Instant::now())) }
+        Limiter { rate: rate.into(), bucket: Mutex::new((0.0, Instant::now())), snail: false.into(), changed: Mutex::new(None) }
     }
 
-    pub fn set(&self, rate: u64) {
-        self.rate.store(rate, Ordering::Relaxed);
+    /// In snail mode every connection stays open and gets a little.
+    pub fn set(&self, rate: u64, snail: bool) {
+        let rate = if snail { SNAIL } else { rate };
+        self.snail.store(snail, Ordering::Relaxed);
+        if self.rate.swap(rate, Ordering::Relaxed) == rate {
+            return;
+        }
+        *self.changed.lock().unwrap() = Some(Instant::now());
         // Forget old debt, so loosening a limit works at once.
         *self.bucket.lock().unwrap() = (0.0, Instant::now());
+    }
+
+    /// How many of the last speeds, taken every half a second and each the mean
+    /// of three, tell what's to come: none from before the limit changed.
+    pub fn telling(&self, of: usize) -> usize {
+        let since = self.changed.lock().unwrap().map_or(f64::MAX, |t| t.elapsed().as_secs_f64());
+        of.min(((since - 3.0).max(0.0) * 2.0) as usize)
+    }
+
+    pub fn snail(&self) -> bool {
+        self.snail.load(Ordering::Relaxed)
+    }
+
+    /// How much to read at a time, so that all connections get their turn.
+    pub fn step(&self) -> usize {
+        if self.snail() { 4 * 1024 } else { 32 * 1024 }
     }
 
     pub fn on(&self) -> bool {
@@ -70,7 +97,7 @@ mod tests {
         // 6.4 MB at 4 MB/s is 1.6 s.
         let secs = t.elapsed().as_secs_f64();
         assert!((1.4..2.0).contains(&secs), "{secs}");
-        l.set(0);
+        l.set(0, false);
         let t = Instant::now();
         l.pay(100_000_000, &stop);
         assert!(t.elapsed() < Duration::from_millis(50));

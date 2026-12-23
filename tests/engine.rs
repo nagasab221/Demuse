@@ -608,3 +608,35 @@ fn sleeps_once_when_everything_has_finished() {
     assert!(off(&e.view()), "only that once");
     e.shutdown();
 }
+
+#[test]
+fn another_upload_of_the_same_file_continues_it() {
+    let (f, mut other) = (data(6_000_000, 70), data(6_000_000, 71));
+    other[..100].copy_from_slice(&f[..100]);
+    let m = Mega::start(vec![
+        ("aaaaaaaa", remote("a.bin", f.clone(), 1)), ("bbbbbbbb", remote("renamed.bin", f.clone(), 2)), ("cccccccc", remote("a.bin", other, 3)),
+    ], vec![ip(i64::MAX, 0, 300_000)]);
+    let b = Bench::new("kin");
+    let l = list(&m);
+    let file = |h: &str| l.files.iter().find(|f| f.handle == h).unwrap().clone();
+    let e = b.engine(&m, |_| {});
+    let no = AtomicBool::new(false);
+    e.add(&l, &[file("aaaaaaaa")], &b.out());
+    let v = wait(&e, 20, "a part of it", |v| v.rows[0].done > 2_000_000);
+    let id = v.rows[0].id;
+    e.pause(&[id]);
+    let had = e.view().rows[0].done;
+
+    let kins = e.kin(&[file("cccccccc"), file("bbbbbbbb")], &no);
+    assert_eq!(kins.iter().map(|(i, k)| (*i, k.id, k.same, k.going)).collect::<Vec<_>>(), [(1, id, false, false)], "only the one with the same contents");
+    let kins = e.kin(&[file("aaaaaaaa")], &no);
+    assert!(kins[0].1.same);
+    let before = m.served();
+    e.adopt(id, &file("bbbbbbbb"));
+    wait(&e, 30, "the rest", all_done);
+    let done = std::fs::read(b.out().join("Test share/Completed/a.bin")).unwrap();
+    assert!(done == f, "under its first name, and whole");
+    let more = m.served() - before;
+    assert!(more < 6_000_000 - had + 800_000, "{more} for the {} missing", 6_000_000 - had);
+    e.shutdown();
+}

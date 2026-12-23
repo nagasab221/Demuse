@@ -12,7 +12,7 @@ const TOP: f32 = 52.0;
 const ROW: f32 = 30.0;
 /// The square with a download's icon, and where names start after it.
 const TILE: f32 = 34.0;
-const NAME: f32 = 6.0 + TILE + 12.0;
+pub(super) const NAME: f32 = 6.0 + TILE + 12.0;
 const INDENT: f32 = 16.0;
 /// Room for a row's buttons.
 pub(super) const ACTS: f32 = 76.0;
@@ -83,6 +83,7 @@ enum Act {
     High(bool),
     Next,
     Copy,
+    Relink,
     Remove,
 }
 
@@ -290,7 +291,7 @@ impl App {
         let ctx = ui.ctx();
         // Not while typing, or with a menu or a question open.
         let menu = self.list.menu.is_some() || self.list.blank_menu.is_some() || egui::Popup::is_any_open(ctx);
-        if ctx.memory(|m| m.focused()).is_some() || menu || self.removing.is_some() || v.power_in.is_some() || v.notice.is_some() {
+        if ctx.memory(|m| m.focused()).is_some() || menu || self.asking() || v.power_in.is_some() || v.notice.is_some() {
             return;
         }
         let key = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
@@ -456,6 +457,7 @@ impl App {
             Act::Retry => self.eng.resume(&only(Status::Failed)),
             Act::High(on) => self.eng.set_high(&ids, on),
             Act::Next => self.eng.move_to_top(&ids),
+            Act::Relink => self.relink = Some(relink::Relink::new(Side::Mega, first.id, &first.name)),
             Act::Copy => ctx.copy_text(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join("\n")),
             Act::Remove => self.ask_remove(v, &rows),
         }
@@ -473,7 +475,7 @@ impl App {
                 None if rows.len() == 1 => ("Remove this file?", rows[0].name.clone()),
                 None => ("Remove these files?", format!("{} files", rows.len())),
             };
-            self.removing = Some(Removal { ids, question, name, lost: done, kept: rows.len() - open.len(), videos: false });
+            self.removing = Some(Removal { ids, question, name, lost: done, kept: rows.len() - open.len(), side: Side::Mega, anew: false });
         } else {
             self.eng.remove(&ids);
         }
@@ -494,7 +496,7 @@ impl App {
         let (word, color) = if o.speed > 512.0 {
             // Its share of the figures above, so the two never disagree.
             let share = o.speed / v.ops.iter().map(|o| o.speed).sum::<f64>();
-            let lately = typical(v) * share;
+            let lately = self.typical(v) * share;
             let left = if lately > 2048.0 && !v.settings.paused { format!(" · {}", fmt::time(((o.size - o.done) as f64 / lately) as u64)) } else { String::new() };
             (fmt::speed(v.speed * share) + &left, p.ink)
         } else if o.left == 0 && o.failed > 0 {
@@ -790,6 +792,9 @@ fn acts(rows: &[&Row]) -> Vec<(&'static str, Act, Mark<'static>)> {
     if any(&[Status::Queued, Status::Paused]) {
         v.push(("Download next", Act::Next, Mark::None));
     }
+    if rows.len() == 1 && !open.is_empty() {
+        v.push(("Change link", Act::Relink, Mark::None));
+    }
     v.push((if rows.len() == 1 { "Copy name" } else { "Copy names" }, Act::Copy, Mark::None));
     v.push((if all_done { "Take off the list" } else { "Remove" }, Act::Remove, Mark::Key("Del")));
     v
@@ -845,7 +850,7 @@ pub(super) fn backdrop(ui: &Ui, p: &Palette, rect: Rect, over: bool, selected: b
 }
 
 /// The square with a download's icon.
-fn tile(ui: &Ui, p: &Palette, rect: Rect, icon: Icon) {
+pub(super) fn tile(ui: &Ui, p: &Palette, rect: Rect, icon: Icon) {
     let at = Rect::from_center_size(pos2(rect.left() + 6.0 + TILE / 2.0, rect.center().y), egui::Vec2::splat(TILE));
     ui.painter().rect_filled(at, 8, p.pill);
     icons::paint_large(ui.painter(), at.center(), icon, 1.25, p.sub);

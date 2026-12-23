@@ -5,6 +5,8 @@ use super::*;
 use crate::video::link;
 use crate::video::ytdlp::{self, Found, Item, Quality, Subs, Trouble};
 use crate::video::Wish;
+use crate::web::{Entry, Kin};
+use super::relink::Ask;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -19,9 +21,12 @@ struct Pick {
     /// On the list already, or in the folder.
     queued: bool,
     have: bool,
+    kin: Option<Kin>,
 }
 
 pub struct VPicker {
+    /// What to download as it is if there's no video on it.
+    pages: Vec<Entry>,
     rx: Receiver<(usize, Result<Found, Trouble>)>,
     cancel: Arc<AtomicBool>,
     links: Vec<String>,
@@ -55,7 +60,7 @@ impl VPicker {
     pub fn open(eng: &Engine, vids: &Arc<Videos>, links: Vec<String>, window: Arc<Mutex<Option<egui::Context>>>) -> VPicker {
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let login = eng.with_settings(|s| s.video_login);
+        let login = eng.with_settings(|s| s.login);
         let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for _ in 0..links.len().min(3) {
             let (tx, c, vids, links, next, window) = (tx.clone(), cancel.clone(), vids.clone(), links.clone(), next.clone(), window.clone());
@@ -76,6 +81,7 @@ impl VPicker {
             });
         }
         eng.with_settings(|s| VPicker {
+            pages: vec![],
             rx,
             cancel,
             left: links.len(),
@@ -96,6 +102,14 @@ impl VPicker {
         })
     }
 
+    /// Looks for videos on web pages.
+    pub fn open_pages(eng: &Engine, vids: &Arc<Videos>, pages: Vec<Entry>, window: Arc<Mutex<Option<egui::Context>>>) -> VPicker {
+        let links = pages.iter().map(|e| e.link.clone()).collect();
+        let mut pk = VPicker::open(eng, vids, links, window);
+        pk.pages = pages;
+        pk
+    }
+
     pub fn set_dest(&mut self, dir: &std::path::Path, vids: &Videos) {
         self.dest = dir.display().to_string();
         self.recheck(vids);
@@ -105,7 +119,8 @@ impl VPicker {
         self.picks.len() == 1
     }
 
-    fn poll(&mut self, vids: &Videos, eng: &Engine) {
+    /// Returns true once, when all links have been looked at.
+    fn poll(&mut self, vids: &Videos, eng: &Engine) -> bool {
         while let Ok((i, r)) = self.rx.try_recv() {
             self.left -= 1;
             match r {
@@ -117,7 +132,7 @@ impl VPicker {
             }
         }
         if self.left > 0 || self.ready {
-            return;
+            return false;
         }
         self.ready = true;
         let found: Vec<Found> = self.parts.drain(..).flatten().collect();
@@ -125,8 +140,10 @@ impl VPicker {
             (self.list, self.cut) = (one.list.clone(), one.cut);
         }
         for item in found.into_iter().flat_map(|f| f.items) {
-            let queued = vids.waiting_for(&item);
-            self.picks.push(Pick { on: !queued && !item.live && !(item.vod && self.list.is_some()), item, queued, have: false });
+            // One that's still coming needs no question.
+            let kin = vids.kin(&item).filter(|k| !k.going);
+            let queued = vids.waiting_for(&item) && kin.is_none();
+            self.picks.push(Pick { kin, on: !queued && !item.live && !(item.vod && self.list.is_some()), item, queued, have: false });
         }
         if self.single() {
             self.picks[0].on = !self.picks[0].item.live;
@@ -135,6 +152,7 @@ impl VPicker {
             self.subs = eng.with_settings(|s| s.video_subs.clone()).and_then(|s| same_language(&i.subs, &s));
         }
         self.recheck(vids);
+        true
     }
 
     /// Unticks a playlist's videos that are in the chosen folder already.
@@ -210,7 +228,7 @@ fn caption(ui: &mut Ui, text: &str) {
 }
 
 /// A button that opens a menu, showing what's chosen.
-fn drop_down(ui: &mut Ui, text: &str) -> egui::Response {
+pub(super) fn drop_down(ui: &mut Ui, text: &str) -> egui::Response {
     let p = w::pal(ui);
     let g = ui.painter().layout_no_wrap(text.into(), theme::medium(12.5), Color32::PLACEHOLDER);
     let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 34.0, 28.0), Sense::click());
@@ -224,8 +242,12 @@ fn drop_down(ui: &mut Ui, text: &str) -> egui::Response {
 impl App {
     pub(super) fn pick_video(&mut self, ui: &mut Ui, p: &Palette) {
         let Some(mut pk) = self.vpicker.take() else { return };
-        pk.poll(&self.vids, &self.eng);
-        let menu = egui::Popup::is_any_open(ui.ctx());
+        if pk.poll(&self.vids, &self.eng) && pk.single() {
+            if let Some(k) = pk.picks[0].kin.clone() {
+                self.ask = Some(Ask { side: Side::Videos, kins: vec![(0, k)], then: false });
+            }
+        }
+        let menu = egui::Popup::is_any_open(ui.ctx()) || self.asking();
         let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !menu && self.folder_choice.is_none();
         if !pk.picks.is_empty() {
             close |= if pk.single() { self.pick_one(ui, p, &mut pk, menu) } else { self.pick_several(ui, p, &mut pk, menu) };
@@ -253,13 +275,16 @@ impl App {
     }
 
     fn cant_open(&mut self, ui: &mut Ui, p: &Palette, pk: &mut VPicker, t: &Trouble) -> bool {
-        let on = self.eng.with_settings(|s| s.video_login);
+        let (on, key) = self.eng.with_settings(|s| (s.login, s.browser.clone()));
+        let browser = self.browser_name(&key);
+        let page = pk.pages.iter().any(|e| e.source.is_some()) && matches!(t, Trouble::Final(_) | Trouble::Missing);
         let ask = *t == Trouble::Login && !on;
-        header(ui, p, if ask { "This one needs a login" } else { "Can't open this link" }, "");
+        header(ui, p, if ask { "This one needs a login" } else if page { "No video found on this page" } else { "Can't open this link" }, "");
         ui.add_space(4.0);
         let text = match t {
-            Trouble::Login if on => "The site wants a login, and the one from Firefox didn't do. Check that you're logged in to it there, then try again.".to_string(),
-            Trouble::Login => "The site only shows this to people who are logged in. If you're logged in to it in Firefox, Demuse can use that login. It only goes to the site itself, and only when the site asks for one.".to_string(),
+            _ if page && *t != Trouble::Missing => "This link leads to a web page, not to a file. For a file, copy the link of its download button instead.".to_string(),
+            Trouble::Login if on => format!("The site wants a login, and the one from {browser} didn't do. Check that you're logged in to it there, then try again."),
+            Trouble::Login => format!("The site only shows this to people who are logged in. If you're logged in to it in {browser}, Demuse can use that login. It only goes to the site itself, and only when the site asks for one."),
             Trouble::Missing => format!("yt-dlp isn't installed. It's what downloads the videos. Install it with:\n{}", INSTALL),
             t => t.to_string(),
         };
@@ -273,16 +298,26 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let again = if ask {
-                let yes = w::button(ui, "Use my Firefox login", Kind::Primary, true).clicked();
+                let yes = w::button(ui, "Use my login", Kind::Primary, true).clicked();
                 if yes {
-                    self.eng.set(|s| s.video_login = true);
+                    self.eng.set(|s| s.login = true);
                 }
                 yes
             } else {
                 !pk.links.is_empty() && w::button(ui, "Try again", Kind::Primary, true).clicked()
             };
             if again {
-                self.vpicker = Some(VPicker::open(&self.eng, &self.vids, pk.links.clone(), self.window.clone()));
+                let mut new = VPicker::open(&self.eng, &self.vids, pk.links.clone(), self.window.clone());
+                new.pages = std::mem::take(&mut pk.pages);
+                self.vpicker = Some(new);
+            }
+            if page && w::button(ui, "Download the page itself", Kind::Soft, true).clicked() {
+                let named = |e: Entry| if e.name.to_lowercase().ends_with(".html") { e } else { Entry { name: format!("{}.html", e.name), ..e } };
+                let all: Vec<Entry> = pk.pages.drain(..).filter(|e| e.source.is_some()).map(named).collect();
+                let dest = self.eng.with_settings(|s| s.file_dest.clone());
+                self.files.add(&all, &dest, None);
+                self.go_to(Page::Downloads);
+                return true;
             }
             if *t == Trouble::Missing && w::button(ui, "Copy command", Kind::Soft, true).clicked() {
                 ui.ctx().copy_text(INSTALL.into());
@@ -556,15 +591,39 @@ impl App {
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             let start = w::button(ui, label, Kind::Primary, can).clicked() || enter && can;
             if start {
-                let items: Vec<Item> = pk.picks.iter().filter(|k| k.on).map(|k| k.item.clone()).collect();
-                if self.vids.add(&items, &pk.wish()) == 0 {
-                    self.eng.notify("That's already on the list, in the same quality.".into());
+                let kins: Vec<(usize, Kin)> = pk.picks.iter().enumerate().filter(|(_, k)| k.on).filter_map(|(i, k)| Some((i, k.kin.clone()?))).collect();
+                if !kins.is_empty() {
+                    self.ask = Some(Ask { side: Side::Videos, kins, then: true });
+                    return false;
                 }
-                self.filter_videos = Filter::All;
+                self.add_videos(pk, &[]);
             }
             start | w::button(ui, "Cancel", Kind::Soft, true).clicked()
         })
         .inner
+    }
+
+    fn add_videos(&mut self, pk: &VPicker, except: &[usize]) {
+        let items: Vec<Item> = pk.picks.iter().enumerate().filter(|(i, k)| k.on && !except.contains(i)).map(|(_, k)| k.item.clone()).collect();
+        if self.vids.add(&items, &pk.wish()) == 0 && except.is_empty() {
+            self.eng.notify("That's already on the list, in the same quality.".into());
+        }
+        self.cards[Side::Videos as usize].show_all();
+    }
+
+    pub(super) fn settle_videos(&mut self, ask: &Ask, yes: bool) {
+        let Some(mut pk) = self.vpicker.take() else { return };
+        if yes {
+            ask.kins.iter().for_each(|(i, k)| self.vids.adopt(k.id, &pk.picks[*i].item));
+            self.cards[Side::Videos as usize].show_all();
+        }
+        if ask.then {
+            let except: Vec<usize> = if yes { ask.kins.iter().map(|k| k.0).collect() } else { vec![] };
+            self.add_videos(&pk, &except);
+        } else if !yes {
+            pk.picks.iter_mut().for_each(|k| k.kin = None);
+            self.vpicker = Some(pk);
+        }
     }
 }
 

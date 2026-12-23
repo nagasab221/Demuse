@@ -1,15 +1,17 @@
 //! The window. It holds no download state of its own: every frame draws a
 //! fresh [`View`] from the engine, and clicks call the engine back.
 
+mod cards;
 mod chrome;
+mod dpicker;
 mod list;
 mod panels;
 mod picker;
+mod relink;
 #[cfg(debug_assertions)]
 mod testing;
 mod thumbs;
 pub mod tray;
-mod videos;
 mod vpicker;
 
 use crate::engine::store::Status;
@@ -20,6 +22,7 @@ use crate::ui::theme::{self, mix, Palette, ThemeChoice};
 use crate::ui::widgets::{self as w, Kind, Mark};
 use crate::fmt;
 use crate::video::{self, Videos};
+use crate::web::Files;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, Ui};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
@@ -33,8 +36,9 @@ const SIDE: f32 = 20.0;
 const INSTALL: &str = "sudo pacman -S --needed yt-dlp ffmpeg deno python-curl_cffi";
 const PRESETS: [u64; 5] = [0, 256 * KB, 512 * KB, 1024 * KB, 2048 * KB];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Filter {
+    #[default]
     All,
     Active,
     Waiting,
@@ -68,12 +72,23 @@ impl Filter {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    /// The videos, or while `App::vpicker` is there, choosing from a link.
+    /// Ordinary downloads, or while `App::dpicker` is there, choosing from a
+    /// link.
+    Downloads,
+    /// The same for videos, with `App::vpicker`.
     Videos,
     /// The same for MEGA, with `App::picker`.
     Mega,
     Proxies,
     Settings,
+}
+
+/// The three lists of downloads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Side {
+    Files = 0,
+    Videos = 1,
+    Mega = 2,
 }
 
 /// Files waiting for a yes before they're removed.
@@ -85,13 +100,16 @@ struct Removal {
     /// Unfinished data that would be deleted, and finished files that stay.
     lost: u64,
     kept: usize,
-    /// They're videos, not MEGA's files.
-    videos: bool,
+    side: Side,
+    /// They're begun anew instead.
+    anew: bool,
 }
 
 /// What a folder is being chosen for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Folder {
+    File,
+    FilePicker,
     Mega,
     MegaPicker,
     Video,
@@ -111,9 +129,15 @@ struct Figures<'a> {
 pub struct App {
     eng: Arc<Engine>,
     vids: Arc<Videos>,
+    files: Arc<Files>,
+    dpicker: Option<dpicker::DPicker>,
+    /// The lists of ordinary downloads and of videos.
+    cards: [cards::CardList; 2],
+    ask: Option<relink::Ask>,
+    relink: Option<relink::Relink>,
+    /// The browsers that logins can come from, once that was looked up.
+    browsers: Option<Vec<crate::login::Browser>>,
     vpicker: Option<vpicker::VPicker>,
-    vlist: videos::VList,
-    filter_videos: Filter,
     thumbs: thumbs::Thumbs,
     /// What's not installed, and when that was looked up.
     missing: (Vec<&'static str>, Option<std::time::Instant>),
@@ -138,15 +162,20 @@ pub struct App {
 }
 
 impl App {
-    fn new(eng: Arc<Engine>, vids: Arc<Videos>, link: Option<String>, inbox: Receiver<tray::Msg>, window: Arc<Mutex<Option<egui::Context>>>, tray_shown: Arc<AtomicBool>) -> App {
+    #[allow(clippy::too_many_arguments)]
+    fn new(eng: Arc<Engine>, vids: Arc<Videos>, files: Arc<Files>, link: Option<String>, inbox: Receiver<tray::Msg>, window: Arc<Mutex<Option<egui::Context>>>, tray_shown: Arc<AtomicBool>) -> App {
         let mut app = App {
-            page: if eng.with_settings(|s| s.on_videos) { Page::Videos } else { Page::Mega },
+            page: Page::Downloads,
             thumbs: thumbs::Thumbs::new(vids.clone(), window.clone()),
             eng,
             vids,
+            files,
+            dpicker: None,
+            cards: Default::default(),
+            ask: None,
+            relink: None,
+            browsers: None,
             vpicker: None,
-            vlist: Default::default(),
-            filter_videos: Filter::All,
             missing: (vec![], None),
             applied: None,
             link: String::new(),
@@ -178,28 +207,55 @@ impl App {
             return;
         }
         self.link.clear();
-        let (mega, videos) = (video::link::mega(text), video::link::find_all(text));
-        if mega || videos.is_empty() && self.page != Page::Videos {
-            self.picker = Some(picker::Picker::open(&self.eng, text.trim()));
-            self.go_to(Page::Mega);
+        self.ask = None;
+        let mega = video::link::mega(text);
+        let mut all = video::link::find_all(text);
+        let word = text.trim();
+        if !mega && all.is_empty() {
+            if ["magnet:", "ftp:", "sftp:"].iter().any(|s| word.contains(s)) {
+                self.eng.notify("Demuse can't open magnet or FTP links. A torrent program such as qBittorrent, or your file manager, can.".into());
+                return;
+            }
+            // Typed by hand, most likely.
+            all = video::link::find_all(&format!("https://{word}"));
+            if word.contains(char::is_whitespace) || all.is_empty() {
+                self.eng.notify("That isn't a link.".into());
+                return;
+            }
         }
-        if !videos.is_empty() || !mega && self.page == Page::Videos {
+        let (videos, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|l| video::link::known(l));
+        // What came last is shown in the end, so MEGA's come first.
+        if !others.is_empty() {
+            self.dpicker = Some(dpicker::DPicker::open(&self.eng, &self.files, others, self.window.clone()));
+            self.go_to(Page::Downloads);
+        }
+        if !videos.is_empty() {
             self.vpicker = Some(vpicker::VPicker::open(&self.eng, &self.vids, videos, self.window.clone()));
             self.go_to(Page::Videos);
         }
+        if mega {
+            self.picker = Some(picker::Picker::open(&self.eng, word));
+            self.go_to(Page::Mega);
+        }
+    }
+
+    /// Where links are waiting for a choice.
+    fn picking(&self) -> [bool; 3] {
+        [self.dpicker.is_some(), self.vpicker.is_some(), self.picker.is_some()]
     }
 
     fn go_to(&mut self, page: Page) {
         self.page = page;
-        if matches!(page, Page::Videos | Page::Mega) {
-            let on = page == Page::Videos;
-            if self.eng.with_settings(|s| s.on_videos) != on {
-                self.eng.set(|s| s.on_videos = on);
-            }
-        }
+        self.browsers = None;
     }
 
-    /// The box for links, the same on both pages. What's pasted decides where
+    /// The browser that logins come from, by name.
+    fn browser_name(&mut self, key: &str) -> String {
+        let all = self.browsers.get_or_insert_with(crate::login::browsers);
+        all.iter().find(|b| b.key == key).or(all.first()).map_or("your browser".into(), |b| b.name.into())
+    }
+
+    /// The box for links, the same on all three pages. What's pasted decides where
     /// it leads.
     fn link_box(&mut self, ui: &mut Ui, hint: &str) {
         ui.horizontal(|ui| {
@@ -224,12 +280,20 @@ impl App {
         self.missing.0.clone()
     }
 
-    fn video_view(&self) -> video::View {
+    /// The lists of ordinary downloads and of videos.
+    fn both(&self, v: &View) -> [cards::Cards; 2] {
+        let (files, videos) = (v.settings.downloads_paused, v.settings.videos_paused);
         #[cfg(debug_assertions)]
         if std::env::var_os("DEMUSE_DEMO").is_some() {
-            return testing::demo_videos();
+            return [cards::Cards::files(testing::demo_files(), files, 60), cards::Cards::videos(testing::demo_videos(), videos, 60)];
         }
-        self.vids.view()
+        let n = self.eng.limiter().telling(60);
+        [cards::Cards::files(self.files.view(), files, n), cards::Cards::videos(self.vids.view(), videos, n)]
+    }
+
+    /// The speed lately, for steady estimates.
+    fn typical(&self, v: &View) -> f64 {
+        average(&v.history[v.history.len().saturating_sub(self.eng.limiter().telling(60))..])
     }
 
     fn view(&self) -> View {
@@ -243,19 +307,20 @@ impl App {
     // ── Around the pages ─────────────────────────────────────────────────────
 
     /// The pages down the left; a pill slides to the current one.
-    fn rail(&mut self, ui: &mut Ui, p: &Palette, v: &View, vv: &video::View) {
+    fn rail(&mut self, ui: &mut Ui, p: &Palette, v: &View, both: &[cards::Cards; 2]) {
         egui::Panel::left("rail").exact_size(RAIL).resizable(false).frame(egui::Frame::NONE.fill(p.sunken)).show_separator_line(false).show(ui, |ui| {
             let bar = ui.max_rect();
             let x = bar.center().x;
             chrome::drag_region(ui, bar, "rail-drag");
-            icons::mark(ui.painter(), pos2(x, bar.top() + 25.0), 22.0, p.accent, p.sunken);
+            icons::mark(ui.painter(), pos2(x, bar.top() + 25.0), 23.0, p.accent, Color32::WHITE);
             let spots = [
-                (Page::Videos, Icon::Video, "Videos", bar.top() + 78.0),
-                (Page::Mega, Icon::Mega, "MEGA", bar.top() + 132.0),
-                (Page::Proxies, Icon::Relay, "Proxies", bar.top() + 186.0),
+                (Page::Downloads, Icon::Download, "Downloads", bar.top() + 76.0),
+                (Page::Videos, Icon::Video, "Videos", bar.top() + 127.0),
+                (Page::Mega, Icon::Mega, "MEGA", bar.top() + 178.0),
+                (Page::Proxies, Icon::Relay, "Proxies", bar.top() + 229.0),
                 (Page::Settings, Icon::Gear, "Settings", bar.bottom() - 34.0),
             ];
-            let size = vec2(56.0, 48.0);
+            let size = vec2(60.0, 47.0);
             // Measured from the nearer end, so resizing the window doesn't set it sliding.
             let at = spots.iter().position(|s| s.0 == self.page).unwrap_or(0);
             let t = ui.ctx().animate_value_with_time(egui::Id::new("rail-pill"), at as f32, 0.18);
@@ -271,7 +336,8 @@ impl App {
                 ui.painter().text(rect.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, name, theme::sans(10.5), ink);
                 // Something is going on there.
                 let busy = match page {
-                    Page::Videos => vv.rows.iter().any(|r| matches!(r.j.status, Status::Active | Status::Checking)),
+                    Page::Downloads => both[0].active(),
+                    Page::Videos => both[1].active(),
                     Page::Mega => v.rows.iter().any(|r| matches!(r.status, Status::Active | Status::Checking)),
                     _ => false,
                 };
@@ -286,17 +352,38 @@ impl App {
         });
     }
 
-    /// The line at the bottom: where the data comes from, and the totals.
-    fn footer(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
-        egui::Panel::bottom("footer").exact_size(34.0).frame(egui::Frame::NONE.fill(p.card)).show_separator_line(false).show(ui, |ui| {
+    /// The line at the bottom: the limit for everything, where data comes from
+    /// or goes to, and the totals.
+    fn footer(&mut self, ui: &mut Ui, p: &Palette, v: &View, speeds: [f64; 3]) {
+        egui::Panel::bottom("footer").exact_size(38.0).frame(egui::Frame::NONE.fill(p.card)).show_separator_line(false).show(ui, |ui| {
             let bar = ui.max_rect().shrink2(vec2(SIDE, 0.0));
             ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, p.line));
-            if self.page == Page::Videos {
-                let dest = &v.settings.video_dest;
+            let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("limits").max_rect(bar).layout(Layout::left_to_right(Align::Center)));
+            slot.spacing_mut().item_spacing.x = 5.0;
+            self.limiter(&mut slot, p, v);
+            self.snail(&mut slot, p, v);
+            let left = slot.min_rect().right() + 16.0;
+            let mut right = bar.right();
+            if speeds.iter().filter(|s| **s > 512.0).count() > 1 {
+                right = ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, format!("{} in all", fmt::speed(speeds.iter().sum())), theme::sans(12.0), p.sub).left() - 14.0;
+            }
+            let bar = bar.with_min_x(left).with_max_x(right.max(left + 40.0));
+            let fits = |ui: &Ui, text: String| {
+                let mut job = egui::text::LayoutJob::simple_singleline(text, theme::sans(12.0), Color32::PLACEHOLDER);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(bar.width() - 14.0);
+                ui.painter().layout_job(job)
+            };
+            ui.painter().vline(left - 9.0, bar.center().y - 7.0..=bar.center().y + 7.0, Stroke::new(1.0, p.line));
+            if self.page == Page::Settings {
+                ui.painter().text(pos2(left, bar.center().y), Align2::LEFT_CENTER, "These limits are for everything", theme::sans(12.0), p.faint);
+                return;
+            }
+            if matches!(self.page, Page::Videos | Page::Downloads) {
+                let dest = if self.page == Page::Videos { &v.settings.video_dest } else { &v.settings.file_dest };
                 let free = crate::engine::free_space(dest).map(|n| format!(" · {} free", fmt::size(n))).unwrap_or_default();
-                let g = ui.painter().layout_no_wrap(format!("Saves to {}{free}", short_path(dest)), theme::sans(12.0), Color32::PLACEHOLDER);
+                let g = fits(ui, format!("Saves to {}{free}", short_path(dest)));
                 let rect = Rect::from_min_size(bar.min, vec2(g.size().x, bar.height()));
-                let r = ui.interact(rect, egui::Id::new("video-folder"), Sense::click());
+                let r = ui.interact(rect, egui::Id::new("folder"), Sense::click());
                 let t = w::hover_t(ui, &r, true);
                 ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, mix(p.faint, p.ink, t));
                 if r.on_hover_text("Open the folder").clicked() {
@@ -310,7 +397,7 @@ impl App {
                 Some(false) => p.warn,
                 None => p.faint,
             };
-            let galley = ui.painter().layout_no_wrap(text, theme::sans(12.0), Color32::PLACEHOLDER);
+            let galley = fits(ui, text);
             let rect = Rect::from_min_size(bar.min, vec2(galley.size().x + 14.0, bar.height()));
             let r = ui.interact(rect, egui::Id::new("route"), Sense::click());
             let t = w::hover_t(ui, &r, true);
@@ -319,27 +406,22 @@ impl App {
             if r.clicked() {
                 self.go_to(Page::Proxies);
             }
-            let (done, size) = v.current().map_or((0, 0), |o| (o.done, o.size));
-            if size > 0 && (self.page != Page::Mega || self.picker.is_some()) {
-                let s = if done == size { format!("{} downloaded", fmt::size(size)) } else { format!("{} of {}", fmt::size(done), fmt::size(size)) };
-                ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, s, theme::sans(12.0), p.faint);
-            }
         });
     }
 
-    // ── The downloads page ───────────────────────────────────────────────────
+    // ── MEGA's page ─────────────────────────────────────────────────────
 
-    fn downloads(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+    fn mega(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
         header(ui, p, "MEGA", "");
         self.link_box(ui, "Paste a MEGA file or folder link");
         let (done, size) = v.current().map_or((0, 0), |o| (o.done, o.size));
-        self.figures(ui, p, v, &Figures { speed: v.speed, average: typical(v), history: &v.history, left: if v.settings.paused { 0 } else { size - done.min(size) } });
+        self.figures(ui, p, &Figures { speed: v.speed, average: self.typical(v), history: &v.history, left: if v.settings.paused { 0 } else { size - done.min(size) } });
         self.overall(ui, p, v);
         self.files(ui, p, v);
     }
 
-    /// Speed with its limiter, time left, and the last minute as a graph.
-    fn figures(&mut self, ui: &mut Ui, p: &Palette, v: &View, f: &Figures) {
+    /// Speed, time left, and the last minute as a graph.
+    fn figures(&mut self, ui: &mut Ui, p: &Palette, f: &Figures) {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
         let painter = ui.painter().clone();
         let base = rect.top() + 46.0;
@@ -351,11 +433,8 @@ impl App {
         let x = w::on_baseline(&painter, pos2(rect.left() - 1.0, base), &num, big(), live(f.speed >= 1024.0));
         w::on_baseline(&painter, pos2(x + 5.0, base), &unit, theme::sans(15.0), p.sub);
         w::on_baseline(&painter, pos2(rect.left(), cap), "Speed", theme::sans(12.5), p.sub);
-        let at = Rect::from_min_size(pos2(rect.left() + 126.0, rect.top() + 20.0), vec2(130.0, 28.0));
-        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(Layout::left_to_right(Align::Center)));
-        self.limiter(&mut slot, p, v);
 
-        let mut x = rect.left() + 274.0;
+        let mut x = rect.left() + 156.0;
         if f.left > 0 && f.average > 2048.0 {
             for (i, word) in fmt::time((f.left as f64 / f.average) as u64).split(' ').enumerate() {
                 let number = word.starts_with(|c: char| c.is_ascii_digit());
@@ -365,9 +444,9 @@ impl App {
         } else {
             x = w::on_baseline(&painter, pos2(x, base), "–", big(), p.faint);
         }
-        w::on_baseline(&painter, pos2(rect.left() + 274.0, cap), "Time left", theme::sans(12.5), p.sub);
+        w::on_baseline(&painter, pos2(rect.left() + 156.0, cap), "Time left", theme::sans(12.5), p.sub);
 
-        let graph = Rect::from_min_max(pos2((x + 24.0).max(rect.left() + 420.0), rect.top() + 16.0), pos2(rect.right(), cap + 2.0));
+        let graph = Rect::from_min_max(pos2((x + 24.0).max(rect.left() + 310.0), rect.top() + 16.0), pos2(rect.right(), cap + 2.0));
         if graph.width() > 60.0 {
             sparkline(ui, p, graph, f.history);
         }
@@ -422,7 +501,7 @@ impl App {
     /// The button for what to do once everything has finished.
     fn after(&mut self, ui: &mut Ui, v: &View) {
         let r = icons::toggle(ui, Icon::Power, "When everything has finished", v.power.is_some());
-        w::menu(&r, 200.0, false, |ui| {
+        w::menu(&r, 210.0, false, |ui| {
             for (to, name) in [(None, "Do nothing"), (Some(Power::Sleep), "Sleep"), (Some(Power::ShutDown), "Shut down")] {
                 if w::menu_item(ui, name, if v.power == to { Mark::Tick } else { Mark::None }) {
                     self.eng.set_power(to);
@@ -430,29 +509,44 @@ impl App {
             }
             w::menu_line(ui);
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-            ui.painter().text(pos2(rect.left() + 9.0, rect.center().y - 1.0), Align2::LEFT_CENTER, "Once, when MEGA and videos are done", theme::sans(11.5), w::pal(ui).sub);
+            ui.painter().text(pos2(rect.left() + 9.0, rect.center().y - 1.0), Align2::LEFT_CENTER, "Once, when all three lists are done", theme::sans(11.5), w::pal(ui).sub);
         });
+    }
+
+    /// Everything crawls, without anything being cut off.
+    fn snail(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let on = v.settings.snail;
+        let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 26.0), Sense::click());
+        let t = w::hover_t(ui, &resp, true);
+        let k = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, 0.12);
+        ui.painter().rect_filled(rect, 8, mix(mix(p.sunken, p.pill, t), p.accent, k));
+        icons::paint(ui.painter(), rect.center() + vec2(0.0, 0.5), Icon::Snail, mix(mix(p.sub, p.ink, t), Color32::WHITE, k));
+        let tip = if on { "Snail mode is on. Click for full speed" } else { "Snail mode: everything slows down to 30 KB/s together, but stays connected" };
+        if resp.on_hover_text(tip).clicked() {
+            self.eng.set(|s| s.snail = !on);
+        }
     }
 
     /// One button with the current limit; the choices are in its menu.
     fn limiter(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
         let now = v.settings.limit;
-        let on = now > 0;
-        let label = if on { format!("Max {}", limit_name(now)) } else { "No limit".into() };
+        let snail = v.settings.snail;
+        let on = now > 0 || snail;
+        let label = if snail { limit_name(crate::engine::limiter::SNAIL) } else if on { format!("Max {}", limit_name(now)) } else { "No limit".into() };
         let galley = ui.painter().layout_no_wrap(label, theme::medium(12.5), Color32::PLACEHOLDER);
-        let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 34.0, 28.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 34.0, 26.0), Sense::click());
         let t = w::hover_t(ui, &resp, true);
         ui.painter().rect_filled(rect, 8, mix(p.sunken, p.pill, t));
         ui.painter().galley(pos2(rect.left() + 11.0, rect.center().y - galley.size().y / 2.0), galley, if on { p.accent } else { p.ink });
         let c = pos2(rect.right() - 13.0, rect.center().y + 0.5);
-        ui.painter().add(egui::Shape::line(vec![c + vec2(-3.5, -1.8), c + vec2(0.0, 1.8), c + vec2(3.5, -1.8)], Stroke::new(1.4, p.sub)));
+        ui.painter().add(egui::Shape::line(vec![c + vec2(-3.5, 1.8), c + vec2(0.0, -1.8), c + vec2(3.5, 1.8)], Stroke::new(1.4, p.sub)));
 
         let open = w::menu(&resp, 146.0, true, |ui| {
             for n in PRESETS {
                 let name = if n == 0 { "No limit".into() } else { limit_name(n) };
-                if w::menu_item(ui, &name, if n == now { Mark::Tick } else { Mark::None }) {
+                if w::menu_item(ui, &name, if n == now && !snail { Mark::Tick } else { Mark::None }) {
                     self.custom = None;
-                    self.eng.set(|s| s.limit = n);
+                    self.eng.set(|s| (s.limit, s.snail) = (n, false));
                     ui.close();
                 }
             }
@@ -495,6 +589,7 @@ impl App {
                 self.eng.set(|s| {
                     s.custom_limit = n * KB;
                     s.limit = n * KB;
+                    s.snail = false;
                 });
             }
             if enter {
@@ -534,6 +629,12 @@ impl App {
                                 pk.set_dest(&dir, &self.vids);
                             }
                         }
+                        Folder::FilePicker => {
+                            if let Some(pk) = &mut self.dpicker {
+                                pk.set_dest(&dir);
+                            }
+                        }
+                        Folder::File => self.eng.set(|s| s.file_dest = dir),
                         Folder::Video => self.eng.set(|s| s.video_dest = dir),
                         Folder::Mega | Folder::MegaPicker => {
                             if let (Folder::MegaPicker, Some(pk)) = (what, &mut self.picker) {
@@ -637,7 +738,7 @@ impl App {
         self.poll_inbox(&ctx);
         // A link pasted anywhere counts, not just into the box.
         let choosing = self.page == Page::Mega && self.picker.is_some();
-        if !choosing && ctx.memory(|m| m.focused()).is_none() {
+        if !choosing && !self.asking() && ctx.memory(|m| m.focused()).is_none() {
             let pasted = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }));
             if let Some(t) = pasted.filter(|t| has_link(t)) {
                 self.open_link(&t);
@@ -645,32 +746,44 @@ impl App {
         }
         self.poll_folder();
 
-        let vv = self.video_view();
-        self.rail(ui, &p, &v, &vv);
-        self.footer(ui, &p, &v);
+        let both = self.both(&v);
+        let picking = self.picking();
+        self.rail(ui, &p, &v, &both);
+        self.footer(ui, &p, &v, [both[0].speed(), both[1].speed(), v.speed]);
         let page = egui::Frame::NONE.fill(p.card).inner_margin(egui::Margin { left: SIDE as i8, right: SIDE as i8, top: 0, bottom: 0 });
         egui::CentralPanel::default().frame(page).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match self.page {
+                Page::Downloads if self.dpicker.is_some() => self.pick_download(ui, &p),
+                Page::Downloads => self.cards(ui, &p, &v, &both[0]),
                 Page::Videos if self.vpicker.is_some() => self.pick_video(ui, &p),
-                Page::Videos => self.videos(ui, &p, &v, &vv),
+                Page::Videos => self.cards(ui, &p, &v, &both[1]),
                 Page::Mega if self.picker.is_some() => self.pick(ui, &p),
-                Page::Mega => self.downloads(ui, &p, &v),
+                Page::Mega => self.mega(ui, &p, &v),
                 Page::Proxies => self.proxies(ui, &p, &v),
                 Page::Settings => self.settings(ui, &p, &v),
             }
         });
-        self.questions(&ctx, &p, &v);
+        self.questions(&ctx, &p, &v, &both);
+        self.continue_question(&ctx, &p);
+        self.relink_question(&ctx, &p);
+        // Links of several kinds came together: on to the next page of them.
+        let now = self.picking();
+        if (0..3).any(|i| picking[i] && !now[i]) {
+            if let Some(i) = (0..3).find(|i| now[*i]) {
+                self.go_to([Page::Downloads, Page::Videos, Page::Mega][i]);
+            }
+        }
         chrome::window_edges(&ctx, &p);
 
-        let busy = v.route != RouteView::Idle || v.finder.running || self.picker.is_some() || self.vpicker.is_some() || vv.rows.iter().any(|r| video::open(r.j.status)) || v.rows.iter().any(|r| r.status == Status::Checking);
+        let busy = v.route != RouteView::Idle || v.finder.running || now.contains(&true) || both.iter().any(|b| b.coming()) || v.rows.iter().any(|r| r.status == Status::Checking);
         ctx.request_repaint_after(Duration::from_millis(if busy { 250 } else { 1000 }));
     }
 }
 
 /// Whether there's a link in this that can be opened.
 fn has_link(text: &str) -> bool {
-    !crate::mega::link::find_all(text).is_empty() || !video::link::find_all(text).is_empty()
+    !crate::mega::link::find_all(text).is_empty() || !video::link::find_all(text).is_empty() || text.trim_start().starts_with("magnet:")
 }
 
 /// A path as people write it, with ~ for home.
@@ -681,11 +794,6 @@ fn short_path(p: &std::path::Path) -> String {
         Some(r) => format!("~/{r}"),
         None => p.display().to_string(),
     }
-}
-
-/// The speed lately, for steady estimates.
-fn typical(v: &View) -> f64 {
-    average(&v.history[v.history.len().saturating_sub(60)..])
 }
 
 /// Rounded down, so it only says 100% when that's true.

@@ -91,7 +91,7 @@ impl Drop for Bench {
 
 fn tools() -> Tools {
     let t = |n: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(n);
-    Tools { ytdlp: t("fake-yt-dlp.py"), ffprobe: t("fake-ffprobe.py"), ffmpeg: "ffmpeg".into(), profile: Some("/nowhere".into()) }
+    Tools { ytdlp: t("fake-yt-dlp.py"), ffprobe: t("fake-ffprobe.py"), ffmpeg: "ffmpeg".into(), profile: Some("/nowhere".into()), ..Default::default() }
 }
 
 fn item(url: String, title: &str) -> Item { Item { url, title: title.into(), ..Default::default() } }
@@ -240,7 +240,7 @@ fn copes_with_trouble() {
     // Only with a login, which first isn't allowed.
     v.add(&[item(format!("{at}/login"), "Login")], &b.wish());
     let w = wait(&v, 10, "refusal", |w| w.rows[2].j.status == Status::Failed);
-    e.set(|s| s.video_login = true);
+    e.set(|s| s.login = true);
     v.resume(&[w.rows[2].j.id]);
     wait(&v, 10, "end", done);
     end(e, v);
@@ -379,5 +379,28 @@ fn a_recording_comes_out_in_sync() {
     let flashes: Vec<usize> = (1..picture.len()).filter(|i| picture[*i] > 128 && picture[i - 1] < 128).map(|i| i * 20).collect();
     assert!(flashes.len() >= 20);
     assert!(flashes.iter().all(|f| beeps.iter().any(|s| s.abs_diff(*f) <= 45)), "{flashes:?} {beeps:?}");
+    end(e, v);
+}
+
+#[test]
+fn another_link_to_the_same_video_continues_it() {
+    let (at, _) = server(1_500_000, 0);
+    let b = Bench::new("kin");
+    let (e, v) = b.start(|_| {});
+    let one = |link: &str, key: &str| Item { key: key.into(), ..item(format!("{at}/{link}"), "Same") };
+    v.add(&[one("ok", "site 1")], &b.wish());
+    wait(&v, 10, "start", |w| w.rows[0].j.done > 1_000_000);
+    let id = v.view().rows[0].j.id;
+    v.pause(&[id]);
+    let was = v.view().rows[0].j.done;
+    assert!(v.kin(&one("ok2", "site 2")).is_none(), "another video by the same name");
+    let k = v.kin(&one("ok2", "site 1")).expect("the same one");
+    assert!(k.id == id && !k.same && !k.going);
+    v.adopt(id, &one("ok2", "site 1"));
+    let w = wait(&v, 10, "continuing", |w| w.rows[0].j.status == Status::Active && w.speed > 0.0);
+    assert!(w.rows[0].j.done + 200_000 > was, "{} after {was}", w.rows[0].j.done);
+    let w = wait(&v, 15, "end", done);
+    assert!(w.rows.len() == 1 && w.rows[0].j.url.ends_with("ok2"));
+    assert_eq!(std::fs::metadata(w.rows[0].j.target.as_ref().unwrap()).unwrap().len(), 4_000_000);
     end(e, v);
 }

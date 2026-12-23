@@ -3,6 +3,9 @@
 /// Sites whose links count even without their "https://".
 const KNOWN: [&str; 13] = ["youtube.com/", "youtu.be/", "instagram.com/", "reddit.com/", "redd.it/", "tiktok.com/", "twitter.com/", "x.com/", "vimeo.com/", "facebook.com/", "fb.watch/", "twitch.tv/", "kick.com/"];
 
+/// These also count without it, but aren't about videos.
+const DRIVE: [&str; 2] = ["drive.google.com/", "docs.google.com/"];
+
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '|')).filter(|w| !w.is_empty())
 }
@@ -18,13 +21,36 @@ fn host(w: &str) -> Option<&str> {
     Some(["www.", "m.", "old.", "music."].iter().find_map(|p| w.strip_prefix(p)).unwrap_or(w)).filter(|h| h.contains('.'))
 }
 
+/// Without what a sentence puts around a link. Brackets that are opened in the
+/// link belong to it.
+fn trim(w: &str) -> &str {
+    let mut w = w.trim_start_matches(['(', '[', '\'']);
+    loop {
+        let shorter = match w.chars().last() {
+            Some(',' | ';' | '.' | '\'') => true,
+            Some(')') => w.matches(')').count() > w.matches('(').count(),
+            Some(']') => w.matches(']').count() > w.matches('[').count(),
+            _ => false,
+        };
+        if !shorter {
+            return w;
+        }
+        w = &w[..w.len() - 1];
+    }
+}
+
+/// Whether a link is to a site that's all about videos, or posts with them.
+pub fn known(l: &str) -> bool {
+    host(l).is_some_and(|h| KNOWN.iter().any(|k| h.starts_with(k)))
+}
+
 /// Every web link in `text` that isn't MEGA's, in order, without repeats.
 pub fn find_all(text: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for w in words(text).filter(|w| !mega(w)) {
-        let w = w.trim_start_matches(['(', '[', '\'']).trim_end_matches([',', ';', ')', ']', '\'', '.']);
+        let w = trim(w);
         let whole = w.starts_with("https://") || w.starts_with("http://");
-        let known = host(w).is_some_and(|h| KNOWN.iter().any(|k| h.starts_with(k)));
+        let known = host(w).is_some_and(|h| KNOWN.iter().chain(&DRIVE).any(|k| h.starts_with(k)));
         if !(whole && w.split('/').nth(2).is_some_and(|h| h.contains('.')) || known) {
             continue;
         }
@@ -89,6 +115,9 @@ mod tests {
         assert_eq!(one("https://www.youtube.com/watch?v=abc&t=3"), Some("https://www.youtube.com/watch?v=abc&t=3".into()));
         assert_eq!(one("youtu.be/abc"), Some("https://youtu.be/abc".into()));
         assert_eq!(one("see (https://vimeo.com/1)."), Some("https://vimeo.com/1".into()));
+        assert_eq!(one("(see https://a.org/File_(1).zip)."), Some("https://a.org/File_(1).zip".into()));
+        assert_eq!(one("drive.google.com/file/d/x/view"), Some("https://drive.google.com/file/d/x/view".into()));
+        assert!(known("https://m.youtube.com/watch?v=a") && !known("https://drive.google.com/x") && !known("https://i.redd.it/a.jpg"));
         assert_eq!(one("https://mega.nz/file/AbCd1234#x"), None);
         assert_eq!(one("just words e.g. this"), None);
         assert_eq!(one("netflix.com/title"), None, "not without https");

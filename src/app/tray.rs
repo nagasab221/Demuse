@@ -8,9 +8,10 @@ use crate::fmt;
 use crate::power::Power;
 use crate::single;
 use crate::video::Videos;
+use crate::web::Files;
 use eframe::egui;
 use ksni::blocking::TrayMethods;
-use ksni::menu::StandardItem;
+use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{Icon, MenuItem, OfflineReason, ToolTip};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -60,6 +61,7 @@ struct Tray {
     shown: Arc<AtomicBool>,
     eng: Arc<Engine>,
     vids: Arc<Videos>,
+    files: Arc<Files>,
     now: Now,
 }
 
@@ -71,10 +73,11 @@ struct Now {
     /// There's something to pause.
     busy: bool,
     power: Option<Power>,
+    snail: bool,
 }
 
 impl Now {
-    fn of(b: &Brief) -> Now {
+    fn of(b: &Brief, snail: bool) -> Now {
         let left = || format!("{} left", fmt::size(b.left));
         let tip = match b.files {
             0 => "Nothing to download".into(),
@@ -82,7 +85,7 @@ impl Now {
             _ if b.average > 2048.0 => format!("{} · {} · {}", fmt::speed(b.speed), left(), fmt::time((b.left as f64 / b.average) as u64)),
             _ => format!("{} · {}", fmt::speed(b.speed), left()),
         };
-        Now { tip, paused: b.paused, busy: b.files > 0, power: b.power }
+        Now { tip, paused: b.paused, busy: b.files > 0, power: b.power, snail }
     }
 }
 
@@ -110,6 +113,7 @@ impl ksni::Tray for Tray {
         } else if self.now.busy {
             menu.push(item("Pause downloads", "media-playback-pause", |t| t.pause(true)));
         }
+        menu.push(CheckmarkItem { label: "Snail mode".into(), checked: self.now.snail, activate: Box::new(|t: &mut Self| { t.eng.set(|s| s.snail = !s.snail); t.refresh() }), ..Default::default() }.into());
         match self.now.power {
             Some(Power::Sleep) => menu.push(item("Don't sleep when finished", "dialog-cancel", |t| t.eng.set_power(None))),
             Some(Power::ShutDown) => menu.push(item("Don't shut down when finished", "dialog-cancel", |t| t.eng.set_power(None))),
@@ -131,37 +135,44 @@ impl Tray {
     fn pause(&mut self, on: bool) {
         self.eng.pause_all(on);
         self.vids.pause_all(on);
-        self.now = Now::of(&brief(&self.eng, &self.vids));
+        self.files.pause_all(on);
+        self.refresh();
+    }
+
+    fn refresh(&mut self) {
+        self.now = Now::of(&brief(&self.eng, &self.vids, &self.files), self.eng.with_settings(|s| s.snail));
         if let Some(c) = &*self.post.ctx.lock().unwrap_or_else(|p| p.into_inner()) {
             c.request_repaint();
         }
     }
 }
 
-/// MEGA and the videos taken together.
-fn brief(eng: &Engine, vids: &Videos) -> Brief {
+/// All three lists taken together.
+fn brief(eng: &Engine, vids: &Videos, files: &Files) -> Brief {
     let mut b = eng.brief();
-    let (speed, average, left, n) = vids.brief();
-    let held = eng.with_settings(|s| s.videos_paused);
-    b.paused = match (b.files, n) {
-        (_, 0) => b.paused,
-        (0, _) => held,
-        _ => b.paused && held,
-    };
-    b.speed += speed;
-    b.average += average;
-    b.left += left;
-    b.files += n;
+    let held = eng.with_settings(|s| [s.videos_paused, s.downloads_paused]);
+    // Only paused if everything that has something to do is.
+    let mut paused = if b.files > 0 { Some(b.paused) } else { None };
+    for ((speed, average, left, n), held) in [vids.brief(), files.brief()].into_iter().zip(held) {
+        if n > 0 {
+            paused = Some(paused.unwrap_or(true) && held);
+        }
+        b.speed += speed;
+        b.average += average;
+        b.left += left;
+        b.files += n;
+    }
+    b.paused = paused.unwrap_or(b.paused);
     b
 }
 
 /// Keeps the icon's words current, and brings the window up before the
 /// computer sleeps or shuts down, so that can still be stopped.
-fn keep_current(tray: ksni::blocking::Handle<Tray>, eng: Arc<Engine>, vids: Arc<Videos>, post: Post) {
+fn keep_current(tray: ksni::blocking::Handle<Tray>, eng: Arc<Engine>, vids: Arc<Videos>, files: Arc<Files>, post: Post) {
     let (mut said, mut warned) = (Now::default(), false);
     while !tray.is_closed() {
-        let b = brief(&eng, &vids);
-        let now = Now::of(&b);
+        let b = brief(&eng, &vids, &files);
+        let now = Now::of(&b, eng.with_settings(|s| s.snail));
         if now != said {
             said = now.clone();
             tray.update(move |t| t.now = now);
@@ -179,7 +190,7 @@ fn icon(png: &[u8]) -> egui::IconData {
 }
 
 /// Runs Demuse until it's quit. `hidden` starts it with the tray icon only.
-pub fn run(eng: Arc<Engine>, vids: Arc<Videos>, link: Option<String>, inbox: single::Inbox, hidden: bool) -> Result<(), String> {
+pub fn run(eng: Arc<Engine>, vids: Arc<Videos>, files: Arc<Files>, link: Option<String>, inbox: single::Inbox, hidden: bool) -> Result<(), String> {
     let (tx, rx) = channel();
     let post = Post { tx, ctx: Default::default() };
     let p = post.clone();
@@ -189,17 +200,17 @@ pub fn run(eng: Arc<Engine>, vids: Arc<Videos>, link: Option<String>, inbox: sin
         Icon { width: i.width as i32, height: i.height as i32, data: i.rgba.chunks_exact(4).flat_map(|c| [c[3], c[0], c[1], c[2]]).collect() }
     };
     let shown = Arc::new(AtomicBool::new(true));
-    let tray = Tray { post: post.clone(), icons: ICONS.iter().map(argb).collect(), shown: shown.clone(), eng: eng.clone(), vids: vids.clone(), now: Now::of(&brief(&eng, &vids)) };
+    let tray = Tray { post: post.clone(), icons: ICONS.iter().map(argb).collect(), shown: shown.clone(), eng: eng.clone(), vids: vids.clone(), files: files.clone(), now: Now::of(&brief(&eng, &vids, &files), eng.with_settings(|s| s.snail)) };
     let tray = tray.assume_sni_available(true).spawn();
     match &tray {
         Ok(t) => {
-            let (t, e, v, p) = (t.clone(), eng.clone(), vids.clone(), post.clone());
-            std::thread::spawn(move || keep_current(t, e, v, p));
+            let (t, e, v, f, p) = (t.clone(), eng.clone(), vids.clone(), files.clone(), post.clone());
+            std::thread::spawn(move || keep_current(t, e, v, f, p));
         }
         Err(_) => shown.store(false, Ordering::Relaxed),
     }
 
-    let app = Rc::new(RefCell::new(App::new(eng.clone(), vids.clone(), link, rx, post.ctx.clone(), shown)));
+    let app = Rc::new(RefCell::new(App::new(eng.clone(), vids.clone(), files.clone(), link, rx, post.ctx.clone(), shown)));
     let mut result = Ok(());
     let mut open = !hidden;
     loop {
@@ -227,6 +238,7 @@ pub fn run(eng: Arc<Engine>, vids: Arc<Videos>, link: Option<String>, inbox: sin
         }
     }
     vids.shutdown();
+    files.shutdown();
     eng.shutdown();
     if let Ok(t) = tray {
         t.shutdown().wait();

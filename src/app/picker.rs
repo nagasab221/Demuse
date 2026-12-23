@@ -1,6 +1,8 @@
 //! Choosing what to download from a link.
 
+use super::relink::Ask;
 use super::*;
+use crate::web::Kin;
 use crate::engine::store::ProxyMode;
 use crate::mega::api::{Listing, RemoteFile};
 use crate::mega::copies::{self, Clue};
@@ -28,6 +30,8 @@ enum News {
     /// About files' contents, by their place in the list.
     Clues(Vec<(usize, Clue)>),
     Compared,
+    /// Unfinished files that some of these would continue.
+    Kins(Vec<(usize, Kin)>),
 }
 
 pub struct Picker {
@@ -45,6 +49,7 @@ pub struct Picker {
     /// Files that may be copies but couldn't be compared.
     unsure: usize,
     comparing: bool,
+    kins: Vec<(usize, Kin)>,
     skip_copies: bool,
     /// The files' places in order, and the order that was for.
     sorted: Vec<usize>,
@@ -64,7 +69,7 @@ impl Picker {
     pub fn open(eng: &Arc<Engine>, text: &str) -> Picker {
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (api, c, text) = (eng.api().clone(), cancel.clone(), text.to_string());
+        let (api, c, text, e) = (eng.api().clone(), cancel.clone(), text.to_string(), eng.clone());
         // Slices come from where downloads do, which "proxies only" rules out.
         let slices = eng.view().settings.proxy_mode != ProxyMode::Always;
         std::thread::spawn(move || {
@@ -78,7 +83,15 @@ impl Picker {
                 links.iter().map(|l| api.list(l, &c).map_err(|e| e.to_string())).collect()
             };
             let files: Vec<RemoteFile> = r.iter().flatten().flat_map(|l: &Listing| l.files.clone()).collect();
+            // For a single file, the question comes with it.
+            let kins = if files.len() == 1 { e.kin(&files, &c) } else { vec![] };
+            if files.len() == 1 {
+                let _ = tx.send(News::Kins(kins));
+            }
             let _ = tx.send(News::Files(r));
+            if files.len() > 1 {
+                let _ = tx.send(News::Kins(e.kin(&files, &c)));
+            }
             copies::look(&api, &files.iter().collect::<Vec<_>>(), slices, &c, |news| {
                 let _ = tx.send(News::Clues(news.to_vec()));
             });
@@ -97,6 +110,7 @@ impl Picker {
             copy_of: vec![],
             unsure: 0,
             comparing: true,
+            kins: vec![],
             skip_copies: false,
             sorted: vec![],
             sorted_for: None,
@@ -179,8 +193,9 @@ impl Picker {
         }
     }
 
-    fn poll(&mut self, eng: &Engine) {
-        let mut learnt = false;
+    /// Returns true when there's something that could go on.
+    fn poll(&mut self, eng: &Engine) -> bool {
+        let (mut learnt, mut ask) = (false, false);
         while let Ok(news) = self.rx.try_recv() {
             match news {
                 News::Files(Ok(l)) => {
@@ -205,12 +220,18 @@ impl Picker {
                     v.into_iter().for_each(|(i, c)| self.clues[i].add(c));
                     learnt = true;
                 }
+                News::Kins(k) => {
+                    self.kins = k;
+                    // Nothing to choose, so it's all about going on.
+                    ask = true;
+                }
                 News::Compared => self.comparing = false,
             }
         }
         if learnt {
             self.find_copies();
         }
+        ask && !self.kins.is_empty()
     }
 
     /// Whether everything "All" would tick is ticked.
@@ -269,10 +290,22 @@ impl Picker {
 impl App {
     pub(super) fn pick(&mut self, ui: &mut Ui, p: &Palette) {
         let Some(mut pk) = self.picker.take() else { return };
-        pk.poll(&self.eng);
+        let ask = pk.poll(&self.eng);
+        if ask && pk.files.iter().all(|f| f.queued) | (pk.files.len() == 1) {
+            let some: Vec<_> = pk.kins.iter().filter(|(_, k)| !(k.same && k.going)).cloned().collect();
+            match (pk.files.len(), some.is_empty()) {
+                (1, true) => {
+                    let k = &pk.kins[0].1;
+                    self.eng.notify(format!("{} is on the list already, at {}.", k.name, percent(k.done, k.size)));
+                    return;
+                }
+                (_, false) => self.ask = Some(Ask { side: Side::Mega, kins: some, then: false }),
+                _ => {}
+            }
+        }
         // Escape closes an open menu first.
         let menu = pk.menu.is_some() || egui::Popup::is_any_open(ui.ctx());
-        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !menu && self.folder_choice.is_none();
+        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !menu && !self.asking() && self.folder_choice.is_none();
         if pk.files.is_empty() {
             let title = if pk.error.is_some() { "Can't open this link" } else { "Opening the link" };
             header(ui, p, title, "");
@@ -379,16 +412,41 @@ impl App {
             let label = if n == 0 { "Nothing selected".into() } else { format!("Download {} · {}", count(n), fmt::size(size)) };
             let start = w::button(ui, &label, Kind::Primary, n > 0 && Path::new(pk.dest.trim()).is_absolute()).clicked();
             if start {
-                let dest = PathBuf::from(pk.dest.trim());
-                for (n, l) in pk.listings.iter().enumerate() {
-                    let want: Vec<RemoteFile> = pk.files.iter().enumerate().filter(|(i, f)| f.listing == n && pk.picked.contains(i)).map(|(_, f)| f.f.clone()).collect();
-                    self.eng.add(l, &want, &dest);
+                let kins: Vec<_> = pk.kins.iter().filter(|(i, k)| pk.picked.contains(i) && !k.same).cloned().collect();
+                if !kins.is_empty() {
+                    self.ask = Some(Ask { side: Side::Mega, kins, then: true });
+                    return false;
                 }
-                self.eng.set(|s| s.dest = dest);
+                self.add_mega(pk, &[]);
             }
             start | w::button(ui, "Cancel", Kind::Soft, true).clicked()
         })
         .inner
+    }
+
+    fn add_mega(&mut self, pk: &Picker, except: &[usize]) {
+                let dest = PathBuf::from(pk.dest.trim());
+                for (n, l) in pk.listings.iter().enumerate() {
+                    let want: Vec<RemoteFile> = pk.files.iter().enumerate().filter(|(i, f)| f.listing == n && pk.picked.contains(i) && !except.contains(i)).map(|(_, f)| f.f.clone()).collect();
+                    if !want.is_empty() {
+                        self.eng.add(l, &want, &dest);
+                    }
+                }
+                self.eng.set(|s| s.dest = dest);
+    }
+
+    pub(super) fn settle_mega(&mut self, ask: &Ask, yes: bool) {
+        let Some(mut pk) = self.picker.take() else { return };
+        if yes {
+            ask.kins.iter().for_each(|(i, k)| self.eng.adopt(k.id, &pk.files[*i].f));
+        }
+        if ask.then {
+            let except: Vec<usize> = if yes { ask.kins.iter().map(|k| k.0).collect() } else { vec![] };
+            self.add_mega(&pk, &except);
+        } else if !yes {
+            pk.kins.clear();
+            self.picker = Some(pk);
+        }
     }
 }
 

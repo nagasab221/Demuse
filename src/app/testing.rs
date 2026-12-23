@@ -101,7 +101,7 @@ pub fn demo_videos() -> crate::video::View {
         ("4. Search: Depth-First, Hill Climbing, Beam", "MIT OpenCourseWare", "YouTube", Status::Done, 131, 131, 0.0, None, set),
         ("A clip", "someone", "Instagram", Status::Queued, 3, 12, 0.0, Some("Can't reach the site"), None),
         ("Paused one", "r/videos", "Reddit", Status::Paused, 20, 61, 0.0, None, None),
-        ("Members only", "Someone", "YouTube", Status::Failed, 0, 0, 0.0, Some("Needs a login. Turn on “Use my Firefox login” in the settings"), None),
+        ("Members only", "Someone", "YouTube", Status::Failed, 0, 0, 0.0, Some("Needs a login. Turn on “Use my browser's login” in the settings"), None),
         ("Song", "Artist", "SoundCloud", Status::Done, 5, 5, 0.0, None, None),
     ];
     let rows = samples.into_iter().enumerate().map(|(i, s)| Row {
@@ -109,10 +109,36 @@ pub fn demo_videos() -> crate::video::View {
         j: Job {
             id: i as u64 + 1, url: "https://x.y/z".into(), index: None, title: s.0.into(), by: s.1.into(), site: s.2.into(), secs: Some(37 << i.min(7)), thumb: None,
             quality: if i == 8 { Quality::Mp3 } else { Quality::Lines(1080) }, subs: None, login: false, set: s.8, name: s.0.into(), dest: "/tmp".into(), work: "/tmp/x".into(),
-            status: s.3, error: s.7.map(String::from), done: s.4 * MB, size: s.5 * MB, lines: None, target: Some("/tmp/x".into()), high: i == 0, note: None, vod: i == 1, info: None,
+            status: s.3, error: s.7.map(String::from), done: s.4 * MB, size: s.5 * MB, lines: None, target: Some("/tmp/x".into()), high: i == 0, note: None, vod: i == 1, info: None, key: String::new(),
         },
     }).collect();
     View { rows, speed: 1_276_000.0, history: (0..120).map(|i| 1.1e6 + ((i as f32) * 0.21).sin() * 2.4e5).collect() }
+}
+
+pub fn demo_files() -> crate::web::View {
+    use crate::web::{Job, Row, View};
+    const MB: u64 = 1 << 20;
+    let set = Some((91, "Course material".to_string()));
+    let drive = "https://drive.google.com/file/d/abcdefghijklmnopqrstuvwxyz/view";
+    let samples = [
+        ("debian-13.2.0-amd64-netinst.iso", "https://cdimage.debian.org/x.iso", Status::Active, 412, 783, 1_040_000.0, None, None),
+        ("Dataset of something with a very long name that has no chance of fitting into this row at all, final version.tar.zst", "https://data.example.org/x", Status::Active, 300, 2210, 236_000.0, None, None),
+        ("Old server.bin", "https://old.example.com/x", Status::Active, 80, 200, 90_000.0, None, None),
+        ("Slides.pptx", drive, Status::Checking, 48, 48, 0.0, None, set.clone()),
+        ("Lecture 2.mp4", drive, Status::Queued, 0, 731, 0.0, None, set),
+        ("game-setup.exe", "https://cdn.example.net/x", Status::Failed, 5120, 8120, 0.0, Some("This link has stopped working. Paste a new one to continue"), None),
+        ("driver.zip", "https://example.com/x", Status::Queued, 12, 90, 0.0, Some("No internet connection"), None),
+        ("song.flac", "https://example.com/x", Status::Paused, 12, 30, 0.0, None, None),
+        ("report.pdf", drive, Status::Done, 3, 3, 0.0, None, None),
+    ];
+    let rows = samples.into_iter().enumerate().map(|(i, s)| Row {
+        speed: s.5, again: (i == 6).then_some(4), passing: (i == 2).then_some(37),
+        j: Job {
+            id: i as u64 + 1, url: s.1.into(), name: s.0.into(), dest: "/tmp".into(), part: "/tmp/x".into(), target: Some("/tmp/x".into()), size: s.4 * MB, done: s.3 * MB, mark: None, login: false,
+            status: s.2, error: s.6.map(String::from), stale: i == 5, note: None, high: i == 1, set: s.7,
+        },
+    }).collect();
+    View { rows, speed: 1_276_000.0, history: (0..120).map(|i| 1.1e6 + ((i as f32) * 0.17).sin() * 2.1e5).collect() }
 }
 
 pub fn demo(mut v: View) -> View {

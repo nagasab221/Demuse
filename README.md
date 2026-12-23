@@ -1,7 +1,29 @@
 # Demuse
 
-A small, fast downloader for Linux, for videos and for MEGA, written in Rust with
-egui. Paste a link anywhere in the window and it opens the right page.
+A small, fast download manager for Linux: ordinary links and Google Drive, videos,
+and MEGA. Written in Rust with egui. Paste a link anywhere in the window and it
+opens the right page.
+
+**Everything**:
+
+- **Continues with a new link.** When a link stops working, or the site can't
+  resume, paste a fresh one: Demuse sees that you have part of that file already,
+  compares the contents and offers to go on from there. Works for files, videos
+  and MEGA. "Change link" in the right-click menu does the same.
+- Waits when the network is gone and carries on by itself once it's back.
+- One speed limit for all pages, at the bottom left. The snail next to it slows
+  everything to 30 KB/s without dropping connections.
+- Pause, resume, reorder, retry; progress survives a crash or a power cut.
+- Pages that need a login can use the one in your browser (Firefox, Chrome,
+  Chromium, Brave, Edge, Vivaldi, Opera), if you allow it in the settings.
+
+**Downloads**:
+
+- Up to eight connections per file, fewer when a server doesn't want that.
+- Google Drive files and whole shared folders. Google's own documents arrive as
+  Office files. When a file's daily limit is used up, it's tried again later.
+- Checked against the size and, when the server names one, the checksum.
+- A link to a web page is searched for a video.
 
 **Videos** from YouTube, Twitch, Kick, Instagram, Reddit and everything else
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) knows:
@@ -13,8 +35,7 @@ egui. Paste a link anywhere in the window and it opens the right page.
   MP4 that starts at zero, with sound and picture in sync. Pauses in the stream
   are cut out of both, silence fills what's missing from only the sound, and
   Kick's opening advert is left out. The picture isn't encoded again.
-- Pause, resume, retry; every file is checked to play until its end.
-- Sites that want a login can use Firefox's, if you allow it.
+- Every file is checked to play until its end.
 - Never goes through the free proxies.
 
 Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
@@ -31,14 +52,12 @@ Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
   them together with your own connection. When MEGA's transfer limit stops that
   one, the proxies carry on. Contents are encrypted end to end; proxies never
   see the key.
-- Live speed with a limiter next to it: presets or your own number.
 - Closes to the system tray, and can start there when you log in.
 - Sort by name, size or date, group by folder, search, select several files,
   right-click for what can be done with them.
 - **High priority** files start at once and get the connections first.
 - Can sleep or shut down once when everything has finished.
-- Pause, resume, reorder, retry. Progress survives a crash or a power cut, and
-  every file is checked against MEGA's own checksum.
+- Every file is checked against MEGA's own checksum.
 
 The look follows [Ohman](https://github.com/P4R1H/Ohman); the type is IBM Plex (OFL).
 
@@ -59,8 +78,8 @@ The look follows [Ohman](https://github.com/P4R1H/Ohman); the type is IBM Plex (
 
 ## Development
 
-`src/video` runs yt-dlp, `src/engine` downloads from MEGA, `src/mega` speaks its
+`src/web` downloads ordinary links and Google Drive, `src/video` runs yt-dlp, `src/engine` downloads from MEGA, `src/mega` speaks its
 API and crypto, `src/net.rs` is the HTTP and proxy client, `src/app` is the
-window. `cargo test` runs the engine against a fake MEGA server and fake proxies,
-and the videos against a stand-in for yt-dlp. Debug builds take scripted input
+window. `cargo test` runs everything against local servers: a fake MEGA with fake
+proxies, a web server that misbehaves in many ways, and a stand-in for yt-dlp. Debug builds take scripted input
 for off-screen UI checks; see `src/app/testing.rs`.

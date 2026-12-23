@@ -29,6 +29,8 @@ pub enum Icon {
     Mega,
     Sound,
     Tick,
+    Link,
+    Snail,
 }
 
 /// Draws `icon` about 12 points wide around `c`.
@@ -56,6 +58,25 @@ pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
         Icon::Sound => {
             p.circle_filled(c + vec2(-2.6, 3.8), 2.4, color);
             line(&[(-0.4, 3.8), (-0.4, -5.6), (4.4, -4.0), (4.4, -1.0)]);
+        }
+        Icon::Link => {
+            for (x, y) in [(-2.4, 2.4), (2.4, -2.4)] {
+                // Two links of a chain, on the slant.
+                let at = |a: f32| {
+                    let (u, v) = (a.cos() * 3.7, a.sin() * 2.1);
+                    c + vec2(x + (u + v) * 0.707, y + (v - u) * 0.707)
+                };
+                p.add(Shape::closed_line((0..24).map(|i| at(i as f32 / 24.0 * TAU)).collect(), s));
+            }
+        }
+        Icon::Snail => {
+            let s = Stroke::new(1.5 * k, color);
+            let round = |r: f32, a: f32| c + (vec2(-1.6, -1.0) + angle(a) * r) * k;
+            // The shell winds inwards; the foot runs under it, up to the head.
+            p.add(Shape::line((0..=40).map(|i| { let t = i as f32 / 40.0; round(5.0 - 3.9 * t, TAU * (0.25 - 1.6 * t)) }).collect(), s));
+            p.add(Shape::line([(-7.6, 5.0), (-6.4, 4.4), (-1.6, 4.4), (3.4, 4.4), (5.2, 3.2), (5.6, 0.6), (5.8, -1.6)].map(|(x, y)| c + vec2(x, y) * k).to_vec(), s));
+            p.line_segment([c + vec2(5.7, -1.4) * k, c + vec2(3.9, -4.2) * k], Stroke::new(1.1 * k, color));
+            p.line_segment([c + vec2(5.7, -1.4) * k, c + vec2(7.3, -4.4) * k], Stroke::new(1.1 * k, color));
         }
         Icon::Tick => line(&[(-4.0, 0.2), (-1.2, 3.0), (4.2, -3.2)]),
         Icon::Pause => {
@@ -154,19 +175,16 @@ pub fn toggle(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> Response {
     resp.on_hover_text(tip)
 }
 
-/// Demuse's mark: MEGA's M turned upside down, so it reads as a W, on a disc.
-/// `size` is the disc's width. Points are those of assets/demuse.svg (24 wide).
-pub fn mark(p: &Painter, c: Pos2, size: f32, color: Color32, inside: Color32) {
-    p.circle_filled(c, size / 2.0, color);
+/// Demuse's mark: a D with a download arrow cut out of it, on a rounded square
+/// `size` wide. Points are those of assets/demuse.svg (24 wide).
+pub fn mark(p: &Painter, c: Pos2, size: f32, color: Color32, letter: Color32) {
     let k = size / 24.0;
-    let fill = |pts: &[(f32, f32)]| {
-        let pts = pts.iter().map(|&(x, y)| c + vec2(x - 12.0, y - 12.0) * k).collect();
-        p.add(Shape::convex_polygon(pts, inside, Stroke::NONE));
-    };
-    fill(&[(5.76, 7.38), (8.08, 7.38), (8.08, 16.6), (5.76, 16.6)]);
-    fill(&[(15.92, 7.38), (18.24, 7.38), (18.24, 16.6), (15.92, 16.6)]);
-    fill(&[(5.76, 15.0), (12.0, 9.0), (12.0, 12.3), (7.73, 16.6), (5.76, 16.6)]);
-    fill(&[(12.0, 9.0), (18.24, 15.0), (18.24, 16.6), (16.27, 16.6), (12.0, 12.3)]);
-    // Covers the seam where the two slopes meet.
-    fill(&[(10.6, 10.35), (12.0, 9.0), (13.4, 10.35), (12.0, 12.3)]);
+    let at = |x: f32, y: f32| c + vec2(x - 12.0, y - 12.0) * k;
+    p.rect_filled(Rect::from_center_size(c, Vec2::splat(size)), 6.0 * k, color);
+    let mut d = vec![at(5.0, 5.8), at(5.47, 4.67), at(6.6, 4.2)];
+    d.extend((0..=28).map(|i| at(11.2, 12.0) + angle((i as f32 / 28.0 - 0.5) * TAU / 2.0) * 7.8 * k));
+    d.extend([at(6.6, 19.8), at(5.47, 19.33), at(5.0, 18.2)]);
+    p.add(Shape::convex_polygon(d, letter, Stroke::NONE));
+    p.rect_filled(Rect::from_min_max(at(9.95, 5.65), at(13.05, 11.8)), 0.25 * k, color);
+    p.add(Shape::convex_polygon(vec![at(6.5, 11.2), at(16.5, 11.2), at(11.5, 17.0)], color, Stroke::NONE));
 }

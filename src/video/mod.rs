@@ -9,6 +9,7 @@ pub mod ytdlp;
 
 use crate::engine::store::{safe_name, Status, Store};
 use crate::engine::{average, disk_error, free_space, place, spawn, Engine, Stage};
+use crate::web::Kin;
 use relay::{Meter, Relay};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
@@ -80,6 +81,9 @@ pub struct Job {
     /// What was done to it, if that's worth knowing.
     #[serde(default)]
     pub info: Option<String>,
+    /// The same for every link to this video.
+    #[serde(default)]
+    pub key: String,
 }
 
 impl Job {
@@ -272,6 +276,7 @@ impl Videos {
     }
 
     pub fn tools(&self) -> &Tools {
+        *self.tools.browser.lock().unwrap_or_else(|p| p.into_inner()) = self.eng.with_settings(|s| s.browser.clone());
         &self.tools
     }
 
@@ -324,6 +329,7 @@ impl Videos {
                     note: None,
                     vod: i.vod,
                     info: None,
+                    key: i.key.clone(),
                 },
                 run: None,
                 sampled: 0,
@@ -354,6 +360,54 @@ impl Videos {
     /// Whether this is on the list and still to come.
     pub fn waiting_for(&self, i: &Item) -> bool {
         self.lock().jobs.iter().any(|s| open(s.j.status) && s.j.url == i.url && s.j.index == i.index)
+    }
+
+    /// The unfinished video that this link would continue.
+    pub fn kin(&self, i: &Item) -> Option<Kin> {
+        let going = !self.eng.with_settings(|s| s.videos_paused);
+        let g = self.lock();
+        let left: Vec<&Slot> = g.jobs.iter().filter(|s| s.j.status != Status::Done && s.j.index == i.index).collect();
+        let s = left.iter().find(|s| s.j.url == i.url).or_else(|| left.iter().find(|s| alike(&s.j, i)))?;
+        Some(Kin { id: s.j.id, name: s.j.title.clone(), done: s.j.done, size: s.j.size, same: s.j.url == i.url, going: going && s.j.status != Status::Paused && s.j.status != Status::Failed })
+    }
+
+    /// Continues a video with this link from now on.
+    pub fn adopt(&self, id: u64, i: &Item) {
+        let mut g = self.lock();
+        let Some(n) = g.jobs.iter().position(|s| s.j.id == id) else { return };
+        if g.jobs[n].j.url != i.url {
+            halt(&mut g, n);
+        }
+        let s = &mut g.jobs[n];
+        (s.j.url, s.j.login) = (i.url.clone(), i.login);
+        if !i.key.is_empty() {
+            s.j.key = i.key.clone();
+        }
+        if s.run.is_none() {
+            s.j.status = Status::Queued;
+        }
+        (s.j.error, s.tries, s.after) = (None, 0, None);
+        g.save = true;
+    }
+
+    /// Gives a video another link, if that leads to the same one. Takes a while.
+    pub fn relink(&self, id: u64, text: &str, cancel: &AtomicBool) -> Result<(), String> {
+        let link = link::find_all(text).pop().ok_or("That isn't a link")?;
+        let mut r = ytdlp::probe(self.tools(), &link, false, cancel);
+        if r == Err(Trouble::Login) && self.eng.with_settings(|s| s.login) {
+            r = ytdlp::probe(self.tools(), &link, true, cancel);
+        }
+        let found = r.map_err(|t| t.to_string())?;
+        let j = self.lock().jobs.iter().find(|s| s.j.id == id).map(|s| s.j.clone()).ok_or("It isn't on the list any more")?;
+        let i = found.items.iter().find(|i| i.url == j.url || alike(&j, i)).or(found.items.first()).ok_or("There's no video at this link")?;
+        // Without a number to go by, its length has to do.
+        let known = !j.key.is_empty() && !i.key.is_empty() && j.key.split(':').next() == i.key.split(':').next();
+        let close = j.secs.zip(i.secs).is_none_or(|(a, b)| a.abs_diff(b) <= 2);
+        if known && j.key != i.key || !close {
+            return Err(format!("That's a different video: {}", i.title));
+        }
+        self.adopt(id, i);
+        Ok(())
     }
 
     pub fn pause(&self, ids: &[u64]) {
@@ -471,7 +525,7 @@ impl Videos {
     /// Speed, average speed, bytes left and videos left, for the tray icon.
     pub fn brief(&self) -> (f64, f64, u64, usize) {
         let g = self.lock();
-        let recent: Vec<f32> = g.history.iter().rev().take(60).copied().collect();
+        let recent: Vec<f32> = g.history.iter().rev().take(self.eng.limiter().telling(60)).copied().collect();
         let left = g.jobs.iter().filter(|s| open(s.j.status) && s.j.status != Status::Checking);
         let (n, b) = left.fold((0, 0), |(n, b), s| (n + 1, b + s.j.size.saturating_sub(s.j.done)));
         (g.speed, average(&recent), b, n)
@@ -544,7 +598,7 @@ impl Videos {
     /// Lets the engine know what "when everything has finished" waits for.
     fn report(&self) {
         let g = self.lock();
-        self.eng.set_outside(g.jobs.iter().map(|s| (s.j.id, match s.j.status {
+        self.eng.set_outside(0, g.jobs.iter().map(|s| (s.j.id, match s.j.status {
             Status::Done | Status::Failed => Stage::Ended,
             Status::Paused => Stage::Paused,
             _ => Stage::Coming,
@@ -619,7 +673,7 @@ impl Videos {
             j.subs = None;
             end = self.download(&j, &run, attempt).map(|g| Got { note: Some("Without subtitles: the site didn't hand them out".into()), ..g });
         }
-        if end == Err(Trouble::Login) && !j.login && self.eng.with_settings(|s| s.video_login) {
+        if end == Err(Trouble::Login) && !j.login && self.eng.with_settings(|s| s.login) {
             j.login = true;
             end = self.download(&j, &run, attempt);
         }
@@ -633,6 +687,7 @@ impl Videos {
             clear(&j.work);
             Ok(g)
         });
+        let offline = matches!(end, Err(Trouble::Passing(_))) && !run.meter.cancel.load(Ordering::Relaxed) && !crate::net::online();
         let mut g = self.lock();
         let g = &mut *g;
         g.busy.remove(&j.work);
@@ -659,7 +714,8 @@ impl Videos {
             Err(Trouble::Cancelled) => s.j.status = Status::Queued,
             Err(t) => {
                 // Bytes arriving mean that trying helps.
-                let useful = run.meter.received.load(Ordering::Relaxed) > 4 << 20 && t != Trouble::Incomplete;
+                // The whole connection being gone says nothing about the video.
+                let useful = offline || run.meter.received.load(Ordering::Relaxed) > 4 << 20 && t != Trouble::Incomplete;
                 s.tries = if useful { 0 } else { s.tries + 1 };
                 let most = match t {
                     Trouble::Incomplete => 4,
@@ -671,13 +727,14 @@ impl Videos {
                     s.j.done = 0;
                 }
                 s.j.error = Some(match t {
-                    Trouble::Login if !j.login => "Needs a login. Turn on “Use my Firefox login” in the settings".into(),
-                    Trouble::Login => "Needs a login, and the one from Firefox didn't do".into(),
+                    _ if offline => "No internet connection".into(),
+                    Trouble::Login if !j.login => "Needs a login. Turn on “Use my browser's login” in the settings".into(),
+                    Trouble::Login => "Needs a login, and the browser's didn't do".into(),
                     _ => t.to_string(),
                 });
                 if s.tries < most {
                     s.j.status = Status::Queued;
-                    s.after = Some(Instant::now() + Duration::from_secs(3 << s.tries.min(5)));
+                    s.after = Some(Instant::now() + Duration::from_secs(if offline { 5 } else { 3 << s.tries.min(5) }));
                 } else {
                     s.j.status = Status::Failed;
                 }
@@ -690,7 +747,7 @@ impl Videos {
         let proxy = self.relay.admit(&run.meter);
         let common = self.eng.with_settings(|s| s.video_common);
         let order = Order { url: &j.url, index: j.index, quality: j.quality, common, subs: j.subs.as_ref(), proxy: &proxy, work: &j.work, attempt, vod: j.vod };
-        let mut c = self.tools.command(j.login);
+        let mut c = self.tools().command(j.login);
         c.args(ytdlp::arguments(&order));
         let end = self.follow(run, &mut c);
         self.relay.dismiss(&run.meter);
@@ -803,6 +860,15 @@ impl Videos {
             _ => Err(ytdlp::judge(&err)),
         }
     }
+}
+
+/// Whether this is the video on the list, by its number on the site or, for
+/// those without one, by its name and length.
+fn alike(j: &Job, i: &Item) -> bool {
+    if !j.key.is_empty() && !i.key.is_empty() {
+        return j.key == i.key;
+    }
+    j.site == i.site && !i.title.is_empty() && j.title == i.title && j.secs.is_some() && j.secs == i.secs
 }
 
 /// Stops what a video has running. Its work folder stays busy until that ends.

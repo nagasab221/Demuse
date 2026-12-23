@@ -6,14 +6,14 @@ use crate::engine::store::ProxyMode;
 use crate::install;
 
 impl App {
-    pub(super) fn questions(&mut self, ctx: &egui::Context, p: &Palette, v: &View) {
+    pub(super) fn questions(&mut self, ctx: &egui::Context, p: &Palette, v: &View, both: &[cards::Cards; 2]) {
         if let (Some(secs), Some(power)) = (v.power_in, v.power) {
             let r = w::modal("power", ctx).show(ctx, |ui| {
                 ui.set_width(330.0);
                 let sleep = power == Power::Sleep;
                 ui.heading(format!("{} in {secs} s", if sleep { "Going to sleep" } else { "Shutting down" }));
                 ui.add_space(2.0);
-                let failed = v.rows.iter().filter(|r| r.status == Status::Failed).count();
+                let failed = v.rows.iter().filter(|r| r.status == Status::Failed).count() + both.iter().map(|b| b.failed()).sum::<usize>();
                 let note = if failed > 0 { format!(", but {failed} failed") } else { String::new() };
                 ui.label(RichText::new(format!("The downloads have finished{note}.")).color(p.sub));
                 ui.add_space(10.0);
@@ -42,9 +42,13 @@ impl App {
                 }
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    let yes = w::button(ui, "Remove", Kind::Danger, true).clicked();
+                    let yes = w::button(ui, if gone.anew { "Start over" } else { "Remove" }, Kind::Danger, true).clicked();
                     if yes {
-                        if gone.videos { self.vids.remove(&gone.ids) } else { self.eng.remove(&gone.ids) }
+                        match gone.side {
+                            _ if gone.anew => self.files.restart(&gone.ids),
+                            Side::Mega => self.eng.remove(&gone.ids),
+                            side => self.keeper(side).remove(&gone.ids),
+                        }
                     }
                     yes | w::button(ui, "Keep", Kind::Soft, true).clicked()
                 })
@@ -77,8 +81,8 @@ impl App {
         }
         ui.add_space(9.0);
         ui.label(RichText::new(match v.settings.proxy_mode {
-            ProxyMode::Auto => "Your own connection and proxies together. At MEGA's limit, the proxies carry on alone. Videos never use them",
-            ProxyMode::Always => "MEGA never downloads over your own connection. Videos always do, as sites block these proxies",
+            ProxyMode::Auto => "Your own connection and proxies together. At MEGA's limit, the proxies carry on alone. Other downloads never use them",
+            ProxyMode::Always => "MEGA never downloads over your own connection. Everything else always does",
             ProxyMode::Off => "Waits for MEGA's limit to reset instead of using proxies",
         }).small().color(p.sub));
 
@@ -155,6 +159,22 @@ impl App {
         let auto = install::autostart();
         egui::ScrollArea::vertical().id_salt("settings").auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(ui.available_width() - 12.0); // the scroll bar's
+            group(ui, p, "Downloads");
+            setting(ui, p, "Save to", &s.file_dest.display().to_string(), |ui| {
+                if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
+                    self.choose_folder(ui.ctx(), &s.file_dest, Folder::File);
+                }
+            });
+            setting(ui, p, "Files at the same time", "", |ui| {
+                if let Some(n) = stepper(ui, p, s.max_downloads, 1, 10, 1) {
+                    self.eng.set(|s| s.max_downloads = n);
+                }
+            });
+            setting(ui, p, "Connections per file", "Where a site allows several", |ui| {
+                if let Some(n) = stepper(ui, p, s.conns_per_download, 1, 16, 1) {
+                    self.eng.set(|s| s.conns_per_download = n);
+                }
+            });
             group(ui, p, "Videos");
             setting(ui, p, "Save to", &s.video_dest.display().to_string(), |ui| {
                 if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
@@ -169,11 +189,6 @@ impl App {
             setting(ui, p, "Files that play everywhere", "Picks H.264 up to 1080p. Off: whatever looks best, for modern players", |ui| {
                 if w::switch(ui, s.video_common).clicked() {
                     self.eng.set(|s| s.video_common = !s.video_common);
-                }
-            });
-            setting(ui, p, "Use my Firefox login", "Only for sites that ask for one, such as Instagram and Reddit", |ui| {
-                if w::switch(ui, s.video_login).clicked() {
-                    self.eng.set(|s| s.video_login = !s.video_login);
                 }
             });
             group(ui, p, "MEGA");
@@ -203,6 +218,29 @@ impl App {
                 }
             });
             group(ui, p, "Demuse");
+            setting(ui, p, "Use my browser's login", "Only for sites that ask for one, such as Instagram or private Drive files", |ui| {
+                if w::switch(ui, s.login).clicked() {
+                    self.eng.set(|s| s.login = !s.login);
+                }
+                if !s.login {
+                    return;
+                }
+                ui.add_space(6.0);
+                let now = self.browser_name(&s.browser);
+                let all = self.browsers.clone().unwrap_or_default();
+                if all.is_empty() {
+                    ui.label(RichText::new("No browser found").color(p.warn));
+                    return;
+                }
+                let r = vpicker::drop_down(ui, &now);
+                w::menu(&r, 150.0, false, |ui| {
+                    for b in &all {
+                        if w::menu_item(ui, b.name, if b.name == now { Mark::Tick } else { Mark::None }) {
+                            self.eng.set(|s| s.browser = b.key.into());
+                        }
+                    }
+                });
+            });
             setting(ui, p, "Close to the tray", "The X hides the window and downloads carry on. Quit from the tray icon", |ui| {
                 if w::switch(ui, s.tray).clicked() {
                     self.eng.set(|s| s.tray = !s.tray);

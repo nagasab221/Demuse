@@ -71,8 +71,8 @@ impl Engine {
         }
         let g = self.lock();
         let count = match route {
-            Route::Direct if direct_open(&g) => None,
-            Route::Proxy(a) if proxies_open(&g) && g.pool.usable(&a) => Some(g.pool.get(&a)?.bytes.clone()),
+            Route::Direct if direct_open(&g) && g.direct.conns <= direct_most(&g).max(1) => None,
+            Route::Proxy(a) if proxies_open(&g) && g.proxy_conns <= proxies_most(&g) && g.pool.usable(&a) => Some(g.pool.get(&a)?.bytes.clone()),
             _ => return None,
         };
         let now = Instant::now();
@@ -132,17 +132,24 @@ impl Engine {
             let n = BLOCK.min(t.size - pos) as usize;
             let mut at = 0;
             while at < n {
-                let upto = n.min(at + 32 * 1024);
+                let upto = n.min(at + self.limiter.step());
                 match c.read_body(&mut buf[at..upto], p) {
                     Ok(k) => {
                         at += k;
                         *got += k as u64;
                         t.received.fetch_add(k as u64, Ordering::Relaxed);
                         self.received.fetch_add(k as u64, Ordering::Relaxed);
-                        if let Some(c) = count {
-                            c.fetch_add(k as u64, Ordering::Relaxed);
+                        if let Some(n) = count {
+                            n.fetch_add(k as u64, Ordering::Relaxed);
                         }
-                        self.limiter.pay(k, &t.cancel);
+                        if !c.backlog() {
+                            self.limiter.pay(k, &t.cancel);
+                        }
+                        // One is enough to crawl, and more would starve.
+                        if self.limiter.snail() && t.workers.load(Ordering::Relaxed) > 1 {
+                            *conn = None;
+                            return End::Cancelled;
+                        }
                     }
                     Err(e) => return e.into(),
                 }

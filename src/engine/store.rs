@@ -31,6 +31,8 @@ pub struct Settings {
     /// Bytes per second, 0 for none.
     pub limit: u64,
     pub custom_limit: u64,
+    /// Everything crawls, but stays connected.
+    pub snail: bool,
     pub paused: bool,
     pub theme: String,
     pub skin: String,
@@ -52,10 +54,16 @@ pub struct Settings {
     pub video_folder: bool,
     /// Prefer H.264 in MP4, which plays everywhere.
     pub video_common: bool,
-    /// Sites that ask for a login may have Firefox's.
-    pub video_login: bool,
-    /// The page that was open last is the videos'.
-    pub on_videos: bool,
+    /// Sites that ask for a login may have the browser's.
+    #[serde(alias = "video_login")]
+    pub login: bool,
+    /// Which browser; empty for the usual one.
+    pub browser: String,
+    /// Where ordinary downloads go, how many run at a time, and how.
+    pub file_dest: PathBuf,
+    pub max_downloads: usize,
+    pub conns_per_download: usize,
+    pub downloads_paused: bool,
 }
 
 impl Default for Settings {
@@ -70,6 +78,7 @@ impl Default for Settings {
             completed_folder: true,
             limit: 0,
             custom_limit: 750 * 1024,
+            snail: false,
             paused: false,
             theme: "dark".into(),
             skin: "blue".into(),
@@ -84,8 +93,12 @@ impl Default for Settings {
             video_subs: None,
             video_folder: true,
             video_common: true,
-            video_login: false,
-            on_videos: false,
+            login: false,
+            browser: String::new(),
+            file_dest: home.join("Downloads"),
+            max_downloads: 3,
+            conns_per_download: 8,
+            downloads_paused: false,
         }
     }
 }

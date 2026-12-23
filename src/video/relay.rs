@@ -3,6 +3,7 @@
 //! hold them to the speed limit, which can then change at any moment.
 
 use crate::engine::Engine;
+use crate::net;
 use base64::Engine as _;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -86,10 +87,17 @@ impl Relay {
             let _ = io::copy(&mut from, &mut to);
             let _ = to.shutdown(Shutdown::Both);
         });
-        let mut buf = vec![0u8; 32 * 1024];
-        while let Ok(n @ 1..) = up.read(&mut buf) {
+        let (mut buf, limiter, mut small) = (vec![0u8; 32 * 1024], self.eng.limiter(), false);
+        while let Ok(n @ 1..) = up.read(&mut buf[..limiter.step()]) {
             meter.received.fetch_add(n as u64, Ordering::Relaxed);
-            self.eng.limiter().pay(n, &meter.cancel);
+            if limiter.snail() != small {
+                small = !small;
+                net::hold(&up, small);
+            }
+            // What piled up before the crawl goes on at once.
+            if !small || net::waiting_in(&up) < 64 * 1024 {
+                limiter.pay(n, &meter.cancel);
+            }
             if meter.cancel.load(Ordering::Relaxed) || s.write_all(&buf[..n]).is_err() {
                 break;
             }

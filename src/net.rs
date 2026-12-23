@@ -7,8 +7,9 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(250);
@@ -190,9 +191,40 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 pub struct Head {
     pub status: u16,
     pub length: Option<u64>,
-    chunked: bool,
+    pub(crate) chunked: bool,
     /// MEGA's `X-MEGA-Time-Left`: seconds until its transfer limit resets.
     pub time_left: Option<u64>,
+    /// Every field, with its name in lower case.
+    pub fields: Vec<(String, String)>,
+}
+
+impl Head {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
+/// How much waits for us at most on a connection while everything crawls: with
+/// more, a server would see nothing move for minutes and hang up.
+const SIP: libc::c_int = 32 * 1024;
+static SIPPING: AtomicBool = AtomicBool::new(false);
+
+/// For very slow downloads: small steps on every connection, new or open.
+pub fn sip(on: bool) {
+    SIPPING.store(on, Ordering::Relaxed);
+}
+
+/// Sets how much the system takes in before anyone asks for it.
+pub fn hold(s: &TcpStream, small: bool) {
+    let n = if small { SIP } else { 4 << 20 };
+    unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, (&raw const n).cast(), size_of::<libc::c_int>() as u32) };
+}
+
+/// How much has arrived that nobody has read yet.
+pub fn waiting_in(s: &TcpStream) -> usize {
+    let mut n: libc::c_int = 0;
+    unsafe { libc::ioctl(s.as_raw_fd(), libc::FIONREAD, &mut n) };
+    n.max(0) as usize
 }
 
 pub struct Conn {
@@ -207,7 +239,11 @@ pub struct Conn {
     pos: usize,
     /// Body bytes still to come, when the length is known.
     left: u64,
+    /// Inside a body that comes in chunks.
+    chunk: bool,
     closing: bool,
+    /// It takes in little at a time, see [`sip`].
+    small: bool,
 }
 
 impl Conn {
@@ -262,8 +298,28 @@ impl Conn {
             buf: Vec::new(),
             pos: 0,
             left: 0,
+            chunk: false,
             closing: false,
+            small: SIPPING.load(Ordering::Relaxed),
         })
+    }
+
+    /// Keeps up with [`sip`]. True if what has piled up from before it was on
+    /// should be read without waiting, so that the server sees some movement.
+    pub fn backlog(&mut self) -> bool {
+        let tcp = match &self.stream {
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => &s.sock,
+        };
+        let on = SIPPING.load(Ordering::Relaxed);
+        if on != self.small {
+            self.small = on;
+            hold(tcp, on);
+            // The system no longer sizes this one by itself, so once there's no
+            // hurry to save it, a new one does better.
+            self.closing |= !on;
+        }
+        on && waiting_in(tcp) > 2 * SIP as usize
     }
 
     /// Whether another request for `url` can go down this connection.
@@ -272,9 +328,14 @@ impl Conn {
     }
 
     pub fn request(&mut self, method: &str, path: &str, body: Option<&[u8]>, p: Patience) -> Res<Head> {
+        self.request_with(method, path, "", body, p)
+    }
+
+    /// The same with further fields, each ending in a line break.
+    pub fn request_with(&mut self, method: &str, path: &str, more: &str, body: Option<&[u8]>, p: Patience) -> Res<Head> {
         let (prefix, host) = (&self.prefix, &self.authority);
         let mut req = format!(
-            "{method} {prefix}{path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: keep-alive\r\n"
+            "{method} {prefix}{path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: keep-alive\r\n{more}"
         );
         if let Some(b) = body {
             req += &format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len());
@@ -284,8 +345,18 @@ impl Conn {
         bytes.extend_from_slice(body.unwrap_or_default());
         send(&mut self.stream, &bytes, p)?;
 
-        self.buf.drain(..self.pos);
-        self.pos = 0;
+        self.chunk = false;
+        loop {
+            let head = self.head(p)?;
+            // "Go on" and early hints come before the real answer.
+            if !(100..200).contains(&head.status) {
+                return Ok(head);
+            }
+        }
+    }
+
+    fn head(&mut self, p: Patience) -> Res<Head> {
+        self.compact();
         let start = Instant::now();
         let end = loop {
             if let Some(i) = head_end(&self.buf) {
@@ -308,17 +379,22 @@ impl Conn {
         if text.starts_with("HTTP/1.0") {
             self.closing = true;
         }
-        let mut head = Head { status, length: None, chunked: false, time_left: None };
+        let mut head = Head { status, length: None, chunked: false, time_left: None, fields: vec![] };
         for l in lines {
             let Some((k, v)) = l.split_once(':') else { continue };
             let v = v.trim();
-            match k.to_ascii_lowercase().as_str() {
+            let k = k.trim().to_ascii_lowercase();
+            match k.as_str() {
                 "content-length" => head.length = v.parse().ok(),
                 "transfer-encoding" => head.chunked = v.eq_ignore_ascii_case("chunked"),
                 "connection" | "proxy-connection" if v.eq_ignore_ascii_case("close") => self.closing = true,
                 "x-mega-time-left" => head.time_left = v.parse().ok(),
                 _ => {}
             }
+            head.fields.push((k, v.into()));
+        }
+        if head.chunked {
+            head.length = None;
         }
         self.left = head.length.unwrap_or(0);
         if head.length.is_none() {
@@ -349,6 +425,42 @@ impl Conn {
                     return Ok(n);
                 }
                 Err(e) if waiting(&e) => p.check(start)?,
+                Err(e) => return fail(e),
+            }
+        }
+    }
+
+    /// Reads some of a body, whichever way its end is marked; 0 once it's over.
+    pub fn read_on(&mut self, head: &Head, out: &mut [u8], p: Patience) -> Res<usize> {
+        if head.length.is_some() {
+            return self.read_body(out, p);
+        }
+        if head.chunked {
+            if self.left == 0 {
+                if self.chunk {
+                    self.line(p)?;
+                }
+                let line = self.line(p)?;
+                self.left = u64::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).map_err(|_| NetError::Failed("bad chunk".into()))?;
+                self.chunk = true;
+                self.compact();
+            }
+            return self.read_body(out, p);
+        }
+        // The body runs until the connection closes.
+        let start = Instant::now();
+        loop {
+            if self.pos < self.buf.len() {
+                let n = out.len().min(self.buf.len() - self.pos);
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            match self.stream.read_some(out) {
+                Ok(n) => return Ok(n),
+                Err(e) if waiting(&e) => p.check(start)?,
+                // Many servers don't say goodbye properly.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
                 Err(e) => return fail(e),
             }
         }
@@ -455,6 +567,9 @@ fn dial(addr: SocketAddr, p: Patience) -> Res<TcpStream> {
         return Err(NetError::Cancelled);
     }
     let s = TcpStream::connect_timeout(&addr, p.connect).map_err(|e| NetError::Failed(e.to_string()))?;
+    if SIPPING.load(Ordering::Relaxed) {
+        hold(&s, true);
+    }
     let set = || -> io::Result<()> {
         s.set_nodelay(true)?;
         s.set_read_timeout(Some(POLL))?;
@@ -565,6 +680,18 @@ fn handshake(mut tcp: TcpStream, host: &str, p: Patience) -> Res<Stream> {
         }
     }
     Ok(Stream::Tls(Box::new(rustls::StreamOwned::new(c, tcp))))
+}
+
+/// Whether the internet is there at all, asked at most every few seconds.
+pub fn online() -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, up)) = last.filter(|(t, _)| t.elapsed() < Duration::from_secs(4)) {
+        return up;
+    }
+    let up = [[1, 1, 1, 1], [8, 8, 8, 8], [9, 9, 9, 9]].iter().any(|a| TcpStream::connect_timeout(&(*a, 443).into(), Duration::from_millis(2500)).is_ok());
+    *last = Some((Instant::now(), up));
+    up
 }
 
 /// One request on a fresh connection, body and all.

@@ -8,6 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Playlists are cut off here; some never end.
@@ -85,6 +86,8 @@ pub struct Item {
     pub place: usize,
     /// The recording of a live stream, which needs its sync fixed.
     pub vod: bool,
+    /// The site and its number there: the same for every link to it.
+    pub key: String,
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -202,13 +205,15 @@ pub struct Tools {
     pub ytdlp: PathBuf,
     pub ffprobe: PathBuf,
     pub ffmpeg: PathBuf,
-    /// For tests: where logins come from instead of Firefox.
+    /// For tests: where logins come from instead of a real browser.
     pub profile: Option<PathBuf>,
+    /// The browser that was chosen for them; empty for the usual one.
+    pub browser: Arc<Mutex<String>>,
 }
 
 impl Default for Tools {
     fn default() -> Self {
-        Tools { ytdlp: "yt-dlp".into(), ffprobe: "ffprobe".into(), ffmpeg: "ffmpeg".into(), profile: None }
+        Tools { ytdlp: "yt-dlp".into(), ffprobe: "ffprobe".into(), ffmpeg: "ffmpeg".into(), profile: None, browser: Arc::default() }
     }
 }
 
@@ -231,41 +236,15 @@ impl Tools {
         // The user's own yt-dlp settings are for the terminal.
         c.args(["--ignore-config", "--color", "never", "--no-playlist", "--socket-timeout", "25"]);
         if login {
-            let from = match self.profile.clone().or_else(firefox) {
+            let key = self.browser.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let from = match &self.profile {
                 Some(p) => format!("firefox:{}", p.display()),
-                None => "firefox".into(),
+                None => crate::login::chosen(&key).map_or("firefox".into(), |b| b.source),
             };
             c.args(["--cookies-from-browser", &from]);
         }
         c
     }
-}
-
-/// The Firefox profile that's normally used.
-fn firefox() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let roots = [".config/mozilla/firefox", ".mozilla/firefox", ".var/app/org.mozilla.firefox/config/mozilla/firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox", "snap/firefox/common/.mozilla/firefox"];
-    roots.iter().map(|r| home.join(r)).find_map(|root| main_profile(&std::fs::read_to_string(root.join("profiles.ini")).ok()?, &root))
-}
-
-/// Reads profiles.ini. What an installed Firefox uses by itself comes before
-/// the older marks.
-fn main_profile(ini: &str, root: &Path) -> Option<PathBuf> {
-    let (mut section, mut path) = ("", None);
-    let (mut install, mut marked, mut any) = (None, None, None);
-    for l in ini.lines().map(str::trim) {
-        if l.starts_with('[') {
-            (section, path) = (l, None);
-        } else if let Some((k, v)) = l.split_once('=') {
-            match k {
-                "Default" if section.starts_with("[Install") => install = install.or(Some(v)),
-                "Path" if section.starts_with("[Profile") => (path, any) = (Some(v), any.or(Some(v))),
-                "Default" if v == "1" => marked = path,
-                _ => {}
-            }
-        }
-    }
-    [install, marked, any].into_iter().flatten().map(|p| root.join(p)).find(|p| p.join("cookies.sqlite").is_file())
 }
 
 /// Starts a program that ends with Demuse, together with what it starts.
@@ -448,6 +427,8 @@ fn item(v: &Value, url: &str, index: Option<usize>, login: bool) -> Item {
         flat: false,
         place: 0,
         vod: matches!(key.as_str(), "TwitchVod" | "KickVOD"),
+        // A page's own files have no number, only a name that many share.
+        key: text(v, "id").filter(|_| key != "Generic" && !key.is_empty()).map(|id| format!("{key}:{id}")).unwrap_or_default(),
     }
 }
 
@@ -764,19 +745,6 @@ mod tests {
             std::fs::write(&f, &all[..all.len() * 2 / 5]).unwrap();
             assert!(!whole(&t, &f, Some(30.0), audio, &no), "{name}, cut");
         }
-        std::fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn finds_the_firefox_in_use() {
-        let d = std::env::temp_dir().join(format!("demuse-ff-{}", std::process::id()));
-        for p in ["a.default", "b.default-release"] {
-            std::fs::create_dir_all(d.join(p)).unwrap();
-            std::fs::write(d.join(p).join("cookies.sqlite"), "").unwrap();
-        }
-        let ini = "[Profile0]\nName=x\nIsRelative=1\nPath=a.default\nDefault=1\n";
-        assert_eq!(main_profile(ini, &d), Some(d.join("a.default")));
-        assert_eq!(main_profile(&format!("[Install4F]\nDefault=b.default-release\nLocked=1\n{ini}"), &d), Some(d.join("b.default-release")));
         std::fs::remove_dir_all(d).unwrap();
     }
 }

@@ -16,6 +16,7 @@ use crate::mega::api::{Api, Listing, RemoteFile};
 use crate::mega::crypto::{self, FileKey};
 use crate::net::{self, NetError, Patience, ProxyAddr, Url};
 use crate::power::Power;
+use crate::web::Kin;
 use blocks::Blocks;
 use limiter::Limiter;
 use pool::{Pool, State};
@@ -155,7 +156,7 @@ struct Inner {
     power_at: Option<Instant>,
     /// The files that `power` waits for.
     pending: Vec<u64>,
-    /// The videos' part in that.
+    /// The part of videos and ordinary downloads in that.
     outside: Vec<(u64, Stage)>,
     proxy_conns: usize,
     offline: bool,
@@ -213,7 +214,7 @@ pub enum Stage {
     Ended,
 }
 
-/// Sets the videos' numbers apart from MEGA's files.
+/// Sets other downloads' numbers apart from MEGA's files.
 const OUTSIDE: u64 = 1 << 63;
 
 type Act = Box<dyn Fn(Power) -> Result<(), String> + Send>;
@@ -417,7 +418,12 @@ impl Engine {
             .collect();
         store.tidy(&items.iter().map(|i| i.e.id).collect::<Vec<_>>());
         let eng = Arc::new(Engine {
-            limiter: Limiter::new(settings.limit),
+            limiter: {
+                let l = Limiter::new(0);
+                l.set(settings.limit, settings.snail);
+                net::sip(settings.snail);
+                l
+            },
             inner: Mutex::new(Inner {
                 next_id: items.iter().map(|i| i.e.id).max().unwrap_or(0) + 1,
                 next_op: ops.iter().map(|o| o.id).max().unwrap_or(0) + 1,
@@ -544,6 +550,128 @@ impl Engine {
         added
     }
 
+    /// Unfinished files that these would continue, by their place in `files`:
+    /// the same ones, or others with the same contents. Takes a while.
+    pub fn kin(&self, files: &[RemoteFile], cancel: &AtomicBool) -> Vec<(usize, Kin)> {
+        let (mut out, mut used) = (vec![], HashSet::new());
+        let mut asked = 0;
+        for (n, f) in files.iter().enumerate() {
+            let (same, maybe) = {
+                let g = self.lock();
+                let kin = |i: &Item, same: bool| Kin {
+                    id: i.e.id, name: i.e.name.clone(), done: i.e.done, size: i.e.size, same,
+                    going: !g.settings.paused && !matches!(i.e.status, Status::Paused | Status::Failed),
+                };
+                let left = || g.items.iter().filter(|i| !matches!(i.e.status, Status::Done | Status::Checking) && !used.contains(&i.e.id));
+                let same = left().find(|i| i.e.handle == f.handle).map(|i| kin(i, true));
+                let name = safe_name(&f.name);
+                let mut maybe: Vec<_> = left().filter(|i| i.e.size == f.size && i.e.done > 0).map(|i| (i.e.name == name, kin(i, false), i.e.part.clone(), {
+                    // Just stopped: how far it got isn't on the disk yet.
+                    i.run.clone().or_else(|| g.closing.iter().rfind(|t| t.id == i.e.id).cloned())
+                })).collect();
+                maybe.sort_by_key(|m| !m.0);
+                (same, maybe)
+            };
+            let found = same.or_else(|| maybe.into_iter().take(4).find(|(named, k, part, run)| {
+                asked += 1;
+                // The finished file is checked as a whole in any case.
+                let told = if asked > 80 { None } else { self.same_contents(f, k.id, part, run.as_deref(), cancel) };
+                told.unwrap_or(*named)
+            }).map(|m| m.1));
+            if let Some(k) = found {
+                used.insert(k.id);
+                out.push((n, k));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Compares a few pieces of an unfinished file with what's on MEGA;
+    /// `None` if that can't be done right now.
+    fn same_contents(&self, f: &RemoteFile, id: u64, part: &Path, run: Option<&Transfer>, cancel: &AtomicBool) -> Option<bool> {
+        const PIECE: u64 = 16 * 1024;
+        // This goes over the user's own connection, which may be ruled out.
+        if self.with_settings(|s| s.proxy_mode == ProxyMode::Always) {
+            return None;
+        }
+        let spots: Vec<u64> = {
+            let have = |b: &Blocks| (0..b.len()).filter(|i| b.has(*i)).map(|i| i as u64 * blocks::BLOCK).collect::<Vec<_>>();
+            let all = match run {
+                Some(t) => have(&t.blocks.lock().unwrap()),
+                None => have(&Blocks::restore(f.size, &self.store.progress(id)?)),
+            };
+            let mut some = vec![*all.first()?, all[all.len() / 2], *all.last()?];
+            some.dedup();
+            some
+        };
+        let file = File::open(part).ok()?;
+        let p = Patience { cancel, connect: Duration::from_secs(8), stall: Duration::from_secs(12) };
+        let url = Url::parse(&self.api.download_url(&f.handle, f.folder.as_deref(), cancel).ok()?)?;
+        let mut conn = net::Conn::open(&url, None, p).ok()?;
+        for at in spots {
+            let len = PIECE.min(f.size - at);
+            let head = conn.request("GET", &format!("{}/{at}-{}", url.path, at + len - 1), None, p).ok()?;
+            if !matches!(head.status, 200 | 206) || head.length != Some(len) {
+                return None;
+            }
+            let mut theirs = conn.read_all(&head, PIECE as usize, p).ok()?;
+            f.key.apply(at, &mut theirs);
+            let mut mine = vec![0; len as usize];
+            file.read_exact_at(&mut mine, at).ok()?;
+            if mine != theirs {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    /// Continues an unfinished file with this one from MEGA from now on.
+    pub fn adopt(&self, id: u64, f: &RemoteFile) {
+        let mut g = self.lock();
+        let g = &mut *g;
+        let Some(it) = g.items.iter_mut().find(|i| i.e.id == id && i.e.status != Status::Checking) else { return };
+        if it.e.handle != f.handle {
+            g.closing.extend(stop_run(it));
+        }
+        (it.e.handle, it.e.folder, it.e.key, it.e.error) = (f.handle.clone(), f.folder.clone(), f.key, None);
+        if it.run.is_none() {
+            it.e.status = Status::Queued;
+        }
+        let op = it.e.op;
+        if g.items.iter().filter(|i| i.e.op == op).count() == 1 {
+            g.ops.iter_mut().filter(|o| o.id == op).for_each(|o| o.share = f.folder.clone());
+        }
+        g.save_queue = true;
+    }
+
+    /// Gives a file another link, once that's known to hold the same. Takes a
+    /// while.
+    pub fn relink(&self, id: u64, text: &str, cancel: &AtomicBool) -> Result<(), String> {
+        let link = crate::mega::link::find_all(text).pop().ok_or("That isn't a whole MEGA link")?;
+        let l = self.api.list(&link, cancel).map_err(|e| e.to_string())?;
+        let e = self.lock().items.iter().find(|i| i.e.id == id).map(|i| i.e.clone()).ok_or("It isn't on the list any more")?;
+        let mut same: Vec<RemoteFile> = l.files.iter().filter(|f| f.size == e.size).cloned().collect();
+        if same.is_empty() {
+            return Err(match &l.files[..] {
+                [f] => format!("That's a different file: {} instead of {}", crate::fmt::size(f.size), crate::fmt::size(e.size)),
+                _ => "That folder doesn't have this file".into(),
+            });
+        }
+        same.sort_by_key(|f| safe_name(&f.name) != e.name);
+        let run = self.lock().items.iter().find(|i| i.e.id == id).and_then(|i| i.run.clone());
+        let fits = |f: &&RemoteFile| match self.same_contents(f, id, &e.part, run.as_deref(), cancel) {
+            Some(b) => b,
+            // Nothing there yet, or no way to tell: the name has to do.
+            None => safe_name(&f.name) == e.name || l.files.len() == 1,
+        };
+        let f = same.iter().take(8).find(fits).ok_or("That's a different file, though it has the same size")?;
+        self.adopt(id, f);
+        Ok(())
+    }
+
     /// MEGA's ids of everything in the list that isn't finished.
     pub fn handles(&self) -> HashSet<String> {
         self.lock().items.iter().filter(|i| i.e.status != Status::Done).map(|i| i.e.handle.clone()).collect()
@@ -662,7 +790,8 @@ impl Engine {
     pub fn set(&self, change: impl FnOnce(&mut Settings)) {
         let mut g = self.lock();
         change(&mut g.settings);
-        self.limiter.set(g.settings.limit);
+        self.limiter.set(g.settings.limit, g.settings.snail);
+        net::sip(g.settings.snail);
         g.save_settings = true;
     }
 
@@ -674,9 +803,13 @@ impl Engine {
         &self.limiter
     }
 
-    /// The videos, which `power` waits for as well.
-    pub fn set_outside(&self, all: Vec<(u64, Stage)>) {
-        self.lock().outside = all;
+    /// Other downloads, which `power` waits for as well: videos are `who` 0,
+    /// ordinary files 1.
+    pub fn set_outside(&self, who: u64, all: Vec<(u64, Stage)>) {
+        let tag = OUTSIDE | who << 60;
+        let mut g = self.lock();
+        g.outside.retain(|(id, _)| id >> 60 != tag >> 60);
+        g.outside.extend(all.into_iter().map(|(id, s)| (id | tag, s)));
     }
 
     /// Looks for more proxies now, whether or not more are needed.
@@ -739,7 +872,7 @@ impl Engine {
         let g = self.lock();
         let open = g.items.iter().filter(|i| !matches!(i.e.status, Status::Done | Status::Failed | Status::Checking));
         let (files, left) = open.fold((0, 0), |(n, s), i| (n + 1, s + i.e.size - i.e.done.min(i.e.size)));
-        let recent: Vec<f32> = g.history.iter().rev().take(60).copied().collect();
+        let recent: Vec<f32> = g.history.iter().rev().take(self.limiter.telling(60)).copied().collect();
         Brief { speed: g.speed, average: average(&recent), left, files, paused: g.settings.paused, power: g.power, power_in: countdown(&g) }
     }
 
@@ -844,7 +977,7 @@ impl Engine {
                 return;
             }
             let ended = g.items.iter().any(|i| matches!(i.e.status, Status::Done | Status::Failed) && before.contains(&i.e.id));
-            if ended || g.outside.iter().any(|(id, s)| *s == Stage::Ended && before.contains(&(id | OUTSIDE))) {
+            if ended || g.outside.iter().any(|(id, s)| *s == Stage::Ended && before.contains(id)) {
                 g.power_at = Some(Instant::now() + COUNTDOWN);
             }
             match g.power_at {
@@ -1072,14 +1205,13 @@ impl Engine {
         }
 
         if work && direct_open(g) && g.direct.backoff.is_none_or(|t| t <= now) {
-            let want = (g.settings.conns_per_file.max(1) * active.len()).min(64);
-            while g.direct.conns < want {
+            while g.direct.conns < direct_most(g) {
                 g.direct.conns += 1;
                 self.hire_one(Route::Direct);
             }
         }
         if work && proxies_open(g) {
-            while g.proxy_conns < g.settings.proxy_conns.max(1) {
+            while g.proxy_conns < proxies_most(g) {
                 let Some(a) = g.pool.pick() else { break };
                 g.proxy_conns += 1;
                 self.hire_one(Route::Proxy(a));
@@ -1100,6 +1232,8 @@ impl Engine {
             _ if good + ready == 0 => since.is_none_or(|s| s > [10, 30, 60, 90][f.barren.min(3) as usize]),
             _ => good < 20 && ready < 12 && since.is_none_or(|s| s > 45),
         };
+        // Looking for proxies takes more than a snail has.
+        let due = due && !(g.settings.snail && (good + ready > 0 || g.direct.resets.is_none()));
         if !f.running && (due || std::mem::take(&mut f.asked)) {
             (f.running, f.tested, f.total) = (true, 0, 0);
             let (me, files) = (self.clone(), active.iter().take(5).cloned().collect::<Vec<_>>());
@@ -1242,6 +1376,24 @@ fn direct_open(g: &Inner) -> bool {
     !g.settings.paused && g.settings.proxy_mode != ProxyMode::Always && g.direct.resets.is_none()
 }
 
+fn running(g: &Inner) -> usize {
+    g.items.iter().filter(|i| i.e.status == Status::Active).count()
+}
+
+/// How many connections to have at most.
+fn direct_most(g: &Inner) -> usize {
+    let each = if g.settings.snail { 1 } else { g.settings.conns_per_file.max(1) };
+    (each * running(g)).min(64)
+}
+
+fn proxies_most(g: &Inner) -> usize {
+    match g.settings.snail {
+        true if direct_open(g) => 0,
+        true => running(g).min(4),
+        false => g.settings.proxy_conns.max(1),
+    }
+}
+
 fn proxies_open(g: &Inner) -> bool {
     !g.settings.paused
         && g.settings.proxy_mode != ProxyMode::Off
@@ -1250,7 +1402,7 @@ fn proxies_open(g: &Inner) -> bool {
 /// The files that are still on their way.
 fn pending(g: &Inner) -> Vec<u64> {
     let own = g.items.iter().filter(|i| matches!(i.e.status, Status::Queued | Status::Active | Status::Checking)).map(|i| i.e.id);
-    own.chain(g.outside.iter().filter(|(_, s)| *s == Stage::Coming).map(|(id, _)| id | OUTSIDE)).collect()
+    own.chain(g.outside.iter().filter(|(_, s)| *s == Stage::Coming).map(|(id, _)| *id)).collect()
 }
 
 fn countdown(g: &Inner) -> Option<u64> {
@@ -1292,7 +1444,7 @@ fn part_of(folder: &Path, name: &str) -> PathBuf {
     folder.join(format!("{name}.part"))
 }
 
-fn numbered(name: &str, n: usize) -> String {
+pub(crate) fn numbered(name: &str, n: usize) -> String {
     match name.rsplit_once('.') {
         Some((a, b)) if !a.is_empty() => format!("{a} ({n}).{b}"),
         _ => format!("{name} ({n})"),
