@@ -233,6 +233,9 @@ impl App {
         if let Some(i) = w::segmented(ui, "proxies", &["Off", "Smart", "Manual"], at, 0.0) {
             self.keep_proxy();
             self.eng.set(|s| {
+                if s.proxy_mode != ProxyMode::Off {
+                    s.proxy_alone = s.proxy_mode == ProxyMode::Always;
+                }
                 s.own_proxy.on = i == 2;
                 match i {
                     0 => s.proxy_mode = ProxyMode::Off,
