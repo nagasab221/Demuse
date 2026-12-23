@@ -429,7 +429,7 @@ impl App {
             ui.set_width(if many { 460.0 } else { 370.0 });
             ui.heading(q.title);
             ui.add_space(2.0);
-            ui.add(egui::Label::new(RichText::new(&q.name).color(p.sub)).truncate());
+            ui.add(egui::Label::new(RichText::new(theme::in_order(&q.name)).color(p.sub)).truncate());
             ui.add_space(8.0);
             let field = if many {
                 let f = egui::Frame::NONE.fill(p.field).stroke(Stroke::new(1.0, p.track)).corner_radius(4).inner_margin(9.0).show(ui, |ui| {

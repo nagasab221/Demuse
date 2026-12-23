@@ -514,7 +514,7 @@ fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line, order: Order
     let painter = ui.painter_at(rect);
     let n = painter.text(pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, note, theme::sans(12.0), p.sub);
     let x = rect.left() + indent + 26.0;
-    let mut job = egui::text::LayoutJob::simple_singleline(name, theme::sans(13.0), ink);
+    let mut job = egui::text::LayoutJob::simple_singleline(list::legible(ui, &name, &theme::sans(13.0)).into_owned(), theme::sans(13.0), ink);
     job.wrap = egui::text::TextWrapping::truncate_at_width((n.left() - 10.0 - x).max(20.0));
     let g = painter.layout_job(job);
     painter.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, ink);

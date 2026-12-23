@@ -158,7 +158,7 @@ impl VPicker {
     /// How large its dialog is.
     pub fn size(&self) -> egui::Vec2 {
         match self.picks.len() {
-            0 if self.left == 0 => vec2(520.0, 230.0),
+            0 if self.left == 0 => vec2(520.0, 200.0),
             0 => vec2(460.0, 138.0),
             1 => vec2(600.0, self.tall),
             n => vec2(680.0, (n as f32 * ROW + 340.0).min(590.0)),
@@ -358,7 +358,7 @@ impl App {
             Trouble::Missing => format!("yt-dlp isn't installed. It's what downloads the videos. Install it with:\n{}", INSTALL),
             t => t.to_string(),
         };
-        ui.set_max_width(520.0);
+        ui.set_max_width(ui.available_width().min(520.0));
         ui.label(RichText::new(text).color(p.sub));
         if let Some(l) = pk.links.first() {
             ui.add_space(6.0);

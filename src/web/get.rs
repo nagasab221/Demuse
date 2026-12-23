@@ -3,7 +3,7 @@
 
 use super::http::{self, Address, Session};
 use super::{drive, Trouble};
-use crate::engine::blocks::{Blocks, BLOCK};
+use crate::engine::blocks::{Blocks, BLOCK, WORTH};
 use crate::engine::limiter::Limiter;
 use crate::net::{NetError, Patience};
 use std::fs::File;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// More connections than one per this much bring nothing.
 const EACH: u64 = 1 << 20;
 /// How much is compared at each spot.
-const PIECE: usize = 32 * 1024;
+const PIECE: usize = WORTH as usize;
 
 /// What a link leads to, as its server describes it.
 #[derive(Clone)]
@@ -172,6 +172,8 @@ pub struct Part {
     pub blocks: Mutex<Blocks>,
     /// Without a size: how many blocks are there from the start on.
     pub first: AtomicU64,
+    /// How much has come of the next block, when it's fetched from the start.
+    pub came: AtomicU64,
     /// Something came since progress was last saved.
     pub dirty: AtomicBool,
 }
@@ -194,6 +196,18 @@ impl Part {
         if self.size == 0 { self.first.load(Ordering::Relaxed) * BLOCK } else { self.blocks.lock().unwrap().done_bytes(self.size) }
     }
 
+    /// How much is left when it breaks off now: with the beginnings of blocks,
+    /// where it can be gone on with.
+    pub fn kept(&self) -> u64 {
+        if self.size == 0 { self.done() } else { self.blocks.lock().unwrap().shown_bytes(self.size) }
+    }
+
+    /// Everything that has come, for showing it.
+    pub fn shown(&self) -> u64 {
+        let n = self.kept() + self.came.load(Ordering::Relaxed);
+        if self.size == 0 { n } else { n.min(self.size) }
+    }
+
     fn complete(&self) -> bool {
         self.size > 0 && self.blocks.lock().unwrap().complete()
     }
@@ -204,7 +218,7 @@ impl Part {
             (0..self.first.load(Ordering::Relaxed)).collect()
         } else {
             let b = self.blocks.lock().unwrap();
-            (0..b.len()).filter(|i| b.has(*i)).map(|i| i as u64).collect()
+            (0..b.len()).filter(|i| b.has(*i) || b.begun(*i) >= PIECE as u64).map(|i| i as u64).collect()
         };
         let mut some: Vec<u64> = match all.len() {
             0 => vec![],
@@ -266,6 +280,15 @@ pub fn compare(part: &Part, src: &Source, p: Patience) -> Result<Same, Trouble> 
         told |= mine.iter().any(|x| *x != mine[0]);
     }
     Ok(if told { Same::Yes } else { Same::Unclear })
+}
+
+/// Back to nothing in the end, however that comes about.
+struct Reset<'a>(&'a AtomicU64);
+
+impl Drop for Reset<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
 }
 
 /// One go at a file.
@@ -426,7 +449,7 @@ impl Go<'_> {
         let size = self.part.size;
         // What the server calls its size.
         let all = self.src.whole.unwrap_or(size);
-        let (from, to) = (c.start as u64 * BLOCK, (c.end as u64 * BLOCK).min(size));
+        let (from, to) = (c.start as u64 * BLOCK + c.had, (c.end as u64 * BLOCK).min(size));
         let head = self.src.ask(conn, from, to - 1, p).map_err(|e| { *conn = None; http::unreachable(e) })?;
         let end = (|| {
             if self.is_page(&head) {
@@ -450,23 +473,35 @@ impl Go<'_> {
             for b in c.start..c.end {
                 let pos = b as u64 * BLOCK;
                 let n = BLOCK.min(size - pos) as usize;
-                let mut at = 0;
-                while at < n {
+                let had = if b == c.start { c.had as usize } else { 0 };
+                let mut at = had;
+                let came = (|| { while at < n {
                     let k = conn.read_on(&head, &mut buf[at..n.min(at + self.limiter.step())], p).map_err(http::unreachable)?;
                     if k == 0 {
                         return Err(http::unreachable(NetError::Failed("cut short".into())));
                     }
                     at += k;
                     *got += k as u64;
+                    self.part.blocks.lock().unwrap().came(c.id, at as u64);
                     self.count(k, conn, stop)?;
                     // One is enough to crawl, and more would starve.
                     if self.limiter.snail() && others.load(Ordering::Relaxed) > 1 {
                         return Err(Trouble::Cancelled);
                     }
                 }
-                self.part.file.write_all_at(&buf[..n], pos).map_err(disk)?;
-                self.part.dirty.store(true, Ordering::Relaxed);
-                if !self.part.blocks.lock().unwrap().finish(c.id, b, Instant::now()) {
+                Ok(()) })();
+                // What there is when this breaks off counts as well.
+                if at > had {
+                    self.part.file.write_all_at(&buf[had..at], pos + had as u64).map_err(disk)?;
+                    self.part.dirty.store(true, Ordering::Relaxed);
+                }
+                if at < n {
+                    self.part.blocks.lock().unwrap().keep(c.id, at as u64);
+                    return came.map(|_| true);
+                }
+                let on = self.part.blocks.lock().unwrap().finish(c.id, b, Instant::now());
+                came?;
+                if !on {
                     // Another connection took the rest, and this answer is moot.
                     return if b + 1 < c.end { Ok(false) } else { Ok(true) };
                 }
@@ -507,6 +542,7 @@ impl Go<'_> {
             return Err(changed(n, size));
         }
         let had = self.part.done();
+        let _tidy = Reset(&self.part.came);
         let (mut buf, mut old) = (vec![0u8; BLOCK as usize], vec![0u8; BLOCK as usize]);
         let (mut block, mut passed, mut saved) = (0u64, 0u64, Instant::now());
         let end = loop {
@@ -521,6 +557,7 @@ impl Go<'_> {
                     }
                     Ok(k) => {
                         n += k;
+                        self.part.came.store(if self.part.has(block) { 0 } else { n as u64 }, Ordering::Relaxed);
                         self.count(k, &mut r.conn, stop)?;
                     }
                     Err(e) => return Err(http::unreachable(e)),
@@ -546,6 +583,7 @@ impl Go<'_> {
                         self.part.mark(block);
                     }
                 }
+                self.part.came.store(0, Ordering::Relaxed);
                 if passed >= had {
                     self.again.store(0, Ordering::Relaxed);
                 }

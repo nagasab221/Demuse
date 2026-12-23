@@ -8,7 +8,7 @@ publish = false
 [features]
 default = ["gui"]
 # The window. Without it only the engine and the command line are built.
-gui = ["dep:eframe", "dep:image", "dep:ksni", "dep:rfd"]
+gui = ["dep:eframe", "dep:image", "dep:ksni", "dep:memmap2", "dep:rfd", "dep:unicode-bidi"]
 
 [dependencies]
 eframe = { version = "0.35", optional = true, default-features = false, features = [
@@ -19,6 +19,10 @@ eframe = { version = "0.35", optional = true, default-features = false, features
     "x11",
 ] }
 # Preview pictures of videos.
+# Fonts for other scripts, without loading them until they're used, and the order
+# of words in those written from right to left.
+memmap2 = { version = "0.9", optional = true }
+unicode-bidi = { version = "0.3", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png", "webp"] }
 rfd = { version = "0.17", optional = true }
 # The tray icon.

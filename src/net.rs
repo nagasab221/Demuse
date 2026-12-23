@@ -97,7 +97,7 @@ impl ProxyAddr {
     }
 }
 
-/// A proxy of the user's own, which everything but MEGA goes through.
+/// A proxy of the user's own, which everything goes through.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Own {
     pub socks: bool,
@@ -169,6 +169,34 @@ impl Own {
         let t = Instant::now();
         handshake(self.reach("www.wikipedia.org", 443, p)?, "www.wikipedia.org", p)?;
         Ok(t.elapsed())
+    }
+}
+
+/// Why a free proxy didn't lead somewhere.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Miss {
+    /// It's gone, or won't do it.
+    Proxy,
+    /// It did what it could, but nobody answers there.
+    Site,
+    Unclear,
+}
+
+const UNREACHABLE: &str = "Your proxy can't reach the site";
+
+/// A connection by way of a free proxy.
+pub fn tunnel(a: ProxyAddr, host: &str, port: u16, p: Patience) -> Result<TcpStream, Miss> {
+    let mut s = Stream::Plain(dial(a.addr, p).map_err(|_| Miss::Proxy)?);
+    let led = match a.scheme {
+        Scheme::Http => http_tunnel(&mut s, host, port, None, p),
+        Scheme::Socks5 => socks_tunnel(&mut s, host, port, None, p),
+        Scheme::Plain => return Err(Miss::Proxy),
+    };
+    match (led, s) {
+        (Ok(()), Stream::Plain(s)) => Ok(s),
+        (Err(NetError::Own(e)), _) if e == UNREACHABLE => Err(Miss::Site),
+        (Err(NetError::Own(_)), _) => Err(Miss::Proxy),
+        _ => Err(Miss::Unclear),
     }
 }
 
@@ -375,7 +403,8 @@ impl Conn {
         let plain = via.is_some_and(|v| v.scheme == Scheme::Plain);
         let url = &if plain && url.tls { Url { tls: false, port: 80, ..url.clone() } } else { url.clone() };
         let tcp = match via {
-            None => direct(&url.host, url.port, p)?,
+            // The user's own way, whichever that is.
+            None => return Self::open_own(url, p),
             Some(px) => {
                 let mut s = Stream::Plain(dial(px.addr, p)?);
                 let led = match px.scheme {
@@ -394,7 +423,8 @@ impl Conn {
         Self::over(tcp, wanted, url, plain, 0, p)
     }
 
-    /// The same by way of the user's own proxy, if there is one.
+    /// The same without a free proxy, but by way of the user's own if there is
+    /// one.
     pub fn open_own(url: &Url, p: Patience) -> Res<Conn> {
         let era = own_now().1;
         Self::over(reach(&url.host, url.port, p)?, url, url, false, era, p)
@@ -683,7 +713,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn dial(addr: SocketAddr, p: Patience) -> Res<TcpStream> {
+pub fn dial(addr: SocketAddr, p: Patience) -> Res<TcpStream> {
     if p.cancel.load(Ordering::Relaxed) {
         return Err(NetError::Cancelled);
     }
@@ -754,7 +784,7 @@ fn http_tunnel(s: &mut Stream, host: &str, port: u16, login: Option<&(String, St
         Some("407") => Err(NetError::Own("Your proxy wants another name and password")),
         Some("403" | "405") => Err(NetError::Own("Your proxy doesn't allow this")),
         // It's there, but the site isn't.
-        Some("502" | "503" | "504") => Err(NetError::Own("Your proxy can't reach the site")),
+        Some("502" | "503" | "504") => Err(NetError::Own(UNREACHABLE)),
         _ => fail("proxy refused the tunnel"),
     }
 }
@@ -790,7 +820,7 @@ fn socks_tunnel(s: &mut Stream, host: &str, port: u16, login: Option<&(String, S
     match h {
         [5, 0, ..] => {}
         [5, 2, ..] => return Err(NetError::Own("Your proxy doesn't allow this")),
-        [5, 3..=6, ..] => return Err(NetError::Own("Your proxy can't reach the site")),
+        [5, 3..=6, ..] => return Err(NetError::Own(UNREACHABLE)),
         _ => return fail("proxy refused the tunnel"),
     }
     let n = match h[3] {

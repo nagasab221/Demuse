@@ -165,6 +165,12 @@ fn files_and_videos_go_through_the_users_own_proxy() {
     }
     vids.shutdown();
     files.shutdown();
+    eng.set(|s| s.own_proxy = mine(true, 9, "p:w"));
+    eng.shutdown();
+    // It counts from the first moment on when Demuse starts the next time.
+    net::set_own(None);
+    let eng = Engine::start_with(Store::open(dir.join("data")).unwrap(), Api::at("http://127.0.0.1:1"), vec![], |_: &mut Settings| {}).unwrap();
+    assert_eq!(net::own().map(|o| o.port), Some(9));
     eng.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

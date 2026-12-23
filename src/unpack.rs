@@ -532,7 +532,7 @@ pub struct Progress {
 pub enum State {
     Waiting,
     Running(Progress),
-    Password,
+    Password(bool),
     Failed(String),
 }
 
@@ -684,7 +684,7 @@ impl Unpacker {
         match end {
             Ok(()) | Err(Trouble::Cancelled) => t.retain(|t| t.at != at),
             Err(e) => if let Some(t) = t.iter_mut().find(|t| t.at == at) {
-                t.state = if let Trouble::Failed(s) = e { State::Failed(s) } else { State::Password };
+                t.state = if let Trouble::Failed(s) = e { State::Failed(s) } else { State::Password(!password.is_empty()) };
             },
         }
         true

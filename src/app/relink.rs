@@ -68,7 +68,7 @@ impl App {
             ui.set_width(370.0);
             ui.heading(title);
             ui.add_space(2.0);
-            ui.add(egui::Label::new(RichText::new(name).color(p.sub)).truncate());
+            ui.add(egui::Label::new(RichText::new(theme::in_order(&name)).color(p.sub)).truncate());
             ui.label(about);
             ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -121,7 +121,7 @@ impl App {
             ui.set_width(430.0);
             ui.heading("Continue with a new link");
             ui.add_space(2.0);
-            ui.add(egui::Label::new(RichText::new(&l.name).color(p.sub)).truncate());
+            ui.add(egui::Label::new(RichText::new(theme::in_order(&l.name)).color(p.sub)).truncate());
             ui.add_space(8.0);
             // A pasted link takes the place of what's in the box, focused or not.
             let whole = |e: &egui::Event| match e {

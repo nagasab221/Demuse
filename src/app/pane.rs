@@ -398,7 +398,7 @@ impl App {
                         self.act(ui.ctx(), all, &l.rows, Do::Relink);
                     }
                     y += 34.0;
-                } else if r.unpack == Some(crate::unpack::State::Password) {
+                } else if matches!(r.unpack, Some(crate::unpack::State::Password(_))) {
                     let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("trouble").max_rect(Rect::from_min_size(pos2(left, y + 2.0), vec2(body.right() - left, 26.0))).layout(Layout::left_to_right(Align::Center)));
                     if w::button(&mut slot, "Enter password", Kind::Primary, true).clicked() {
                         self.act(ui.ctx(), all, &l.rows, Do::Extract);

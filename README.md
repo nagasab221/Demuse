@@ -26,8 +26,12 @@ link anywhere in the window and it asks what matters for that kind.
   command, once.
 - Converts videos, sound and pictures (MP4, MKV, WebM, MP3, M4A, Opus, FLAC, WAV,
   JPG, PNG, WebP, AVIF), without loss where only the wrapping changes.
-- Your own HTTP or SOCKS5 proxy for files, videos and torrents, if you have one.
-  Nothing goes around it when it doesn't answer.
+- Proxies, all in one place in the settings: **off**, **smart** or **manual**.
+  - Smart finds, tests and ranks free public proxies by itself. It only works for
+    MEGA and torrents, together with your own connection or alone. Files and
+    videos always use your own connection.
+  - Manual is one HTTP or SOCKS5 proxy of your own, for everything. Nothing goes
+    around it when it doesn't answer.
 - The folders used lately are one click away, and "Later" adds something paused.
 - Everything in the window can be 80 to 200 % large (Ctrl and +, − or 0).
 - Sites that need a login can use the one in your browser (Firefox, Chrome,
@@ -56,7 +60,9 @@ link anywhere in the window and it asks what matters for that kind.
 - Move, rename, check again, add trackers, download in order, limit uploads.
 - Continues with files you already have, and never writes over others.
 - DHT, PeX, LPD, uTP, UPnP and NAT-PMP, encryption; v1, v2 and hybrid torrents.
-- Never goes through the free proxies.
+- Can reach peers through the smart proxies, which helps where a provider slows
+  torrents down. It isn't for hiding: peers are still found over your own
+  connection. While a private torrent is active, they aren't used.
 
 **Videos** from YouTube, Twitch, Kick, Instagram, Reddit and everything else
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) knows:
@@ -74,7 +80,6 @@ link anywhere in the window and it asks what matters for that kind.
   are cut out of both, silence fills what's missing from only the sound, and
   Kick's opening advert is left out. The picture isn't encoded again.
 - Every file is checked to play until its end.
-- Never goes through the free proxies.
 
 Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
 `python-curl_cffi`.
@@ -85,10 +90,8 @@ Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
 - Every folder is one line on the list, with its files in the details. New ones wait for those before them.
 - **Skip copies**: one tick leaves out files the link holds more than once, even
   when they were renamed and uploaded separately.
-- **Smart proxy**: finds, tests and ranks public proxies by itself, and uses
-  them together with your own connection. When MEGA's transfer limit stops that
-  one, the proxies carry on. Contents are encrypted end to end; proxies never
-  see the key.
+- When MEGA's transfer limit stops your own connection, the smart proxies carry
+  on. Contents are encrypted end to end; proxies never see the key.
 - Closes to the system tray, and can start there when you log in.
 - Sort by name, size or date, group by folder, search, select several files,
   right-click for what can be done with them.

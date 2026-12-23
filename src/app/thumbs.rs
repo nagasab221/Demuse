@@ -5,6 +5,7 @@ use eframe::egui::{self, pos2, vec2, Color32, ColorImage, Rect, TextureHandle, U
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -15,8 +16,9 @@ pub enum Key {
 }
 
 enum Pic {
-    Coming,
-    None,
+    /// How often it didn't work before.
+    Coming(u32),
+    None(u32, Instant),
     /// The texture belongs to one window; the picture outlives it.
     Here(Arc<ColorImage>, Option<TextureHandle>),
 }
@@ -72,15 +74,26 @@ impl Thumbs {
     pub fn paint(&mut self, ui: &Ui, rect: Rect, key: Key, url: Option<&str>, round: u8) -> bool {
         while let Ok((k, p)) = self.got.try_recv() {
             if let Some(slot) = self.all.get_mut(&k) {
-                *slot = p.map_or(Pic::None, |p| Pic::Here(Arc::new(p), None));
+                let failed = if let Pic::Coming(n) = slot { *n + 1 } else { 1 };
+                *slot = p.map_or(Pic::None(failed, Instant::now()), |p| Pic::Here(Arc::new(p), None));
             }
         }
         let Some(url) = url else { return false };
         let ask = &self.ask;
         let pic = self.all.entry(key.clone()).or_insert_with(|| {
-            let _ = ask.send((key, url.into()));
-            Pic::Coming
+            let _ = ask.send((key.clone(), url.into()));
+            Pic::Coming(0)
         });
+        // It may only have been a bad moment.
+        if let Pic::None(n @ 1..4, since) = pic {
+            let wait = Duration::from_secs(4 << *n);
+            if since.elapsed() >= wait {
+                let _ = ask.send((key, url.into()));
+                *pic = Pic::Coming(*n);
+            } else {
+                ui.ctx().request_repaint_after(wait - since.elapsed());
+            }
+        }
         let Pic::Here(image, texture) = pic else { return false };
         let t = texture.get_or_insert_with(|| ui.ctx().load_texture("thumb", image.clone(), egui::TextureOptions::LINEAR));
         // Cut to the frame's shape, from the middle.

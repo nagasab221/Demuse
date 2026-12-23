@@ -9,7 +9,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DEMUSE_NATIVE");
     let cache = || std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")).join("demuse-build");
     let base = std::env::var_os("DEMUSE_NATIVE").map(PathBuf::from).unwrap_or_else(cache);
-    let lt = base.join(format!("libtorrent-{VERSION}"));
+    let lt = base.join(format!("libtorrent-{VERSION}-split"));
     println!("cargo:rerun-if-changed={}", lt.join("done").display());
     let Ok(boost) = std::fs::read_to_string(lt.join("boost")) else {
         eprintln!("\nThe engine for torrents isn't built yet. Do that once, it takes a few minutes:\n\n    ./scripts/torrent-engine.sh\n");

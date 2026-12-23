@@ -20,7 +20,7 @@ pub mod tray;
 mod upkeep;
 mod vpicker;
 
-use crate::engine::store::Status;
+use crate::engine::store::{ProxyMode, Status};
 use crate::engine::{average, Engine, OpRow, RouteView, View};
 use crate::power::Power;
 use crate::ui::icons::{self, Icon};
@@ -371,7 +371,12 @@ impl App {
             for (tool, icon, name, about) in [
                 (Tool::Convert, Icon::Swap, "Convert", "Videos, sound and pictures".into()),
                 (Tool::Models, Icon::Cube, "Hugging Face models", "Find one and pick a version".into()),
-                (Tool::Proxies, Icon::Relay, "MEGA proxies", if good > 0 { format!("{good} working") } else { "None working right now".into() }),
+                (Tool::Proxies, Icon::Relay, "Proxies", match v.settings.smart() {
+                    _ if v.settings.own_proxy.on => "Manual".into(),
+                    ProxyMode::Off => "Off".into(),
+                    _ if good > 0 => format!("Smart, {good} working"),
+                    _ => "Smart".into(),
+                }),
                 (Tool::After, Icon::Power, "When everything has finished", after.into()),
             ] {
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
@@ -383,6 +388,12 @@ impl App {
                 if r.clicked() {
                     if tool == Tool::Convert {
                         self.convert(&[]);
+                    }
+                    if tool == Tool::Proxies {
+                        self.section = panels::PROXIES;
+                        self.go_to(Page::Settings);
+                        ui.close();
+                        continue;
                     }
                     self.tool = Some(tool);
                 }
@@ -402,7 +413,7 @@ impl App {
             self.snail(&mut slot, p, v);
             slot.add_space(7.0);
             let up: f64 = all.iter().map(|c| c.up).sum();
-            for (icon, n) in [(Icon::Receive, all.iter().map(|c| c.speed).sum()), (Icon::Send, up)] {
+            for (icon, n) in [(Icon::Receive, all.iter().filter(|c| c.running()).map(|c| c.speed).sum()), (Icon::Send, up)] {
                 let g = slot.painter().layout_no_wrap(fmt::speed(n), theme::sans(12.5), Color32::PLACEHOLDER);
                 // Wide enough not to push the rest about.
                 let (rect, _) = slot.allocate_exact_size(vec2(15.0 + g.size().x.max(66.0), 26.0), Sense::hover());
@@ -437,7 +448,11 @@ impl App {
                 right = rect.left() - 16.0;
             }
             // Only what's wrong; the rest is with the downloads.
-            if let (Some(false), text) = self.route_text(v) {
+            let wrong = match self.route_text(v) {
+                (Some(false), text) => Some(text),
+                _ => v.peers_wait.then(|| "Looking for proxies for torrents".into()),
+            };
+            if let Some(text) = wrong {
                 let g = ui.painter().layout_no_wrap(text, theme::sans(12.5), p.warn);
                 if right - g.size().x > left {
                     ui.painter().galley(pos2(right - g.size().x, bar.center().y - g.size().y / 2.0), g, p.warn);
@@ -534,7 +549,7 @@ impl App {
     /// The status bar's wording, and whether things are fine (`None`: idle).
     fn route_text(&self, v: &View) -> (Option<bool>, String) {
         use crate::engine::pool::State;
-        let good = v.proxies.iter().filter(|x| x.state == State::Good).count();
+        let good = v.proxies.iter().filter(|x| x.mega && x.state == State::Good).count();
         let resets = |r: Option<u64>| r.filter(|s| *s > 0).map(|s| format!(" · your MEGA limit resets in {}", fmt::time(s))).unwrap_or_default();
         match v.route {
             RouteView::Offline => (Some(false), "No internet connection, retrying".into()),
@@ -542,7 +557,7 @@ impl App {
             RouteView::Idle => (None, "Idle".into()),
             RouteView::Direct => (Some(true), "Your connection".into()),
             RouteView::Both => (Some(true), format!("Your connection and {good} {}", if good == 1 { "proxy" } else { "proxies" })),
-            RouteView::Limited { resets_in } => (Some(false), format!("MEGA limit reached, proxies are off{}", resets(resets_in))),
+            RouteView::Limited { resets_in } => (Some(false), format!("MEGA limit reached{}", resets(resets_in))),
             RouteView::Proxies { resets_in } if good > 0 => {
                 (Some(true), format!("{good} {}{}", if good == 1 { "proxy" } else { "proxies" }, resets(resets_in)))
             }
@@ -824,14 +839,15 @@ impl App {
         let size = match tool {
             Tool::Convert => vec2(620.0, 400.0),
             Tool::Models => vec2(620.0, 460.0),
-            Tool::Proxies => vec2(640.0, 460.0),
+            // It has a page in the settings.
+            Tool::Proxies => vec2(0.0, 0.0),
             Tool::After => vec2(360.0, if v.power == Some(Power::Command) { 218.0 } else { 170.0 }),
         };
         let mut done = false;
         let closed = self.dialog(ctx, p, "tool", size, |me, ui| match tool {
             Tool::Convert => me.converter(ui, p, v),
             Tool::Models => done = me.models(ui, p),
-            Tool::Proxies => me.proxies(ui, p, v),
+            Tool::Proxies => {}
             Tool::After => me.after(ui, p, v),
         });
         if closed || done || !self.asking() && !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

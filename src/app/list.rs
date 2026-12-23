@@ -574,12 +574,15 @@ pub(super) fn figure(ui: &Ui, at: egui::Pos2, text: String, color: Color32) -> f
 /// Text without what the fonts can't show, such as the latest emoji, which
 /// would only be boxes.
 pub(super) fn legible<'a>(ui: &Ui, text: &'a str, font: &egui::FontId) -> std::borrow::Cow<'a, str> {
-    if text.is_ascii() || ui.fonts_mut(|f| f.has_glyphs(font, text)) {
+    if text.is_ascii() {
         return text.into();
+    }
+    if ui.fonts_mut(|f| f.has_glyphs(font, text)) {
+        return theme::in_order(text);
     }
     let known: String = ui.fonts_mut(|f| text.chars().map(|c| if c.is_ascii() || f.has_glyph(font, c) { c } else { ' ' }).collect());
     let s = known.split_whitespace().collect::<Vec<_>>().join(" ");
-    if s.is_empty() { text.into() } else { s.into() }
+    if s.is_empty() { text.into() } else { theme::in_order(&s).into_owned().into() }
 }
 
 /// Writes text from `at` up to `end`; returns whether it had to be cut, and

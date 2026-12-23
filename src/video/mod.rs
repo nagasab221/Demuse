@@ -667,6 +667,9 @@ impl Videos {
             // ffmpeg fetches those, and says nothing meanwhile.
             if s.j.extra.part.is_some() {
                 s.j.done = b.min(s.j.size / 100 * 99);
+            } else if s.j.done == 0 {
+                // That was only the page, not the video.
+                s.speed = 0.0;
             }
         }
         g.samples.push_back((now, g.received));

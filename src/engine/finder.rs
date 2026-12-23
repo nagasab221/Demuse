@@ -152,13 +152,14 @@ fn test(aims: &[(Url, &Transfer)], turn: usize, a: ProxyAddr, p: Patience) -> (P
 
 impl Engine {
     /// One round: gather, shuffle, test, stopping early once there's plenty.
-    pub(super) fn find_round(&self, files: &[Arc<Transfer>]) {
+    pub(super) fn find_round(&self, goal: Goal, files: &[Arc<Transfer>]) {
         let found = AtomicUsize::new(0);
-        self.find(files, &found);
+        self.find(goal, files, &found);
         let mut g = self.lock();
-        g.finder.barren = if found.into_inner() > 0 { 0 } else { g.finder.barren + 1 };
-        g.finder.running = false;
-        g.finder.last = Some(Instant::now());
+        let f = &mut g.hunt(goal).finder;
+        f.barren = if found.into_inner() > 0 { 0 } else { f.barren + 1 };
+        f.running = false;
+        f.last = Some(Instant::now());
     }
 
     /// Times a connection to MEGA; `None` when it can't be reached.
@@ -168,10 +169,11 @@ impl Engine {
         net::Conn::open(&u, None, p).ok().map(|_| t.elapsed())
     }
 
-    fn find(&self, files: &[Arc<Transfer>], found: &AtomicUsize) {
+    fn find(&self, goal: Goal, files: &[Arc<Transfer>], found: &AtomicUsize) {
         // Several files, as one whose server has trouble would fail every proxy.
         let aims: Vec<(Url, &Transfer)> = files.iter().filter_map(|t| Some((t.url(&self.api).ok()?, &**t))).collect();
-        if aims.is_empty() {
+        let trackers = if goal == Goal::Peers { self.tracker_aims() } else { vec![] };
+        if aims.is_empty() && trackers.is_empty() {
             return;
         }
         let turn = AtomicUsize::new(0);
@@ -204,15 +206,21 @@ impl Engine {
         let total = {
             let mut g = self.lock();
             let now = Instant::now();
+            // Those that serve MEGA are up, which is more than most are.
+            let up: Vec<ProxyAddr> = if goal == Goal::Peers { g.mega.pool.iter().filter(|(_, p)| p.state != State::Down).map(|(a, _)| a.tunnel()).chain(g.mega.pool.known()).collect() } else { vec![] };
+            let g = g.hunt(goal);
             g.dead.retain(|_, until| *until > now);
             for (i, l) in lists {
                 queues[i] = l.into_iter().filter(|a| seen.insert(*a) && !g.dead.contains_key(a) && g.pool.worth_testing(a, now)).collect();
             }
             g.scores.begin(queues.len());
             veterans = g.pool.veterans(now).into_iter().filter(|a| !g.dead.contains_key(a)).collect::<Vec<_>>();
+            let known: HashSet<ProxyAddr> = veterans.iter().copied().collect();
+            let mut also = HashSet::new();
+            veterans.extend(up.into_iter().filter(|a| !known.contains(a) && also.insert(*a) && !g.dead.contains_key(a) && g.pool.worth_testing(a, now)));
             veterans.reverse(); // they're taken from the end
             for q in &mut queues {
-                q.retain(|a| !g.pool.is_veteran(a));
+                q.retain(|a| !g.pool.is_veteran(a) && !also.contains(a));
             }
             g.finder.total = veterans.len() + queues.iter().map(Vec::len).sum::<usize>();
             g.finder.total
@@ -238,6 +246,7 @@ impl Engine {
                     if pace.lock().unwrap().checked(took) {
                         let now = Instant::now();
                         let mut g = self.lock();
+                        let g = g.hunt(goal);
                         for (a, rest) in before {
                             let rest = if g.pool.is_veteran(&a) { VETERAN_FOR } else { rest };
                             g.dead.insert(a, now + rest);
@@ -249,21 +258,23 @@ impl Engine {
             for _ in 0..TESTERS.min(total) {
                 let one = || loop {
                     let Ok(a) = alive.lock().unwrap().recv() else { return };
-                    if quit.load(Ordering::Relaxed) || self.enough() {
+                    if quit.load(Ordering::Relaxed) || self.enough(goal) {
                         continue; // just empty the queue
                     }
                     let p = Patience { cancel: quit, connect: CONNECT, stall: ANSWER };
-                    let (a, r) = test(&aims, turn.fetch_add(1, Ordering::Relaxed), a, p);
+                    let n = turn.fetch_add(1, Ordering::Relaxed);
+                    let (a, r) = if goal == Goal::Peers { (a, peers::test(&trackers, n, a, p)) } else { test(&aims, n, a, p) };
                     let mut g = self.lock();
                     match r {
                         Ok(Probe::Open(_)) => {
+                            let g = g.hunt(goal);
                             g.pool.add_ready(a);
                             if let Some(i) = from.lock().unwrap().get(&a.tunnel()) {
                                 g.scores.worked(*i);
                             }
                             found.fetch_add(1, Ordering::Relaxed);
                         }
-                        Ok(Probe::Limited(left)) => g.pool.add_limited(a, left, Instant::now()),
+                        Ok(Probe::Limited(left)) => g.hunt(goal).pool.add_limited(a, left, Instant::now()),
                         Err(NetError::Forged) => g.distrust(&a),
                         Err(_) => {
                             drop(g);
@@ -275,23 +286,29 @@ impl Engine {
             }
             let next = || {
                 let mut g = self.lock();
+                let g = &mut *g;
+                let traps = &g.traps;
+                let h = match goal {
+                    Goal::Mega => &mut g.mega,
+                    Goal::Peers => &mut g.peers,
+                };
                 if let Some(a) = veterans.pop() {
                     return Some(a);
                 }
                 loop {
-                    let i = g.scores.choose(|i| !queues[i].is_empty())?;
+                    let i = h.scores.choose(|i| !queues[i].is_empty())?;
                     let a = queues[i].pop()?;
-                    if g.traps.contains(&a.addr.ip()) || g.pool.has_plenty_of(&a) {
-                        g.finder.tested += 1;
+                    if traps.contains(&a.addr.ip()) || h.pool.has_plenty_of(&a) {
+                        h.finder.tested += 1;
                         continue;
                     }
                     from.lock().unwrap().insert(a, i);
                     return Some(a);
                 }
             };
-            let more = || (!quit.load(Ordering::Relaxed) && !self.enough() && began.elapsed() < ROUND).then(|| pace.lock().unwrap().take(Instant::now()));
+            let more = || (!quit.load(Ordering::Relaxed) && !self.enough(goal) && began.elapsed() < ROUND).then(|| pace.lock().unwrap().take(Instant::now()));
             scan::scan(next, AT_ONCE, CONNECT, more, |a, up| {
-                self.lock().finder.tested += 1;
+                self.lock().hunt(goal).finder.tested += 1;
                 if up {
                     let _ = send.send(a);
                 } else {
@@ -303,11 +320,16 @@ impl Engine {
         });
     }
 
-    fn enough(&self) -> bool {
-        let g = self.lock();
-        let (good, ready) = (g.pool.count(State::Good), g.pool.count(State::Ready));
+    fn enough(&self, goal: Goal) -> bool {
+        let mut g = self.lock();
+        // MEGA stands still without them, torrents don't.
+        if goal == Goal::Peers && (!g.peers_wanted || g.mega.finder.waits) {
+            return true;
+        }
+        let pool = &g.hunt(goal).pool;
+        let (good, ready) = (pool.count(State::Good), pool.count(State::Ready));
         // Untried ones often disappoint, so count on them less.
-        g.settings.proxy_mode == ProxyMode::Off || g.offline || good * 2 + ready >= 40
+        g.settings.smart() == ProxyMode::Off || g.offline || good * 2 + ready >= 40
     }
 }
 

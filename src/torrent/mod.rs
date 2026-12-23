@@ -4,9 +4,10 @@
 
 pub mod meta;
 pub mod native;
+mod smart;
 pub mod stream;
 
-use crate::engine::store::{safe_name, Encrypt, OwnProxy, Settings, Share, Status, Store};
+use crate::engine::store::{safe_name, Encrypt, OwnProxy, ProxyMode, Settings, Share, Status, Store};
 use crate::engine::{average, disk_error, free_space, spawn, Engine, Stage};
 use meta::{prio_of, wants, Info, There};
 use native::{Dict, Session, Value};
@@ -288,6 +289,8 @@ pub struct Torrents {
     stop: AtomicBool,
     saving: Mutex<()>,
     server: stream::Server,
+    /// The way to peers by free proxies.
+    relay: Option<Arc<smart::Relay>>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -366,18 +369,36 @@ fn conf(s: &Settings) -> Dict {
         // Home routers give up when too many connections open at once.
         .with("connections_limit", s.torrent_conns).with("connection_speed", 12i64).with("torrent_connect_boost", 12i64)
         .with("announce_to_all_tiers", true).with("aio_threads", 4i64).with("hashing_threads", 2i64)
-        .with("upload_rate_limit", up)
+        .with("upload_rate_limit", up).with("enable_incoming_tcp", true).with("peer_connect_timeout", 15i64)
         .over(&way(&s.own_proxy))
 }
 
 /// The user's own proxy for torrents.
 fn way(p: &OwnProxy) -> Dict {
-    let Some(o) = p.own().filter(|_| p.torrents) else { return Dict::default().with("proxy_type", 0i64) };
+    let Some(o) = p.own().filter(|_| p.torrents) else {
+        return Dict::default().with("proxy_type", 0i64).with("proxy_username", "").with("proxy_password", "").with("proxy_peer_connections", true).with("proxy_tracker_connections", true);
+    };
     let (name, word) = o.login.clone().unwrap_or_default();
     Dict::default()
         .with("proxy_type", if o.socks { 2i64 } else { 4 } + o.login.is_some() as i64)
         .with("proxy_hostname", o.host.as_str()).with("proxy_port", o.port as i64).with("proxy_username", name.as_str()).with("proxy_password", word.as_str())
         .with("proxy_hostnames", true).with("proxy_peer_connections", true).with("proxy_tracker_connections", true)
+}
+
+/// The way to peers by free proxies. Everything else, such as finding them,
+/// stays with the user's own connection: it's little, and few free proxies
+/// could do it.
+fn led(r: &smart::Relay, alone: bool, some: bool) -> Dict {
+    let d = Dict::default()
+        .with("proxy_type", 3i64).with("proxy_hostname", "127.0.0.1").with("proxy_port", r.port as i64).with("proxy_username", smart::NAME).with("proxy_password", r.key.as_str())
+        .with("proxy_hostnames", false).with("proxy_peer_connections", false).with("proxy_tracker_connections", false)
+        .with("peer_connect_timeout", 45i64);
+    match alone {
+        true => d.with("enable_outgoing_utp", false).with("enable_incoming_utp", false).with("enable_incoming_tcp", false),
+        // uTP would go around the proxies, so it's only for when there are none.
+        false if some => d.with("enable_outgoing_utp", false),
+        false => d,
+    }
 }
 
 impl Torrents {
@@ -404,6 +425,7 @@ impl Torrents {
                 let _ = fs::remove_file(p);
             }
         }
+        let relay = smart::Relay::start(eng.clone(), fixed.on("near")).ok();
         let me = Arc::new(Torrents {
             inner: Mutex::new(Inner {
                 next_id: jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1,
@@ -431,6 +453,7 @@ impl Torrents {
             stop: AtomicBool::new(false),
             saving: Mutex::new(()),
             server: Default::default(),
+            relay,
         });
         let t = me.clone();
         spawn("torrents", move || t.manage());
@@ -969,6 +992,8 @@ impl Torrents {
             }
         }
         self.tune(g, &set);
+        let coming = g.looks.iter().any(|l| l.inside) || g.jobs.iter().any(|s| matches!(s.mode, Mode::Run | Mode::Look));
+        self.eng.want_peers(coming && self.smart(g) != ProxyMode::Off);
         // Without anything to do there's no need to be reachable.
         let needed = g.jobs.iter().any(Slot::inside) || g.looks.iter().any(|l| l.inside);
         if needed || g.session.is_none() {
@@ -986,14 +1011,25 @@ impl Torrents {
         if let Some(s) = &g.session {
             return Ok(s.clone());
         }
-        let c = self.conf(set);
+        let c = self.conf(g, set);
         let s = Session::open(&c, &self.store.read(DHT).unwrap_or_default()).map(Arc::new).ok_or("The torrent engine didn't start")?;
         (g.session, g.told, g.deaf, g.port) = (Some(s.clone()), c, None, set.torrent_port);
         Ok(s)
     }
 
-    fn conf(&self, set: &Settings) -> Dict {
-        conf(set).over(&self.fixed)
+    fn conf(&self, g: &Inner, set: &Settings) -> Dict {
+        let mode = self.smart(g);
+        match self.relay.as_ref().filter(|_| mode != ProxyMode::Off) {
+            Some(r) => conf(set).over(&led(r, mode == ProxyMode::Always, self.eng.peer_proxies() > 0)),
+            None => conf(set),
+        }.over(&self.fixed)
+    }
+
+    /// How free proxies are used right now. A private tracker may shut out
+    /// people who turn up under many addresses, so not for its torrents.
+    fn smart(&self, g: &Inner) -> ProxyMode {
+        let private = |s: &Slot| (s.inside() || s.j.status.0 == Status::Active) && s.info.as_ref().is_some_and(|i| i.private);
+        if g.jobs.iter().any(private) { ProxyMode::Off } else { self.eng.peer_mode() }
     }
 
     fn keep_network(&self, s: &Session) {
@@ -1005,9 +1041,14 @@ impl Torrents {
     /// Passes changed settings on.
     fn tune(&self, g: &mut Inner, set: &Settings) {
         let Some(s) = g.session.clone() else { return };
-        let c = self.conf(set);
+        let c = self.conf(g, set);
         let new = c.but(&g.told);
         if !new.is_empty() {
+            // From now on only by proxies, so the others have to go.
+            if g.told.on("enable_incoming_tcp") && !c.on("enable_incoming_tcp") {
+                let _ = s.ask("settings", Dict::default().with("set", Dict::default().with("connections_limit", 1i64)));
+                let _ = s.ask("settings", Dict::default().with("set", Dict::default().with("connections_limit", set.torrent_conns)));
+            }
             let _ = s.ask("settings", Dict::default().with("set", new));
             g.told = g.told.clone().over(&c);
         }
@@ -1518,6 +1559,9 @@ impl Torrents {
                 }
             }
             self.keep_network(s);
+        }
+        if let Some(r) = &self.relay {
+            r.shutdown();
         }
         while t.elapsed() < Duration::from_secs(5) && self.lock().jobs.iter().any(|s| s.work.is_some()) {
             std::thread::sleep(Duration::from_millis(20));

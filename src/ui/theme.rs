@@ -144,6 +144,75 @@ pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
+/// Fonts for Arabic, Hebrew, Japanese and others, as the system has them. They
+/// are large, so they're only mapped, and read once such a letter turns up.
+fn other_scripts() -> Vec<(&'static [u8], u32)> {
+    let want = ["Noto Sans Arabic,sans:lang=ar", "Noto Sans Hebrew,sans:lang=he", "Noto Sans CJK JP,sans:lang=ja", "Noto Sans CJK SC,sans:lang=zh-cn", "Noto Sans CJK KR,sans:lang=ko", "Noto Sans Devanagari,sans:lang=hi", "Noto Sans Thai,sans:lang=th", "Noto Sans Bengali,sans:lang=bn"];
+    let asked: Vec<_> = want.iter().map(|w| std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", w]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()).collect();
+    let mut seen: Vec<String> = vec![];
+    let mut out = vec![];
+    for c in asked.into_iter().flatten() {
+        let Ok(o) = c.wait_with_output() else { continue };
+        let s = String::from_utf8_lossy(&o.stdout).into_owned();
+        let Some((file, index)) = s.split_once('\n') else { continue };
+        if seen.contains(&s) {
+            continue;
+        }
+        let Ok(f) = std::fs::File::open(file) else { continue };
+        // Installed fonts are replaced when they're updated, not written to.
+        let Ok(map) = (unsafe { memmap2::Mmap::map(&f) }) else { continue };
+        let known = matches!(map.get(..4), Some([0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf"));
+        // The upper half says which variant of a variable font it is.
+        let index = index.trim().parse::<u32>().unwrap_or(0) & 0xffff;
+        if known && (index == 0 || map.starts_with(b"ttcf")) {
+            out.push((&*Box::leak(Box::new(map)) as &'static [u8], index));
+            seen.push(s);
+        }
+    }
+    out
+}
+
+/// The words in the order they're seen in, for scripts that go from right to
+/// left: egui puts all of them from left to right.
+pub fn in_order(text: &str) -> std::borrow::Cow<'_, str> {
+    if !unicode_bidi::BidiInfo::new(text, None).has_rtl() {
+        return text.into();
+    }
+    let info = unicode_bidi::BidiInfo::new(text, None);
+    let mut out = String::with_capacity(text.len());
+    for para in &info.paragraphs {
+        let (levels, runs) = info.visual_runs(para, para.range.clone());
+        for r in runs {
+            let part = &text[r.clone()];
+            if levels[r.start].is_ltr() {
+                out.push_str(part);
+                continue;
+            }
+            // Letters stay as they are: those are turned around with their shapes.
+            let mut words: Vec<&str> = vec![];
+            let mut from = 0;
+            let mut was = None;
+            for (i, c) in part.char_indices() {
+                // Marks belong to the letter before them.
+                let word = c.is_alphabetic() || !c.is_ascii() && !c.is_whitespace() && !c.is_ascii_punctuation() && !"«»،؛؟".contains(c);
+                if was.is_some_and(|w| w != word || !word) {
+                    words.push(&part[from..i]);
+                    from = i;
+                }
+                was = Some(word);
+            }
+            words.push(&part[from..]);
+            for w in words.iter().rev() {
+                out.push_str(match *w {
+                    "(" => ")", ")" => "(", "[" => "]", "]" => "[", "{" => "}", "}" => "{", "<" => ">", ">" => "<", "«" => "»", "»" => "«",
+                    w => w,
+                });
+            }
+        }
+    }
+    out.into()
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let files: [(&str, &'static [u8]); 5] = [
@@ -157,7 +226,13 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert(name.into(), FontData::from_static(bytes).into());
     }
     // Noto and egui's own fonts fill in what Plex lacks, for odd file names.
-    let rest = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut rest = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    // The system's own, for the scripts that none of these know.
+    for (i, (bytes, index)) in other_scripts().into_iter().enumerate() {
+        let name = format!("system-{i}");
+        fonts.font_data.insert(name.clone(), FontData { index, ..FontData::from_static(bytes) }.into());
+        rest.push(name);
+    }
     for (family, first) in [
         (FontFamily::Proportional, "plex"),
         (FontFamily::Name("medium".into()), "plex-medium"),

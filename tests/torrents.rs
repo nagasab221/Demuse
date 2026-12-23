@@ -1,6 +1,6 @@
 //! Torrents between two Demuses on this computer, without any network.
 
-use demuse::engine::store::{Share, Settings, Status, Store};
+use demuse::engine::store::{ProxyMode, Share, Settings, Status, Store};
 use demuse::engine::Engine;
 use demuse::mega::api::Api;
 use demuse::torrent::meta::Info;
@@ -51,7 +51,7 @@ impl Demuse {
     fn open(dir: PathBuf) -> Demuse {
         let store = Store::open(dir.join("data")).unwrap();
         if store.read("settings.json").is_none() {
-            let s = Settings { dest: dir.join("m"), torrent_dest: dir.join("down"), torrent_public: false, ..Default::default() };
+            let s = Settings { dest: dir.join("m"), torrent_dest: dir.join("down"), torrent_public: false, proxy_torrents: false, ..Default::default() };
             store.write("settings.json", &serde_json::to_vec(&s).unwrap()).unwrap();
         }
         let eng = Engine::start(store, Api::default()).unwrap();
@@ -401,4 +401,97 @@ fn real_without_trackers() {
     }
     t.shutdown(); eng.shutdown();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A little of everything that the smart proxies need: a list of proxies, a
+/// tracker to test them with, and the proxies, which note where they lead.
+fn world(good: bool) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    let led: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let line = |s: &mut TcpStream| {
+        let (mut h, mut b) = (vec![], [0]);
+        while !h.ends_with(b"\r\n\r\n") && s.read(&mut b).is_ok_and(|n| n == 1) { h.push(b[0]) }
+        String::from_utf8_lossy(&h).into_owned()
+    };
+    let mut list = String::new();
+    for n in 0..3 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        list += &format!("127.0.0.1:{}\n", l.local_addr().unwrap().port());
+        let led = led.clone();
+        std::thread::spawn(move || for mut s in l.incoming().flatten() {
+            let led = led.clone();
+            std::thread::spawn(move || {
+                let head = line(&mut s);
+                let Some(to) = head.strip_prefix("CONNECT ").and_then(|h| h.split(' ').next()) else { return };
+                // One of them only leads to places it likes.
+                let up = if n == 0 || !good { None } else { TcpStream::connect(to).ok() };
+                let Some(mut up) = up else { let _ = s.write_all(b"HTTP/1.1 403 No\r\n\r\n"); return };
+                led.lock().unwrap().push(to.into());
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                let (mut a, mut b) = (s.try_clone().unwrap(), up.try_clone().unwrap());
+                std::thread::spawn(move || { let _ = std::io::copy(&mut a, &mut b); let _ = b.shutdown(std::net::Shutdown::Both); });
+                let _ = std::io::copy(&mut up, &mut s);
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            });
+        });
+    }
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || for mut s in l.incoming().flatten() {
+        let h = line(&mut s);
+        let b = if h.starts_with("GET /list") { list.clone() } else { "d14:failure reason4:whate".into() };
+        let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{b}", b.len()).as_bytes());
+    });
+    (base, led)
+}
+
+impl Demuse {
+    /// With smart proxies for torrents.
+    fn smart(name: &str, base: &str, mode: ProxyMode) -> Demuse {
+        let dir = std::env::temp_dir().join(format!("demuse-t-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(dir.join("data")).unwrap();
+        let s = Settings { dest: dir.join("m"), torrent_dest: dir.join("down"), torrent_public: false, proxy_mode: mode, ..Default::default() };
+        store.write("settings.json", &serde_json::to_vec(&s).unwrap()).unwrap();
+        let eng = Engine::start_with(store, Api::at(base), vec![format!("{base}/list")], |_: &mut Settings| {}).unwrap();
+        eng.set_aims(vec![format!("{base}/announce")]);
+        let port = fastrand::u16(12_000..32_000);
+        let fixed = Dict::default().with("listen_interfaces", format!("127.0.0.1:{port}").as_str()).with("enable_dht", false).with("enable_lsd", false).with("enable_upnp", false).with("enable_natpmp", false)
+            .with("allow_multiple_connections_per_ip", true).with("min_reconnect_time", 1i64).with("near", true);
+        let t = Torrents::start_with(Store::open(dir.join("data/torrents")).unwrap(), eng.clone(), fixed).unwrap();
+        Demuse { dir, eng, t, port }
+    }
+}
+
+#[test]
+fn free_proxies_lead_to_peers() {
+    let a = data(9_000_000, 77);
+    let tor = make("Set", &[("p.bin", &a)], &[]);
+    let s = Demuse::new("seed-p");
+    s.put("Set/p.bin", &a);
+    s.share(&tor);
+    let peer = format!("127.0.0.1:{}", s.port);
+
+    // Only by proxies: nothing goes to the peer directly.
+    let (base, led) = world(true);
+    let d = Demuse::smart("get-p", &base, ProxyMode::Always);
+    let id = d.t.add(d.new_one(&tor, Some(&s))).unwrap();
+    d.done(id);
+    assert!(d.has("Set/p.bin", &a) && led.lock().unwrap().contains(&peer));
+    let v = d.eng.view();
+    assert!(v.proxies.iter().any(|p| p.torrents && !p.mega && p.bytes >= 9_000_000), "all of it came by proxies: {:?}", v.proxies);
+    gone(&d.close());
+
+    // Without a single good one, nothing comes; with the own connection allowed, all of it.
+    let (base, led) = world(false);
+    let d = Demuse::smart("get-q", &base, ProxyMode::Always);
+    let id = d.t.add(d.new_one(&tor, Some(&s))).unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(d.row(id).j.done == 0 && d.eng.view().peers_wait && led.lock().unwrap().is_empty());
+    d.eng.set(|s| s.proxy_mode = ProxyMode::Auto);
+    d.done(id);
+    assert!(d.has("Set/p.bin", &a));
+    gone(&d.close());
+    gone(&s.close());
 }

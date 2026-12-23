@@ -207,7 +207,7 @@ pub fn judge(err: &str) -> Trouble {
         return Trouble::Passing("The site refused the download".into());
     }
     if has(&["timed out", "temporary failure", "getaddrinfo", "name or service", "name resolution", "connection", "unreachable", "tunnel", "incompleteread", "bytes read", "http error 5", "eof occurred", "unable to connect", "transporterror", "remote end closed", "bad gateway"]) {
-        return Trouble::Passing("Can't reach the site".into());
+        return Trouble::Passing(if crate::net::online() { "Can't reach the site" } else { crate::net::offline() }.into());
     }
     Trouble::Final(short(line))
 }

@@ -148,7 +148,7 @@ pub fn demo_files() -> crate::web::View {
 
 pub fn demo_unpacking() -> std::collections::HashMap<(crate::unpack::List, u64), crate::unpack::State> {
     use crate::unpack::{List::Files, Progress, State};
-    [((Files, 11), State::Running(Progress { done: 1200 << 20, size: 3400 << 20, speed: 21e6, at: (1, 1), files: (56, 1140), left: Some(131), still: false })), ((Files, 12), State::Password), ((Files, 13), State::Failed("Not enough space to extract: needs 9.10 GB and 3.00 GB to spare, 8.42 GB free".into()))].into()
+    [((Files, 11), State::Running(Progress { done: 1200 << 20, size: 3400 << 20, speed: 21e6, at: (1, 1), files: (56, 1140), left: Some(131), still: false })), ((Files, 12), State::Password(false)), ((Files, 13), State::Failed("Not enough space to extract: needs 9.10 GB and 3.00 GB to spare, 8.42 GB free".into()))].into()
 }
 
 pub fn demo_torrents() -> crate::torrent::View {
@@ -224,6 +224,7 @@ pub fn demo(mut v: View) -> View {
             addr: ProxyAddr::parse(&format!("{}8.8.{i}.4:{}", if i % 5 == 1 { "socks5://" } else { "" }, 1080 + i as u16), Scheme::Http).unwrap(),
             state: s, conns: if s == State::Good { (12 - i) as usize } else { (i == 13) as usize },
             speed: if s == State::Good { 240_000.0 / (i + 1) as f64 } else { 0.0 }, bytes: if s == State::Good { (90 - i as u64 * 7) * MB } else { 0 },
+            mega: i % 3 != 1, torrents: i % 3 > 0,
             wait: (s == State::Limited).then_some(3000 + i as u64 * 400),
         }
     }).collect();

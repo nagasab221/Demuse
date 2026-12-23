@@ -249,7 +249,7 @@ fn the_list_follows_and_does_it_by_itself() {
     assert_eq!(row(&f, 1).j.target, Some(down.join("Stuff")));
     assert!(row(&f, 1).j.status == Status::Done && !down.join("one.zip").exists());
     u.add(List::Files, 2, None);
-    wait("no password asked for", &|| u.view().get(&(List::Files, 2)) == Some(&State::Password));
+    wait("no password asked for", &|| u.view().get(&(List::Files, 2)) == Some(&State::Password(false)));
     assert!(down.join("two.7z").exists());
     u.add(List::Files, 2, Some("key"));
     wait("two isn't extracted", &|| row(&f, 2).j.extracted);

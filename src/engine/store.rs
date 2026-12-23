@@ -30,7 +30,12 @@ pub struct Settings {
     pub max_files: usize,
     pub conns_per_file: usize,
     pub proxy_conns: usize,
+    /// How free proxies are used, unless there's one of the user's own.
     pub proxy_mode: ProxyMode,
+    /// Whether torrents use them as well.
+    pub proxy_torrents: bool,
+    /// The choice that's come back to after turning them off.
+    pub proxy_alone: bool,
     pub completed_folder: bool,
     /// Bytes per second, 0 for none.
     pub limit: u64,
@@ -101,9 +106,9 @@ pub struct Settings {
     pub torrent_utp: bool,
     pub encrypt: Encrypt,
     pub torrent_conns: usize,
-    /// Trackers that every public torrent gets as well.
     /// Asks the well-known public trackers as well.
     pub torrent_public: bool,
+    /// Trackers that every public torrent gets on top.
     pub torrent_trackers: String,
     /// Torrent files that turn up in this folder are opened, or added without
     /// asking.
@@ -115,7 +120,7 @@ pub struct Settings {
     pub torrent_asked: bool,
     /// Finished archives are extracted, and deleted once that worked.
     pub extract: bool,
-    /// The user's own proxy, for everything but MEGA.
+    /// The user's own proxy, for everything.
     pub own_proxy: OwnProxy,
     /// What runs once everything has finished, if that was chosen.
     pub after_command: String,
@@ -155,6 +160,13 @@ impl Formats {
     }
 }
 
+impl Settings {
+    /// How free proxies are used. With a proxy of the user's own, not at all.
+    pub fn smart(&self) -> ProxyMode {
+        if self.own_proxy.on { ProxyMode::Off } else { self.proxy_mode }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OwnProxy {
@@ -174,11 +186,12 @@ impl Default for OwnProxy {
 }
 
 impl OwnProxy {
-    /// One without a proper address leads nowhere, rather than around it.
+    /// One with a wrong address leads nowhere, rather than around it. Without
+    /// any, it isn't set up yet.
     pub fn own(&self) -> Option<Own> {
         let (host, port) = Own::read(&self.at).unwrap_or_default();
         let login = (!self.name.is_empty()).then(|| (self.name.clone(), self.password.clone()));
-        self.on.then_some(Own { socks: self.socks, host, port, login })
+        (self.on && !self.at.trim().is_empty()).then_some(Own { socks: self.socks, host, port, login })
     }
 }
 
@@ -209,6 +222,8 @@ impl Default for Settings {
             conns_per_file: 6,
             proxy_conns: 48,
             proxy_mode: ProxyMode::Auto,
+            proxy_torrents: true,
+            proxy_alone: false,
             completed_folder: true,
             limit: 0,
             custom_limit: 750 * 1024,
@@ -416,6 +431,21 @@ impl Store {
         fs::read(self.dir.join(name)).ok()
     }
 
+    /// The settings. What can't be read of them goes back to its default, and
+    /// the rest stays.
+    pub fn settings(&self) -> Settings {
+        let Some(data) = self.read("settings.json") else { return Settings::default() };
+        if let Ok(s) = serde_json::from_slice(&data) {
+            return s;
+        }
+        let _ = fs::copy(self.dir.join("settings.json"), self.dir.join("settings.json.broken"));
+        let Ok(serde_json::Value::Object(saved)) = serde_json::from_slice(&data) else { return Settings::default() };
+        let good = saved.into_iter().filter(|(k, v)| {
+            serde_json::from_value::<Settings>(serde_json::Value::Object([(k.clone(), v.clone())].into_iter().collect())).is_ok()
+        }).collect();
+        serde_json::from_value(serde_json::Value::Object(good)).unwrap_or_default()
+    }
+
     /// Parses a saved file; one that can't be read is set aside, not lost.
     pub fn load<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
         let data = self.read(name)?;
@@ -479,6 +509,19 @@ pub fn safe_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_bad_setting_doesnt_cost_the_others() {
+        let dir = std::env::temp_dir().join(format!("demuse-set-{}", std::process::id()));
+        let s = Store::open(dir.clone()).unwrap();
+        // The second one is there twice, which is fine by JSON but not by us.
+        s.write("settings.json", br#"{"zoom":1.5,"skin":"cherry","skin":"plum","own_proxy":{"on":true,"at":"a:1"},"max_files":3}"#).unwrap();
+        let got = s.settings();
+        assert!(got.zoom == 100 && got.skin == "plum" && got.own_proxy.on && got.own_proxy.at == "a:1" && got.max_files == 3);
+        s.write("settings.json", b"{\"skin\":").unwrap();
+        assert_eq!(s.settings().skin, Settings::default().skin);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn old_lists_get_a_download_for_each_link() {

@@ -2,8 +2,7 @@
 
 use super::*;
 use crate::engine::pool::State;
-use crate::engine::store::ProxyMode;
-use crate::engine::store::OwnProxy;
+use crate::engine::store::{OwnProxy, ProxyMode};
 use crate::install;
 use crate::net;
 
@@ -16,6 +15,9 @@ pub(super) enum Tried {
     Well(u64),
     Badly(String),
 }
+
+/// The settings' section about them.
+pub(super) const PROXIES: usize = 5;
 
 impl App {
     pub(super) fn questions(&mut self, ctx: &egui::Context, p: &Palette, v: &View, lists: &[cards::Cards; 4]) {
@@ -46,7 +48,7 @@ impl App {
                 ui.set_width(330.0);
                 ui.heading(gone.question);
                 ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(&gone.name).color(p.sub)).truncate());
+                ui.add(egui::Label::new(RichText::new(theme::in_order(&gone.name)).color(p.sub)).truncate());
                 let trash = !gone.trash.is_empty();
                 let lost = format!("{} of unfinished files will be deleted.", fmt::size(gone.lost));
                 let kept = if gone.kept == 1 { "The finished file stays in its folder.".into() } else { format!("The {} finished files stay in their folder.", gone.kept) };
@@ -97,84 +99,6 @@ impl App {
                 self.eng.dismiss_notice();
             }
         }
-    }
-
-    pub(super) fn proxies(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
-        let note = if v.finder.running { format!("checked {} of {}", v.finder.tested, v.finder.total) } else { String::new() };
-        header(ui, p, "Proxies for MEGA", &note);
-        self.proxy_choice(ui, v);
-        ui.add_space(9.0);
-        ui.label(RichText::new(match v.settings.proxy_mode {
-            ProxyMode::Auto => "Your own connection and proxies together. At MEGA's limit, the proxies carry on alone. Other downloads never use them",
-            ProxyMode::Always => "MEGA never downloads over your own connection. Everything else always does",
-            ProxyMode::Off => "Waits for MEGA's limit to reset instead of using proxies",
-        }).small().color(p.sub));
-
-        let count = |s: State| v.proxies.iter().filter(|x| x.state == s).count();
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
-        for (i, (n, label)) in [(count(State::Good), "Working"), (count(State::Ready), "To try"), (count(State::Limited), "At their own limit")].into_iter().enumerate() {
-            let x = rect.left() + i as f32 * (rect.width() / 3.0).min(190.0);
-            w::on_baseline(ui.painter(), pos2(x - 1.0, rect.top() + 34.0), &n.to_string(), theme::semibold(25.0), if n > 0 { p.ink } else { p.faint });
-            w::on_baseline(ui.painter(), pos2(x, rect.top() + 52.0), label, theme::sans(12.5), p.sub);
-        }
-        let can = !v.finder.running && !matches!(v.route, RouteView::Idle | RouteView::Offline);
-        let at = Rect::from_min_max(pos2(rect.right() - 110.0, rect.top() + 14.0), pos2(rect.right(), rect.top() + 40.0));
-        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(Layout::right_to_left(Align::Center)));
-        let r = w::button(&mut slot, if v.finder.running { "Looking…" } else { "Find more" }, Kind::Soft, can);
-        if r.clicked() {
-            self.eng.find_proxies();
-        }
-        if !can && !v.finder.running {
-            r.on_hover_text("Proxies are tested with a real file, so this needs a running download");
-        }
-
-        w::hairline(ui);
-        let rows: Vec<_> = v.proxies.iter().filter(|x| x.state != State::Down).collect();
-        if rows.is_empty() {
-            let c = ui.available_rect_before_wrap().center();
-            ui.painter().text(c - vec2(0.0, 12.0), Align2::CENTER_CENTER, "No proxies yet", theme::medium(14.0), p.ink);
-            ui.painter().text(c + vec2(0.0, 10.0), Align2::CENTER_CENTER, "Demuse finds and tests them by itself when they're needed", theme::sans(12.5), p.sub);
-            return;
-        }
-        egui::ScrollArea::vertical().id_salt("proxies").auto_shrink(false).show_rows(ui, 24.0, rows.len(), |ui, range| {
-            for x in &rows[range] {
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-                let r = ui.interact(rect, egui::Id::new(("proxy", x.addr)), Sense::click());
-                egui::Popup::context_menu(&r).frame(w::menu_frame(p)).show(|ui| {
-                    ui.set_width(150.0);
-                    if w::menu_item(ui, "Copy address", Mark::None) {
-                        ui.ctx().copy_text(x.addr.to_string());
-                    }
-                });
-                let y = rect.center().y;
-                let put = |x: f32, a: Align2, s: String, c: Color32| {
-                    ui.painter().text(pos2(x, y), a, s, theme::mono(11.0), c);
-                };
-                let dot = match x.state {
-                    State::Good => p.ok,
-                    State::Limited => p.warn,
-                    _ => p.track,
-                };
-                ui.painter().circle_filled(pos2(rect.left() + 3.5, y), 3.0, dot);
-                put(rect.left() + 15.0, Align2::LEFT_CENTER, x.addr.to_string(), if x.state == State::Good { p.ink } else { p.sub });
-                let word = match x.state {
-                    State::Good if x.conns == 1 => "1 connection".into(),
-                    State::Good if x.conns > 0 => format!("{} connections", x.conns),
-                    State::Good => "ready".into(),
-                    State::Ready if x.conns > 0 => "trying".into(),
-                    State::Ready => "to try".into(),
-                    State::Limited => x.wait.map(|s| format!("resets in {}", fmt::time(s))).unwrap_or("at its limit".into()),
-                    State::Down => String::new(),
-                };
-                put(rect.left() + rect.width() * 0.45, Align2::LEFT_CENTER, word, p.sub);
-                if x.speed > 512.0 {
-                    put(rect.right() - 86.0, Align2::RIGHT_CENTER, fmt::speed(x.speed), p.ink);
-                }
-                if x.bytes > 0 {
-                    put(rect.right() - 6.0, Align2::RIGHT_CENTER, fmt::size(x.bytes), p.sub);
-                }
-            }
-        });
     }
 
     /// What to do once everything has finished.
@@ -231,10 +155,10 @@ impl App {
     }
 
     pub(super) fn settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
-        if self.section != 1 {
+        if self.section != PROXIES {
             self.keep_proxy();
         }
-        const SECTIONS: [&str; 6] = ["General", "Downloads", "Torrents", "Videos", "MEGA", "Appearance"];
+        const SECTIONS: [&str; 7] = ["General", "Downloads", "Torrents", "Videos", "MEGA", "Proxies", "Appearance"];
         egui::Panel::left("sections").exact_size(150.0).resizable(false).frame(egui::Frame::NONE.fill(p.bar)).show_separator_line(false).show(ui, |ui| {
             let bar = ui.max_rect();
             ui.painter().vline(bar.right() - 0.5, bar.y_range(), Stroke::new(1.0, p.line));
@@ -265,6 +189,7 @@ impl App {
                     2 => self.torrent_settings(ui, p, v),
                     3 => self.video_settings(ui, p, v),
                     4 => self.mega_settings(ui, p, v),
+                    PROXIES => self.proxy_settings(ui, p, v),
                     _ => self.look_settings(ui, p, v),
                 }
                 ui.add_space(20.0);
@@ -293,55 +218,178 @@ impl App {
             }
         });
         setting(ui, p, "When everything has finished", "Once, then it switches itself off", |ui| self.after_choice(ui, v, 140.0));
-        self.proxy_settings(ui, p, v);
+    }
+
+    /// Everything about proxies, in one place.
+    fn proxy_settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let s = &v.settings;
+        let at = match (s.own_proxy.on, s.proxy_mode) {
+            (true, _) => 2,
+            (_, ProxyMode::Off) => 0,
+            _ => 1,
+        };
+        group(ui, p, "Proxies");
+        ui.add_space(4.0);
+        if let Some(i) = w::segmented(ui, "proxies", &["Off", "Smart", "Manual"], at, 0.0) {
+            self.keep_proxy();
+            self.eng.set(|s| {
+                s.own_proxy.on = i == 2;
+                match i {
+                    0 => s.proxy_mode = ProxyMode::Off,
+                    1 => s.proxy_mode = if s.proxy_alone { ProxyMode::Always } else { ProxyMode::Auto },
+                    _ => {}
+                }
+            });
+        }
+        ui.add_space(9.0);
+        ui.add(egui::Label::new(RichText::new(match at {
+            0 => "Everything uses your own connection. At MEGA's limit, its downloads wait until that resets.",
+            1 => "Demuse finds free proxies and tests them by itself. Smart only works for MEGA and torrents. Files and videos always use your own connection.",
+            _ => "One proxy of your own, for everything that Demuse downloads.",
+        }).font(theme::sans(12.5)).color(p.sub)).wrap());
+        ui.add_space(6.0);
+        match at {
+            1 => self.smart_proxies(ui, p, v),
+            2 => self.manual_proxy(ui, p, v),
+            _ => {}
+        }
+    }
+
+    fn smart_proxies(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let s = &v.settings;
+        let alone = s.proxy_mode == ProxyMode::Always;
+        setting(ui, p, "Use them", if alone { "MEGA and torrents never download over your own connection" } else { "Fastest. At MEGA's limit, the proxies carry on alone" }, |ui| {
+            if let Some(i) = w::segmented(ui, "proxy-mode", &["With my connection", "Alone"], alone as usize, 0.0) {
+                self.eng.set(|s| (s.proxy_mode, s.proxy_alone) = (if i == 1 { ProxyMode::Always } else { ProxyMode::Auto }, i == 1));
+            }
+        });
+        setting(ui, p, "For torrents too", "Helps if your provider slows them down, but doesn't hide you. Never for private torrents", |ui| {
+            if w::switch(ui, s.proxy_torrents).clicked() {
+                self.eng.set(|s| s.proxy_torrents = !s.proxy_torrents);
+            }
+        });
+        setting(ui, p, "Connections", "In total, over all proxies", |ui| {
+            if let Some(n) = stepper(ui, p, s.proxy_conns, 8, 128, 8) {
+                self.eng.set(|s| s.proxy_conns = n);
+            }
+        });
+
+        let count = |s: State| v.proxies.iter().filter(|x| x.state == s).count();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+        for (i, (n, label)) in [(count(State::Good), "Working"), (count(State::Ready), "To try"), (count(State::Limited), "At MEGA's limit")].into_iter().enumerate() {
+            let x = rect.left() + i as f32 * (rect.width() / 4.5).min(130.0);
+            w::on_baseline(ui.painter(), pos2(x - 1.0, rect.top() + 38.0), &n.to_string(), theme::semibold(25.0), if n > 0 { p.ink } else { p.faint });
+            w::on_baseline(ui.painter(), pos2(x, rect.top() + 56.0), label, theme::sans(12.5), p.sub);
+        }
+        let can = !v.finder.running && v.can_find;
+        let at = Rect::from_min_max(pos2(rect.right() - 220.0, rect.top() + 18.0), pos2(rect.right(), rect.top() + 44.0));
+        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(Layout::right_to_left(Align::Center)));
+        slot.spacing_mut().item_spacing.x = 10.0;
+        let r = w::button(&mut slot, "Find more", Kind::Soft, can);
+        if r.clicked() {
+            self.eng.find_proxies();
+        }
+        if v.finder.running {
+            slot.label(RichText::new(if v.finder.total > 0 { format!("Checked {} of {}", list::thousands(v.finder.tested), list::thousands(v.finder.total)) } else { "Looking".into() }).font(theme::sans(12.5)).color(p.sub));
+        } else if !can {
+            r.on_hover_text("Proxies are tested with what's downloading, so MEGA or a torrent has to be on its way");
+        }
+        w::hairline(ui);
+        let rows: Vec<_> = v.proxies.iter().filter(|x| x.state != State::Down).collect();
+        if rows.is_empty() {
+            ui.add_space(12.0);
+            ui.label(RichText::new("No proxies yet. Demuse looks for them when they're needed.").font(theme::sans(12.5)).color(p.sub));
+            return;
+        }
+        for x in rows {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let r = ui.interact(rect, egui::Id::new(("proxy", x.addr)), Sense::click());
+            egui::Popup::context_menu(&r).frame(w::menu_frame(p)).show(|ui| {
+                ui.set_width(150.0);
+                if w::menu_item(ui, "Copy address", Mark::None) {
+                    ui.ctx().copy_text(x.addr.to_string());
+                }
+            });
+            let y = rect.center().y;
+            let put = |x: f32, a: Align2, s: &str, c: Color32| ui.painter().text(pos2(x, y), a, s, theme::sans(12.5), c);
+            let dot = match x.state {
+                State::Good => p.ok,
+                State::Limited => p.warn,
+                _ => p.track,
+            };
+            ui.painter().circle_filled(pos2(rect.left() + 3.5, y), 3.0, dot);
+            put(rect.left() + 15.0, Align2::LEFT_CENTER, &x.addr.to_string(), if x.state == State::Good { p.ink } else { p.sub });
+            let word = match x.state {
+                State::Good if x.conns == 1 => "1 connection".into(),
+                State::Good if x.conns > 0 => format!("{} connections", x.conns),
+                State::Good => "Ready".into(),
+                State::Ready if x.conns > 0 => "Trying".into(),
+                State::Ready => "To try".into(),
+                State::Limited => x.wait.map(|s| format!("Resets in {}", fmt::time(s))).unwrap_or("At its limit".into()),
+                State::Down => String::new(),
+            };
+            let on = |part: f32| rect.left() + rect.width() * part;
+            put(on(0.39), Align2::LEFT_CENTER, &word, p.sub);
+            put(on(0.6), Align2::LEFT_CENTER, match (x.mega, x.torrents) {
+                (true, true) => "MEGA, torrents",
+                (false, true) => "Torrents",
+                _ => "MEGA",
+            }, p.sub);
+            if x.speed > 512.0 {
+                put(rect.right() - 84.0, Align2::RIGHT_CENTER, &fmt::speed(x.speed), p.ink);
+            }
+            if x.bytes > 0 {
+                put(rect.right() - 6.0, Align2::RIGHT_CENTER, &fmt::size(x.bytes), p.sub);
+            }
+        }
     }
 
     /// The user's own proxy. What's typed counts once it's complete.
-    fn proxy_settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+    fn manual_proxy(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
         let mut o = self.own_proxy.clone().unwrap_or_else(|| v.settings.own_proxy.clone());
         let old = o.clone();
         let mut done = false;
-        group(ui, p, "Your own proxy");
-        setting(ui, p, "Use a proxy", "For files, videos and torrents. MEGA has proxies of its own", |ui| {
-            let at = if !o.on { 0 } else if o.socks { 2 } else { 1 };
-            if let Some(i) = w::segmented(ui, "own-proxy", &["Off", "HTTP", "SOCKS5"], at, 0.0) {
-                (o.on, done) = (i > 0, true);
-                if i > 0 {
-                    o.socks = i == 2;
-                }
+        let good = net::Own::read(&o.at).is_some();
+        setting(ui, p, "Kind", "", |ui| {
+            if let Some(i) = w::segmented(ui, "own-proxy", &["HTTP", "SOCKS5"], o.socks as usize, 0.0) {
+                (o.socks, done) = (i == 1, true);
             }
         });
-        if o.on {
-            let good = net::Own::read(&o.at).is_some();
-            setting(ui, p, "Address", if good { "" } else { "Nothing gets through until there's one" }, |ui| {
-                done |= w::field(ui, "proxy-at", &mut o.at, "proxy.example.com:1080", 248.0).lost_focus();
-            });
-            setting(ui, p, "Name and password", "If it asks for them", |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                done |= w::secret(ui, "proxy-password", &mut o.password, "Password", 120.0).lost_focus();
-                done |= w::field(ui, "proxy-name", &mut o.name, "Name", 120.0).lost_focus();
-            });
-            setting(ui, p, "Torrents as well", if o.socks { "" } else { "Few HTTP proxies let them through" }, |ui| {
-                if w::switch(ui, o.torrents).clicked() {
-                    (o.torrents, done) = (!o.torrents, true);
-                }
-            });
-            let tried = self.proxy_test.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let (says, color) = match &tried {
-                Tried::No => (String::new(), p.sub),
-                Tried::Now => ("Trying…".into(), p.sub),
-                Tried::Well(ms) => (format!("It works, and answers in {ms} ms"), p.ok),
-                Tried::Badly(e) => (e.clone(), p.danger),
-            };
-            setting(ui, p, "Test it", "", |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if w::button(ui, "Test", Kind::Soft, good && tried != Tried::Now).clicked() {
-                    done = true;
-                    self.try_proxy(ui.ctx(), &o);
-                }
-                ui.label(RichText::new(says).font(theme::sans(12.5)).color(color));
-            });
-        }
+        setting(ui, p, "Address", match () {
+            _ if o.at.trim().is_empty() => "Until there's one, your own connection is used",
+            _ if good => "",
+            _ => "Has to look like proxy.example.com:1080",
+        }, |ui| {
+            done |= w::field(ui, "proxy-at", &mut o.at, "proxy.example.com:1080", 248.0).lost_focus();
+        });
+        setting(ui, p, "Name and password", "If it asks for them", |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            done |= w::secret(ui, "proxy-password", &mut o.password, "Password", 120.0).lost_focus();
+            done |= w::field(ui, "proxy-name", &mut o.name, "Name", 120.0).lost_focus();
+        });
+        setting(ui, p, "Torrents as well", if o.socks { "" } else { "Few HTTP proxies let them through" }, |ui| {
+            if w::switch(ui, o.torrents).clicked() {
+                (o.torrents, done) = (!o.torrents, true);
+            }
+        });
+        let tried = self.proxy_test.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let (says, color) = match &tried {
+            Tried::No => (String::new(), p.sub),
+            Tried::Now => ("Trying…".into(), p.sub),
+            Tried::Well(ms) => (format!("It works, and answers in {ms} ms"), p.ok),
+            Tried::Badly(e) => (e.clone(), p.danger),
+        };
+        setting(ui, p, "Test it", "", |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if w::button(ui, "Test", Kind::Soft, good && tried != Tried::Now).clicked() {
+                done = true;
+                self.try_proxy(ui.ctx(), &o);
+            }
+            ui.label(RichText::new(says).font(theme::sans(12.5)).color(color));
+        });
         if o != old {
             if self.proxy_test.lock().is_ok_and(|t| *t != Tried::Now) {
                 *self.proxy_test.lock().unwrap_or_else(|p| p.into_inner()) = Tried::No;
@@ -411,21 +459,6 @@ impl App {
                 self.eng.set(|s| s.conns_per_file = n);
             }
         });
-        group(ui, p, "Proxies");
-        setting(ui, p, "Use proxies", "They only carry MEGA's encrypted files, never anything else", |ui| self.proxy_choice(ui, v));
-        setting(ui, p, "Proxy connections", "In total, over all proxies", |ui| {
-            if let Some(n) = stepper(ui, p, s.proxy_conns, 8, 128, 8) {
-                self.eng.set(|s| s.proxy_conns = n);
-            }
-        });
-    }
-
-    fn proxy_choice(&mut self, ui: &mut Ui, v: &View) {
-        let modes = [ProxyMode::Auto, ProxyMode::Always, ProxyMode::Off];
-        let at = modes.iter().position(|m| *m == v.settings.proxy_mode).unwrap_or(0);
-        if let Some(i) = w::segmented(ui, "proxy-mode", &["Automatic", "Proxies only", "Off"], at, 0.0) {
-            self.eng.set(|s| s.proxy_mode = modes[i]);
-        }
     }
 
     fn general_settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {

@@ -132,7 +132,7 @@ impl DPicker {
     /// How large its dialog is.
     pub fn size(&self) -> egui::Vec2 {
         match self.picks.len() {
-            0 if self.left == 0 => vec2(480.0, 210.0),
+            0 if self.left == 0 => vec2(480.0, 190.0),
             0 => vec2(460.0, 138.0),
             1 if self.inside.as_ref().is_some_and(|x| x.on) => vec2(600.0, 460.0),
             1 if self.single() => vec2(540.0, self.tall),
@@ -355,7 +355,7 @@ impl App {
         };
         header(ui, p, title, "");
         ui.add_space(4.0);
-        ui.set_max_width(520.0);
+        ui.set_max_width(ui.available_width().min(520.0));
         let text = match t {
             _ if ask => format!("{t}. If you're logged in to it in {}, Demuse can use that login. It only goes to the site itself, and only when the site asks for one.", self.browser_name(&key)),
             _ if refused => format!("{t}. The login from {} didn't do. Check that you're logged in there, or get a fresh link.", self.browser_name(&key)),

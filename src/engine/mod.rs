@@ -4,6 +4,8 @@
 
 pub mod blocks;
 mod finder;
+mod peers;
+pub use peers::Lead;
 pub use finder::default_sources;
 pub mod limiter;
 mod pace;
@@ -54,6 +56,8 @@ pub(crate) struct Transfer {
     url: Mutex<Option<String>>,
     cancel: AtomicBool,
     workers: AtomicUsize,
+    /// When it was stopped.
+    stopped: std::sync::OnceLock<Instant>,
     received: AtomicU64,
     /// Blocks finished since progress was last saved.
     dirty: AtomicBool,
@@ -125,8 +129,29 @@ pub struct Finder {
     pub total: usize,
     last: Option<Instant>,
     asked: bool,
+    /// It's only waiting for the other search.
+    waits: bool,
     /// Rounds in a row that found nothing.
     barren: u32,
+}
+
+/// The proxies for one purpose, and the search for more.
+#[derive(Default)]
+struct Hunt {
+    pool: Pool,
+    finder: Finder,
+    /// Addresses that didn't work, and when to try them again.
+    dead: HashMap<ProxyAddr, Instant>,
+    scores: finder::Scores,
+    /// How often in a row nothing came through one.
+    quiet: HashMap<ProxyAddr, u32>,
+}
+
+/// What proxies are looked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Goal {
+    Mega,
+    Peers,
 }
 
 struct Inner {
@@ -136,15 +161,17 @@ struct Inner {
     /// What the files are grouped into: one download for each link added.
     ops: Vec<Op>,
     next_op: u64,
-    pool: Pool,
+    /// Proxies for MEGA, and those that lead to other people's torrents. One
+    /// that's good for the one is often no use for the other.
+    mega: Hunt,
+    peers: Hunt,
+    /// Torrents have use for proxies right now, and how many connections
+    /// through them they have.
+    peers_wanted: bool,
+    peer_conns: usize,
     direct: Direct,
-    finder: Finder,
-    /// Proxies that recently didn't work, and since when.
-    /// Addresses that didn't work, and when to try them again.
-    dead: HashMap<ProxyAddr, Instant>,
     /// Files downloaded again after failing their check, once each.
     again: HashSet<u64>,
-    scores: finder::Scores,
     /// Machines caught posing as MEGA.
     traps: HashSet<std::net::IpAddr>,
     /// Stopped transfers whose last progress is still to be saved.
@@ -181,9 +208,17 @@ impl Inner {
 
     /// A proxy forged MEGA's certificate. Nothing leaked, as the connection
     /// ended there, but that machine is never used again.
+    fn hunt(&mut self, goal: Goal) -> &mut Hunt {
+        match goal {
+            Goal::Mega => &mut self.mega,
+            Goal::Peers => &mut self.peers,
+        }
+    }
+
     fn distrust(&mut self, a: &ProxyAddr) {
         self.traps.insert(a.addr.ip());
-        self.pool.banish(a.addr.ip());
+        self.mega.pool.banish(a.addr.ip());
+        self.peers.pool.banish(a.addr.ip());
     }
 }
 
@@ -201,6 +236,8 @@ pub struct Engine {
     received: AtomicU64,
     stop: AtomicBool,
     sources: Vec<finder::Source>,
+    /// Trackers that show whether a proxy leads to torrents.
+    aims: Mutex<Vec<String>>,
     /// Held while writing to disk, so two saves can't mix.
     saving: Mutex<()>,
     act: Mutex<Act>,
@@ -343,6 +380,9 @@ pub struct ProxyRow {
     pub speed: f64,
     pub bytes: u64,
     pub wait: Option<u64>,
+    /// Whether MEGA and torrents have use for it.
+    pub mega: bool,
+    pub torrents: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -356,6 +396,10 @@ pub struct View {
     pub conns: usize,
     pub proxies: Vec<ProxyRow>,
     pub finder: Finder,
+    /// Torrents have to wait until there's a proxy.
+    pub peers_wait: bool,
+    /// There's something to test proxies with.
+    pub can_find: bool,
     pub notice: Option<String>,
     pub power: Option<Power>,
     /// Seconds until `power` happens, once everything has finished.
@@ -398,8 +442,10 @@ impl Engine {
         tweak: impl FnOnce(&mut Settings),
     ) -> io::Result<Arc<Engine>> {
         scan::raise_file_limit();
-        let mut settings: Settings = store.load("settings.json").unwrap_or_default();
+        let mut settings: Settings = store.settings();
         tweak(&mut settings);
+        // Before anything connects.
+        net::set_own(settings.own_proxy.own());
         let mut entries: Vec<Entry> = store.load("queue.json").unwrap_or_default();
         let mut ops: Vec<Op> = store.load("ops.json").unwrap_or_default();
         let old = store.read("queue.json");
@@ -408,10 +454,14 @@ impl Engine {
             // Kept, in case the new list turns out wrong.
             let _ = store.write("queue-old.json", &old.unwrap_or_default());
         }
-        let mut pool = Pool::default();
-        if let Some(d) = store.read("proxies.json") {
-            pool.load(&d, Instant::now());
-        }
+        let hunt = |file: &str| {
+            let mut h = Hunt::default();
+            if let Some(d) = store.read(file) {
+                h.pool.load(&d, Instant::now());
+            }
+            h
+        };
+        let (mega, peers) = (hunt("proxies.json"), hunt("proxies-torrents.json"));
         let items: Vec<Item> = entries
             .into_iter()
             .map(|mut e| {
@@ -435,12 +485,12 @@ impl Engine {
                 ops,
                 settings,
                 items,
-                pool,
+                mega,
+                peers,
+                peers_wanted: false,
+                peer_conns: 0,
                 direct: Direct::default(),
-                finder: Finder::default(),
-                dead: HashMap::new(),
                 again: HashSet::new(),
-                scores: Default::default(),
                 traps: HashSet::new(),
                 closing: vec![],
                 cleaning: HashSet::new(),
@@ -467,6 +517,7 @@ impl Engine {
             saving: Mutex::new(()),
             act: Mutex::new(Box::new(crate::power::run)),
             sources: sources.iter().map(|s| finder::Source::new(s)).collect(),
+            aims: Mutex::new(if sources.is_empty() { vec![] } else { peers::AIMS.map(String::from).to_vec() }),
         });
         let e = eng.clone();
         spawn("manager", move || e.manage());
@@ -602,7 +653,7 @@ impl Engine {
     fn same_contents(&self, f: &RemoteFile, id: u64, part: &Path, run: Option<&Transfer>, cancel: &AtomicBool) -> Option<bool> {
         const PIECE: u64 = 16 * 1024;
         // This goes over the user's own connection, which may be ruled out.
-        if self.with_settings(|s| s.proxy_mode == ProxyMode::Always) {
+        if self.with_settings(|s| s.smart() == ProxyMode::Always) {
             return None;
         }
         let spots: Vec<u64> = {
@@ -832,7 +883,8 @@ impl Engine {
 
     /// Looks for more proxies now, whether or not more are needed.
     pub fn find_proxies(&self) {
-        self.lock().finder.asked = true;
+        let mut g = self.lock();
+        (g.mega.finder.asked, g.peers.finder.asked) = (true, true);
     }
 
     /// Chooses what happens, once, when everything has finished.
@@ -913,7 +965,7 @@ impl Engine {
                 size: i.e.size,
                 done: match (&i.run, i.e.status) {
                     (Some(t), Status::Checking) => t.checked.load(Ordering::Relaxed),
-                    (Some(t), _) => t.blocks.lock().unwrap().done_bytes(i.e.size),
+                    (Some(t), _) => t.blocks.lock().unwrap().shown_bytes(i.e.size),
                     (None, Status::Done) => i.e.size,
                     _ => i.e.done,
                 },
@@ -927,27 +979,34 @@ impl Engine {
             .collect::<Vec<_>>();
         let active = rows.iter().any(|r| r.status == Status::Active);
         let resets_in = g.direct.resets.map(secs);
-        let route = match g.settings.proxy_mode {
+        let route = match g.settings.smart() {
             _ if g.offline => RouteView::Offline,
             _ if !active => RouteView::Idle,
             ProxyMode::Always => RouteView::Proxies { resets_in: None },
             ProxyMode::Auto if g.direct.resets.is_some() => RouteView::Proxies { resets_in },
             ProxyMode::Off if g.direct.resets.is_some() => RouteView::Limited { resets_in },
-            ProxyMode::Auto if g.pool.count(State::Good) > 0 => RouteView::Both,
+            ProxyMode::Auto if g.mega.pool.count(State::Good) > 0 => RouteView::Both,
             _ => RouteView::Direct,
         };
-        let mut proxies: Vec<ProxyRow> = g
-            .pool
-            .iter()
-            .map(|(a, p)| ProxyRow {
-                addr: *a,
-                state: p.state,
-                conns: p.conns,
-                speed: p.speed,
-                bytes: p.bytes.load(Ordering::Relaxed),
-                wait: p.until.map(secs),
-            })
-            .collect();
+        let mut all: HashMap<ProxyAddr, ProxyRow> = HashMap::new();
+        for (torrents, (a, p)) in g.mega.pool.iter().map(|x| (false, x)).chain(g.peers.pool.iter().map(|x| (true, x))) {
+            let new = ProxyRow { addr: *a, state: p.state, conns: p.conns, speed: p.speed, bytes: p.bytes.load(Ordering::Relaxed), wait: p.until.map(secs), mega: !torrents, torrents };
+            all.entry(*a).and_modify(|r| {
+                (r.conns, r.speed, r.bytes) = (r.conns + new.conns, r.speed + new.speed, r.bytes + new.bytes);
+                // What it's no good for any more doesn't count.
+                match (r.state == State::Down, new.state == State::Down) {
+                    (_, true) => {}
+                    (true, _) => (r.state, r.wait, r.mega, r.torrents) = (new.state, new.wait, false, true),
+                    _ => {
+                        r.torrents = true;
+                        if new.state == State::Good {
+                            (r.state, r.wait) = (State::Good, None);
+                        }
+                    }
+                }
+            }).or_insert(new);
+        }
+        let mut proxies: Vec<ProxyRow> = all.into_values().collect();
         let rank = |s: State| [State::Good, State::Ready, State::Limited, State::Down].iter().position(|x| *x == s);
         proxies.sort_by(|a, b| {
             rank(a.state).cmp(&rank(b.state)).then(b.bytes.cmp(&a.bytes)).then(a.wait.cmp(&b.wait)).then(a.addr.cmp(&b.addr))
@@ -961,7 +1020,9 @@ impl Engine {
             route,
             conns: g.direct.conns + g.proxy_conns,
             proxies,
-            finder: g.finder.clone(),
+            finder: if g.peers.finder.running { g.peers.finder.clone() } else { g.mega.finder.clone() },
+            can_find: !g.offline && (active && g.settings.smart() != ProxyMode::Off || g.peers_wanted),
+            peers_wait: g.peers_wanted && g.settings.smart() == ProxyMode::Always && g.peers.pool.count(State::Good) + g.peers.pool.count(State::Ready) == 0,
             notice: g.notice.clone(),
             power: g.power,
             power_in: countdown(&g),
@@ -976,6 +1037,7 @@ impl Engine {
         while !self.stop.load(Ordering::Relaxed) {
             self.finish_complete();
             self.hire();
+            self.hunt_peers();
             self.watch_end();
             if sampled.elapsed() >= Duration::from_millis(500) {
                 self.sample(sampled.elapsed().as_secs_f64());
@@ -1050,7 +1112,7 @@ impl Engine {
     fn keep_saving(&self) {
         let mut saved = Instant::now();
         while !self.stop.load(Ordering::Relaxed) {
-            if saved.elapsed() >= Duration::from_secs(3) || !self.lock().closing.is_empty() {
+            if saved.elapsed() >= Duration::from_secs(3) || self.lock().closing.iter().any(|t| t.settled()) {
                 self.save(false);
                 saved = Instant::now();
             }
@@ -1102,7 +1164,7 @@ impl Engine {
             Some(bits) => Blocks::restore(e.size, &bits),
             None => Blocks::new(e.size),
         };
-        let need = e.size - blocks.done_bytes(e.size);
+        let need = e.size - blocks.shown_bytes(e.size);
         if let Some(free) = free_space(dir).filter(|f| *f < need) {
             return Err(format!("Not enough space: needs {}, {} free", crate::fmt::size(need), crate::fmt::size(free)));
         }
@@ -1127,6 +1189,7 @@ impl Engine {
             url: Mutex::new(None),
             cancel: AtomicBool::new(false),
             workers: AtomicUsize::new(0),
+            stopped: Default::default(),
             received: AtomicU64::new(0),
             dirty: AtomicBool::new(true),
             trouble: AtomicUsize::new(0),
@@ -1179,8 +1242,8 @@ impl Engine {
         if damaged {
             let until = Instant::now() + Duration::from_secs(6 * 3600);
             for a in &unsure {
-                g.pool.discard(a);
-                g.dead.insert(a.tunnel(), until);
+                g.mega.pool.discard(a);
+                g.mega.dead.insert(a.tunnel(), until);
             }
         }
         let Some(it) = g.items.iter_mut().find(|i| i.e.id == e.id) else { return };
@@ -1209,7 +1272,7 @@ impl Engine {
         let now = Instant::now();
         let mut g = self.lock();
         let g = &mut *g;
-        g.pool.refresh(now);
+        g.mega.pool.refresh(now);
         let active: Vec<Arc<Transfer>> = g.items.iter().filter(|i| i.e.status == Status::Active).filter_map(|i| i.run.clone()).collect();
         let work = active.iter().any(|t| !t.held(now) && t.blocks.lock().unwrap().has_work(now));
 
@@ -1225,7 +1288,7 @@ impl Engine {
             return;
         }
 
-        if g.direct.resets.is_some() && g.settings.proxy_mode != ProxyMode::Always && !g.direct.probing && g.direct.next_probe.is_none_or(|t| t <= now) {
+        if g.direct.resets.is_some() && g.settings.smart() != ProxyMode::Always && !g.direct.probing && g.direct.next_probe.is_none_or(|t| t <= now) {
             g.direct.probing = true;
             let (me, t) = (self.clone(), active[0].clone());
             spawn("probe", move || me.probe_direct(&t));
@@ -1239,7 +1302,7 @@ impl Engine {
         }
         if work && proxies_open(g) {
             while g.proxy_conns < proxies_most(g) {
-                let Some(a) = g.pool.pick() else { break };
+                let Some(a) = g.mega.pool.pick() else { break };
                 g.proxy_conns += 1;
                 self.hire_one(Route::Proxy(a));
             }
@@ -1247,13 +1310,14 @@ impl Engine {
 
         // Keep enough proxies at hand, and look ahead while still direct.
         let left: u64 = active.iter().map(|t| t.size).sum::<u64>() + g.items.iter().filter(|i| i.e.status == Status::Queued).map(|i| i.e.size).sum::<u64>();
-        let f = &mut g.finder;
+        let f = &mut g.mega.finder;
+        let others = g.peers.finder.running;
         let since = f.last.map(|t| now.duration_since(t).as_secs());
-        let (good, ready) = (g.pool.count(State::Good), g.pool.count(State::Ready));
-        let due = match g.settings.proxy_mode {
+        let (good, ready) = (g.mega.pool.count(State::Good), g.mega.pool.count(State::Ready));
+        let due = match g.settings.smart() {
             ProxyMode::Off => false,
             // The own connection soon has little downloads done by itself.
-            _ if g.direct.resets.is_none() && g.settings.proxy_mode == ProxyMode::Auto && left < LITTLE => good + ready < 10 && since.is_none_or(|s| s > 1800),
+            _ if g.direct.resets.is_none() && g.settings.smart() == ProxyMode::Auto && left < LITTLE => good + ready < 10 && since.is_none_or(|s| s > 1800),
             // Nothing to download with. Known dead ones aren't tried again, so
             // a fruitless round only has the lists' new entries to go through.
             _ if good + ready == 0 => since.is_none_or(|s| s > [10, 30, 60, 90][f.barren.min(3) as usize]),
@@ -1261,10 +1325,12 @@ impl Engine {
         };
         // Looking for proxies takes more than a snail has.
         let due = due && !(g.settings.snail && (good + ready > 0 || g.direct.resets.is_none()));
-        if !f.running && (due || std::mem::take(&mut f.asked)) {
+        f.waits = due && others;
+        // One search at a time is plenty for a home router.
+        if !f.running && !others && (due || std::mem::take(&mut f.asked)) {
             (f.running, f.tested, f.total) = (true, 0, 0);
             let (me, files) = (self.clone(), active.iter().take(5).cloned().collect::<Vec<_>>());
-            spawn("finder", move || me.find_round(&files));
+            spawn("finder", move || me.find_round(Goal::Mega, &files));
         }
     }
 
@@ -1286,7 +1352,7 @@ impl Engine {
         if !up && !g.offline {
             // They all failed because we did.
             let since = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now);
-            g.pool.forgive(since);
+            g.mega.pool.forgive(since);
         }
         if up && g.offline {
             g.direct.backoff = None;
@@ -1319,7 +1385,8 @@ impl Engine {
     fn sample(&self, secs: f64) {
         let mut g = self.lock();
         let now = Instant::now();
-        g.pool.sample(secs);
+        g.mega.pool.sample(secs);
+        g.peers.pool.sample(secs);
         let total = self.received.load(Ordering::Relaxed);
         g.samples.push_back((now, total));
         while g.samples.len() > 2 && now.duration_since(g.samples[0].0) > Duration::from_secs(3) {
@@ -1339,7 +1406,7 @@ impl Engine {
                     let b = t.received.load(Ordering::Relaxed);
                     let now = b.saturating_sub(std::mem::replace(&mut it.sampled, b)) as f64 / secs;
                     it.speed = it.speed * 0.8 + now * 0.2;
-                    it.e.done = t.blocks.lock().unwrap().done_bytes(it.e.size);
+                    it.e.done = t.blocks.lock().unwrap().shown_bytes(it.e.size);
                 }
                 _ => it.speed = 0.0,
             }
@@ -1352,7 +1419,7 @@ impl Engine {
         // or a power cut could leave holes that count as done.
         let (runs, closing) = {
             let g = self.lock();
-            (g.items.iter().filter_map(|i| i.run.clone()).collect::<Vec<_>>(), g.closing.clone())
+            (g.items.iter().filter_map(|i| i.run.clone()).collect::<Vec<_>>(), g.closing.iter().filter(|t| last || t.settled()).cloned().collect::<Vec<_>>())
         };
         for t in runs.iter().chain(&closing) {
             if t.dirty.swap(false, Ordering::Relaxed) {
@@ -1362,12 +1429,12 @@ impl Engine {
                 }
             }
         }
-        let (ops, queue, settings, proxies) = {
+        let (ops, queue, settings, proxies, peers) = {
             let mut g = self.lock();
             g.closing.retain(|t| !closing.iter().any(|c| Arc::ptr_eq(c, t)));
             for it in &mut g.items {
                 if let (Some(t), Status::Active) = (&it.run, it.e.status) {
-                    it.e.done = t.blocks.lock().unwrap().done_bytes(it.e.size);
+                    it.e.done = t.blocks.lock().unwrap().shown_bytes(it.e.size);
                 }
             }
             let active = g.items.iter().any(|i| i.e.status == Status::Active);
@@ -1375,10 +1442,11 @@ impl Engine {
                 .then(|| serde_json::to_vec(&g.items.iter().map(|i| &i.e).collect::<Vec<_>>()).unwrap_or_default());
             let ops = queue.is_some().then(|| serde_json::to_vec(&g.ops).unwrap_or_default());
             let settings = std::mem::take(&mut g.save_settings).then(|| serde_json::to_vec_pretty(&g.settings).unwrap_or_default());
-            let proxies = (active || last).then(|| g.pool.save(Instant::now()));
-            (ops, queue, settings, proxies)
+            let proxies = (active || last).then(|| g.mega.pool.save(Instant::now()));
+            let peers = (g.peers_wanted || last && g.peers.pool.iter().next().is_some()).then(|| g.peers.pool.save(Instant::now()));
+            (ops, queue, settings, proxies, peers)
         };
-        for (name, data) in [("ops.json", ops), ("queue.json", queue), ("settings.json", settings), ("proxies.json", proxies)] {
+        for (name, data) in [("ops.json", ops), ("queue.json", queue), ("settings.json", settings), ("proxies.json", proxies), ("proxies-torrents.json", peers)] {
             let Some(d) = data else { continue };
             if self.store.read(name).as_deref() == Some(&d[..]) {
                 continue;
@@ -1400,7 +1468,7 @@ impl Direct {
 }
 
 fn direct_open(g: &Inner) -> bool {
-    !g.settings.paused && g.settings.proxy_mode != ProxyMode::Always && g.direct.resets.is_none()
+    !g.settings.paused && g.settings.smart() != ProxyMode::Always && g.direct.resets.is_none()
 }
 
 fn running(g: &Inner) -> usize {
@@ -1417,13 +1485,14 @@ fn proxies_most(g: &Inner) -> usize {
     match g.settings.snail {
         true if direct_open(g) => 0,
         true => running(g).min(4),
-        false => g.settings.proxy_conns.max(1),
+        // Torrents have a share of it.
+        false => g.settings.proxy_conns.saturating_sub(g.peer_conns).max(g.settings.proxy_conns / 2).max(1),
     }
 }
 
 fn proxies_open(g: &Inner) -> bool {
     !g.settings.paused
-        && g.settings.proxy_mode != ProxyMode::Off
+        && g.settings.smart() != ProxyMode::Off
 }
 
 /// The files that are still on their way.
@@ -1441,12 +1510,20 @@ pub fn average(of: &[f32]) -> f64 {
     if of.is_empty() { 0.0 } else { of.iter().map(|s| *s as f64).sum::<f64>() / of.len() as f64 }
 }
 
+impl Transfer {
+    /// Its connections have written what they had, or take too long.
+    fn settled(&self) -> bool {
+        self.workers.load(Ordering::Relaxed) == 0 || self.stopped.get().is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+    }
+}
+
 /// Ends a file's connections; the caller decides whether its progress is kept.
 fn stop_run(it: &mut Item) -> Option<Arc<Transfer>> {
     it.speed = 0.0;
     let t = it.run.take()?;
     t.cancel.store(true, Ordering::Relaxed);
-    it.e.done = t.blocks.lock().unwrap().done_bytes(it.e.size);
+    let _ = t.stopped.set(Instant::now());
+    it.e.done = t.blocks.lock().unwrap().shown_bytes(it.e.size);
     Some(t)
 }
 

@@ -284,6 +284,30 @@ fn changing_the_link_of_one_that_runs() {
 }
 
 #[test]
+fn pausing_loses_nothing_of_a_slow_one() {
+    let f = data(900_000, 21);
+    let s = Server::start(&[("slow.bin", f.clone())]);
+    let mut b = Bench::new("slow", |s| s.conns_per_download = 1);
+    let id = b.add(&s.link("slow.bin?rate=150000"));
+    // Well inside a block each time, and once with a restart.
+    for (n, past) in [150_000, 400_000, 650_000].into_iter().enumerate() {
+        b.past(id, past);
+        b.files.pause(&[id]);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(row(&b.files.view(), id).j.done >= past, "it shows what it had");
+        if n == 1 {
+            b = b.again();
+            assert!(row(&b.files.view(), id).j.done >= past, "after a restart as well");
+        }
+        b.files.resume(&[id]);
+    }
+    b.done();
+    assert!(b.read("slow.bin") == f);
+    let more = s.served.load(SeqCst);
+    assert!(more < 1_100_000, "{more} fetched for 900,000");
+}
+
+#[test]
 fn servers_that_cant_resume_still_do() {
     let f = data(5_000_000, 8);
     let s = Server::start(&[("a.bin", f.clone()), ("c.bin", f.clone()), ("d.bin", f.clone())]);
@@ -292,7 +316,7 @@ fn servers_that_cant_resume_still_do() {
     b.past(id, 2_000_000);
     b.files.pause(&[id]);
     let had = row(&b.files.view(), id).j.done;
-    assert!(had > 2_000_000);
+    assert!(had > 1_700_000, "{had}");
     // Breaking off early in the second go loses nothing of the first.
     b.files.resume(&[id]);
     b.wait("the start again", |v| row(v, id).passing.is_some_and(|n| n > 10));

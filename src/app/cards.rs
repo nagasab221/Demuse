@@ -96,7 +96,7 @@ impl Card {
     fn unpacking(mut self, s: Option<&State>) -> Card {
         self.unpack = s.cloned();
         match s {
-            Some(State::Password) => self.note = Some("Needs a password to be extracted".into()),
+            Some(State::Password(wrong)) => self.note = Some(if *wrong { "That password is wrong" } else { "Needs a password to be extracted" }.into()),
             Some(State::Failed(e)) => self.note = Some(e.clone()),
             _ => {}
         }
@@ -214,6 +214,11 @@ impl Cards {
 
     pub fn coming(&self) -> bool {
         self.rows.iter().any(Card::open)
+    }
+
+    /// Without anything on its way, what's left of the measured speed is old.
+    pub fn running(&self) -> bool {
+        self.rows.iter().any(|r| r.is(Status::Active))
     }
 
     pub fn failed(&self) -> usize {
@@ -696,7 +701,7 @@ impl App {
             Do::Open => self.where_it_is(first).iter().for_each(|t| open_path(t)),
             Do::Folder => self.open_folder(rows),
             Do::Extract => match rows {
-                [r] if r.unpack == Some(State::Password) => self.prompt = Some(torrents::Prompt::password(r.list(), r.id, &r.name)),
+                [r] if matches!(r.unpack, Some(State::Password(_))) => self.prompt = Some(torrents::Prompt::password(r.list(), r.id, &r.name)),
                 _ => rows.iter().filter(|r| r.can_extract()).for_each(|r| self.unpacker.add(r.list(), r.id, None)),
             },
             Do::Convert => {

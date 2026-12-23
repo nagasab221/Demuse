@@ -130,6 +130,13 @@ impl Pool {
         v.into_iter().map(|(_, a)| a).collect()
     }
 
+    /// Every proven one, latest first.
+    pub fn known(&self) -> Vec<ProxyAddr> {
+        let mut v: Vec<_> = self.veterans.iter().map(|(a, t)| (*t, a.tunnel())).collect();
+        v.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        v.into_iter().map(|(_, a)| a).collect()
+    }
+
     pub fn is_veteran(&self, a: &ProxyAddr) -> bool {
         self.veterans.contains_key(a) || self.veterans.contains_key(&ProxyAddr { scheme: Scheme::Plain, ..*a })
     }

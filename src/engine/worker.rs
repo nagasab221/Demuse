@@ -18,7 +18,7 @@ impl Drop for Slot<'_> {
             Route::Direct => g.direct.conns -= 1,
             Route::Proxy(a) => {
                 g.proxy_conns -= 1;
-                g.pool.release(&a);
+                g.mega.pool.release(&a);
             }
         }
     }
@@ -72,7 +72,7 @@ impl Engine {
         let g = self.lock();
         let count = match route {
             Route::Direct if direct_open(&g) && g.direct.conns <= direct_most(&g).max(1) => None,
-            Route::Proxy(a) if proxies_open(&g) && g.proxy_conns <= proxies_most(&g) && g.pool.usable(&a) => Some(g.pool.get(&a)?.bytes.clone()),
+            Route::Proxy(a) if proxies_open(&g) && g.proxy_conns <= proxies_most(&g) && g.mega.pool.usable(&a) => Some(g.mega.pool.get(&a)?.bytes.clone()),
             _ => return None,
         };
         let now = Instant::now();
@@ -102,14 +102,14 @@ impl Engine {
             // The proxies that last are often slow to start.
             stall: Duration::from_secs(if via.is_some() { 30 } else { 20 }),
         };
-        if !conn.as_ref().is_some_and(|c| c.fits(&url)) {
+        if !conn.as_ref().is_some_and(|c| c.fits(&url) && (via.is_some() || c.current())) {
             *conn = match Conn::open(&url, via, p) {
                 Ok(c) => Some(c),
                 Err(e) => return e.into(),
             };
         }
         let c = conn.as_mut().expect("just opened");
-        let from = claim.start as u64 * BLOCK;
+        let from = claim.start as u64 * BLOCK + claim.had;
         let to = (claim.end as u64 * BLOCK).min(t.size);
         let head = match c.request("GET", &format!("{}/{}-{}", url.path, from, to - 1), None, p) {
             Ok(h) => h,
@@ -130,13 +130,17 @@ impl Engine {
         for b in claim.start..claim.end {
             let pos = b as u64 * BLOCK;
             let n = BLOCK.min(t.size - pos) as usize;
-            let mut at = 0;
+            let had = if b == claim.start { claim.had as usize } else { 0 };
+            let mut at = had;
+            // What there is of it when this breaks off.
+            let mut end = None;
             while at < n {
                 let upto = n.min(at + self.limiter.step());
                 match c.read_body(&mut buf[at..upto], p) {
                     Ok(k) => {
                         at += k;
                         *got += k as u64;
+                        t.blocks.lock().unwrap().came(claim.id, at as u64);
                         t.received.fetch_add(k as u64, Ordering::Relaxed);
                         self.received.fetch_add(k as u64, Ordering::Relaxed);
                         if let Some(n) = count {
@@ -147,32 +151,48 @@ impl Engine {
                         }
                         // One is enough to crawl, and more would starve.
                         if self.limiter.snail() && t.workers.load(Ordering::Relaxed) > 1 {
-                            *conn = None;
-                            return End::Cancelled;
+                            end = Some(End::Cancelled);
+                            break;
                         }
                     }
-                    Err(e) => return e.into(),
+                    Err(e) => {
+                        end = Some(e.into());
+                        break;
+                    }
                 }
                 // Reads only notice this while they wait; data that keeps
                 // coming would otherwise run on after a pause.
                 if t.cancel.load(Ordering::Relaxed) {
-                    return End::Cancelled;
+                    end = Some(End::Cancelled);
+                    break;
                 }
                 let secs = began.elapsed().as_secs_f64();
                 if via.is_some() && secs > 15.0 && *got as f64 / secs < CRAWL && !self.limiter.on() && self.have_better() {
-                    return End::Slow;
+                    end = Some(End::Slow);
+                    break;
                 }
+            }
+            if at == had {
+                return end.expect("nothing came");
             }
             if let Some(a) = via.filter(|a| a.scheme == Scheme::Plain) {
                 t.unsure.lock().unwrap().insert(a);
             }
-            t.key.apply(pos, &mut buf[..n]);
-            if let Err(e) = t.file.write_all_at(&buf[..n], pos) {
+            t.key.apply(pos + had as u64, &mut buf[had..at]);
+            if let Err(e) = t.file.write_all_at(&buf[had..at], pos + had as u64) {
                 return End::Disk(disk_error(&e, Path::new("")));
             }
             t.trouble.store(0, Ordering::Relaxed);
             t.dirty.store(true, Ordering::Relaxed);
-            if !t.blocks.lock().unwrap().finish(claim.id, b, Instant::now()) {
+            if at < n {
+                t.blocks.lock().unwrap().keep(claim.id, at as u64);
+                return end.expect("it broke off");
+            }
+            let on = t.blocks.lock().unwrap().finish(claim.id, b, Instant::now());
+            if let Some(e) = end {
+                return e;
+            }
+            if !on {
                 if b + 1 < claim.end {
                     // Another connection took the rest; this response is moot.
                     *conn = None;
@@ -184,7 +204,7 @@ impl Engine {
     }
 
     fn have_better(&self) -> bool {
-        self.lock().pool.count(State::Good) >= 3
+        self.lock().mega.pool.count(State::Good) >= 3
     }
 
     /// Learns from how a fetch ended. Returns whether the worker carries on.
@@ -196,7 +216,7 @@ impl Engine {
                 g.misses = 0;
                 match route {
                     Route::Direct => g.direct.fails = 0,
-                    Route::Proxy(a) => g.pool.succeeded(&a),
+                    Route::Proxy(a) => g.mega.pool.succeeded(&a),
                 }
                 true
             }
@@ -204,7 +224,7 @@ impl Engine {
             End::Limited(left) => {
                 match route {
                     Route::Direct => g.direct.limited(left),
-                    Route::Proxy(a) => g.pool.add_limited(a, left, now),
+                    Route::Proxy(a) => g.mega.pool.add_limited(a, left, now),
                 }
                 false
             }
@@ -218,7 +238,7 @@ impl Engine {
                             g.direct.backoff = Some(now + Duration::from_secs(1 << (g.direct.fails - 3).min(4)));
                         }
                     }
-                    Route::Proxy(a) => g.pool.failed(&a, now),
+                    Route::Proxy(a) => g.mega.pool.failed(&a, now),
                 }
                 false
             }

@@ -192,7 +192,7 @@ impl Slot {
     }
 
     fn done(&self) -> u64 {
-        self.run.as_ref().and_then(|r| r.part.get()).map_or(self.j.done, |p| p.done())
+        self.run.as_ref().and_then(|r| r.part.get()).map_or(self.j.done, |p| p.kept())
     }
 }
 
@@ -420,7 +420,7 @@ impl Files {
         };
         let file = fs::File::open(part).ok()?;
         let blocks = self.store.progress(id).map_or_else(|| Blocks::new(size), |b| Blocks::restore(size, &b));
-        Some(Arc::new(Part { file, size, blocks: Mutex::new(blocks), first: AtomicU64::new(done / BLOCK), dirty: AtomicBool::new(false) }))
+        Some(Arc::new(Part { file, size, blocks: Mutex::new(blocks), first: AtomicU64::new(done / BLOCK), came: AtomicU64::new(0), dirty: AtomicBool::new(false) }))
     }
 
     /// Continues a download with this link from now on.
@@ -679,7 +679,7 @@ impl Files {
         let now = Instant::now();
         View {
             rows: g.jobs.iter().map(|s| Row {
-                j: Job { done: s.done(), ..s.j.clone() },
+                j: Job { done: s.run.as_ref().and_then(|r| r.part.get()).map_or(s.j.done, |p| p.shown()), ..s.j.clone() },
                 speed: s.speed,
                 again: s.after.filter(|_| s.j.status == Status::Queued).map(|t| t.saturating_duration_since(now).as_secs() + 1),
                 passing: s.run.as_ref().map(|r| r.again.load(Ordering::Relaxed)).filter(|n| *n > 0),
@@ -825,7 +825,7 @@ impl Files {
         if !p.dirty.swap(false, Ordering::Relaxed) {
             return;
         }
-        let (done, bits) = (p.done(), p.blocks.lock().unwrap().bitmap());
+        let (done, bits) = (p.kept(), p.blocks.lock().unwrap().bitmap());
         if p.file.sync_data().and_then(|_| if p.size > 0 { self.store.save_progress(id, &bits) } else { Ok(()) }).is_err() {
             p.dirty.store(true, Ordering::Relaxed);
             return;
@@ -882,7 +882,7 @@ impl Files {
         if !mine {
             return;
         }
-        let useful = run.received.load(Ordering::Relaxed) > 0 && run.part.get().is_some_and(|p| p.done() > j.done);
+        let useful = run.received.load(Ordering::Relaxed) > 0 && run.part.get().is_some_and(|p| p.kept() > j.done);
         // A limit that lasts for hours isn't a failure.
         let long = matches!(end, Err(Trouble::Passing(_, Some(d))) if d.as_secs() >= 1800);
         s.tries = if useful || offline || long { 0 } else { s.tries + 1 };
@@ -953,11 +953,15 @@ impl Files {
             Some(bits) if there == size => Blocks::restore(size, &bits),
             _ => Blocks::new(size),
         };
-        let part = Arc::new(Part { file, size, blocks: Mutex::new(blocks), first: AtomicU64::new(if have { first } else { 0 }), dirty: AtomicBool::new(true) });
-        if part.done() > 0 && (j.mark.is_none() || j.mark != src.mark) && get::compare(&part, &src, patience(cancel))? == Same::No {
-            return Err(Trouble::Changed("The file at this link is a different one now".into()));
+        let part = Arc::new(Part { file, size, blocks: Mutex::new(blocks), first: AtomicU64::new(if have { first } else { 0 }), came: AtomicU64::new(0), dirty: AtomicBool::new(true) });
+        if part.shown() > 0 && (j.mark.is_none() || j.mark != src.mark) {
+            match get::compare(&part, &src, patience(cancel))? {
+                Same::No => return Err(Trouble::Changed("The file at this link is a different one now".into())),
+                Same::Unclear => part.blocks.lock().unwrap().forget_begun(),
+                Same::Yes => {}
+            }
         }
-        let need = size.saturating_sub(part.done()) + j.inner.as_ref().map_or(0, |m| m.size);
+        let need = size.saturating_sub(part.shown()) + j.inner.as_ref().map_or(0, |m| m.size);
         if let Some(free) = free_space(&j.dest).filter(|f| *f < need) {
             return Err(Trouble::Final(format!("Not enough space: needs {}, {} free", crate::fmt::size(need), crate::fmt::size(free))));
         }
