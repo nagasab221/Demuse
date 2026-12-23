@@ -57,6 +57,16 @@ impl std::fmt::Display for Trouble {
     }
 }
 
+/// What a site has to see to hand a file out as it did to the browser.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pass {
+    /// In the format of cookies.txt.
+    pub cookies: String,
+    pub referer: String,
+    pub agent: String,
+}
+
 /// One download on the list, as saved.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Job {
@@ -78,6 +88,9 @@ pub struct Job {
     pub mark: Option<String>,
     #[serde(default)]
     pub login: bool,
+    /// It came from the browser. Forgotten once it's finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<Box<Pass>>,
     pub status: Status,
     #[serde(default)]
     pub error: Option<String>,
@@ -206,6 +219,8 @@ struct Inner {
     busy: HashSet<u64>,
     /// What the server just said about them, so it needn't be asked again.
     fresh: HashMap<u64, (Instant, Source)>,
+    /// What came along with links from the browser, the latest last.
+    passes: Vec<(String, Pass)>,
     samples: VecDeque<(Instant, u64)>,
     received: u64,
     history: VecDeque<f32>,
@@ -265,6 +280,7 @@ impl Files {
         let me = Arc::new(Files {
             inner: Mutex::new(Inner {
                 next_id: jobs.iter().flat_map(|j| [j.id, j.set.as_ref().map_or(0, |s| s.0)]).max().unwrap_or(0) + 1,
+                passes: jobs.iter().filter_map(|j| Some((j.url.clone(), *j.pass.clone()?))).collect(),
                 jobs: jobs.into_iter().map(Slot::new).collect(),
                 busy: HashSet::new(),
                 fresh: HashMap::new(),
@@ -291,9 +307,36 @@ impl Files {
 
     // ── Links ────────────────────────────────────────────────────────────────
 
+    /// Remembers how a browser asked for a link, so that it's asked for the
+    /// same way here.
+    pub fn trust(&self, link: &str, pass: Pass) {
+        let mut g = self.lock();
+        g.passes.retain(|p| p.0 != link);
+        for s in g.jobs.iter_mut().filter(|s| s.j.url == link && s.j.status != Status::Done) {
+            s.j.pass = Some(Box::new(pass.clone()));
+        }
+        g.passes.push((link.into(), pass));
+        // Those that never became a download needn't be kept.
+        if g.passes.len() > 200 {
+            let g = &mut *g;
+            let i = g.passes.iter().position(|p| !g.jobs.iter().any(|s| s.j.pass.is_some() && s.j.url == p.0)).unwrap_or(0);
+            g.passes.remove(i);
+        }
+    }
+
+    fn pass(&self, link: &str) -> Option<Pass> {
+        self.lock().passes.iter().find(|p| p.0 == link).map(|p| p.1.clone())
+    }
+
     /// Does something without the user's login first, and with it if a site
     /// asks for one and it's allowed. Says whether the login was used.
-    fn signed<T>(&self, login: bool, cancel: &AtomicBool, wants: impl Fn(&Result<T, Trouble>) -> bool, f: impl Fn(&Arc<Session>) -> Result<T, Trouble>) -> (Result<T, Trouble>, bool) {
+    fn signed<T>(&self, link: &str, login: bool, cancel: &AtomicBool, wants: impl Fn(&Result<T, Trouble>) -> bool, f: impl Fn(&Arc<Session>) -> Result<T, Trouble>) -> (Result<T, Trouble>, bool) {
+        if let Some(p) = self.pass(link) {
+            let r = f(&Arc::new(Session::like(&p)));
+            if !wants(&r) {
+                return (r, false);
+            }
+        }
         let first = if login { Err(Trouble::Login) } else { f(&Arc::default()) };
         let (allowed, key) = self.eng.with_settings(|s| (s.login, s.browser.clone()));
         if !wants(&first) || !allowed {
@@ -310,7 +353,7 @@ impl Files {
         // A page where a file should be is often one for logging in.
         let file = link.split(['?', '#']).next().and_then(|l| l.rsplit('/').next()).and_then(|n| n.rsplit_once('.')).is_some_and(|(_, e)| (2..=5).contains(&e.len()) && !e.starts_with("htm") && !matches!(e, "php" | "asp" | "aspx" | "jsp" | "com" | "org" | "net"));
         let wants = |r: &Result<Source, Trouble>| matches!(r, Err(Trouble::Login | Trouble::Refused)) || file && matches!(r, Ok(s) if s.page);
-        self.signed(login, cancel, wants, |s| get::resolve(s, link, patience(cancel)))
+        self.signed(link, login, cancel, wants, |s| get::resolve(s, link, patience(cancel)))
     }
 
     /// Asks what's at a link.
@@ -321,7 +364,7 @@ impl Files {
         };
         if let Some(drive::Place::Folder(id, key)) = drive::place(link) {
             let wants = |r: &Result<_, Trouble>| matches!(r, Err(Trouble::Login));
-            let (r, login) = self.signed(false, cancel, wants, |s| drive::list(s, &id, key.as_deref(), patience(cancel)));
+            let (r, login) = self.signed(link, false, cancel, wants, |s| drive::list(s, &id, key.as_deref(), patience(cancel)));
             let mut all = r.map_err(offline)?;
             all.files.iter_mut().for_each(|e| e.login = login);
             if all.files.is_empty() {
@@ -346,7 +389,7 @@ impl Files {
 
     /// What's in a model or the like on Hugging Face.
     pub fn hub(&self, repo: &hub::Repo, cancel: &AtomicBool) -> Result<hub::About, Trouble> {
-        self.signed(false, cancel, |r| matches!(r, Err(Trouble::Login)), |s| hub::about(s, repo, patience(cancel))).0
+        self.signed("", false, cancel, |r| matches!(r, Err(Trouble::Login)), |s| hub::about(s, repo, patience(cancel))).0
     }
 
     /// Finds models there.
@@ -370,7 +413,7 @@ impl Files {
                 n => Err(Trouble::Passing(format!("The site answered with error {n}"), None)),
             }
         };
-        self.signed(false, cancel, |r| matches!(r, Err(Trouble::Login | Trouble::Refused)), get).0
+        self.signed(link, false, cancel, |r| matches!(r, Err(Trouble::Login | Trouble::Refused)), get).0
     }
 
     /// Asks a server about one file of a folder.
@@ -436,6 +479,7 @@ impl Files {
         }
         let s = &mut g.jobs[i];
         (s.j.url, s.j.login) = (e.link.clone(), e.login || s.j.login && s.j.url == e.link);
+        s.j.pass = g.passes.iter().find(|p| p.0 == e.link).map(|p| Box::new(p.1.clone()));
         if let Some(src) = &e.source {
             s.j.mark = src.mark.clone();
             if e.inner.is_some() {
@@ -528,9 +572,10 @@ impl Files {
             if let Some(s) = &e.source {
                 g.fresh.insert(id, (Instant::now(), s.clone()));
             }
+            let pass = g.passes.iter().find(|p| p.0 == e.link).map(|p| Box::new(p.1.clone()));
             g.jobs.push(Slot::new(Job {
                 id, url: e.link.clone(), name, dest: dir, part, target: None, size: e.inner.as_ref().map_or(e.size().unwrap_or(0), |m| m.packed), done: 0, mark: e.source.as_ref().and_then(|s| s.mark.clone()),
-                login: e.login, status: if later { Status::Paused } else { Status::Queued }, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false, inner: e.inner.clone(), added: crate::now(), finished: 0, took: 0,
+                login: e.login, pass, status: if later { Status::Paused } else { Status::Queued }, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false, inner: e.inner.clone(), added: crate::now(), finished: 0, took: 0,
             }));
             added += 1;
         }
@@ -880,6 +925,9 @@ impl Files {
             let size = fs::metadata(&target).map_or(s.j.size, |m| m.len());
             (s.j.status, s.j.size, s.j.done, s.j.target, s.j.note) = (Status::Done, size, size, Some(target), note);
             (s.j.error, s.j.stale, s.j.finished) = (None, false, crate::now());
+            if s.j.pass.take().is_some() {
+                g.passes.retain(|p| p.0 != j.url);
+            }
             self.store.drop_progress(j.id);
             return;
         }

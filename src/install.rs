@@ -113,6 +113,10 @@ pub fn install() -> io::Result<()> {
             TORRENTS.join(";")
         ),
     )?;
+    // For the extension.
+    let helper = crate::browser::place();
+    fs::create_dir_all(helper.parent().expect("has a folder"))?;
+    fs::write(helper, crate::browser::manifest(&bin))?;
     // So that it's offered for torrents; not every desktop has or needs this.
     let _ = std::process::Command::new("update-desktop-database").arg(home(".local/share/applications")).stderr(std::process::Stdio::null()).status();
     // KDE remembers icons it couldn't find; this is its signal to look again.
@@ -125,7 +129,7 @@ pub fn install() -> io::Result<()> {
 
 /// Removes the program; the download list and settings stay.
 pub fn uninstall() -> io::Result<()> {
-    for f in files().into_iter().chain(PNGS.map(|(size, _)| png(size))).chain([autostart_file()]) {
+    for f in files().into_iter().chain(PNGS.map(|(size, _)| png(size))).chain([autostart_file()]).chain([crate::browser::place()]) {
         gone(&f)?;
     }
     println!("Removed. Your list and settings are still in {}", crate::engine::store::Store::default_dir().display());

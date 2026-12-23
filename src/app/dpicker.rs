@@ -120,6 +120,10 @@ impl DPicker {
         }
     }
 
+    pub fn links(&self) -> &[String] {
+        &self.links
+    }
+
     pub fn set_dest(&mut self, dir: &std::path::Path) {
         self.dest = dir.display().to_string();
         self.recheck();

@@ -1,0 +1,24 @@
+{
+  "manifest_version": 2,
+  "name": "Demuse",
+  "version": "0.1.0",
+  "description": "Hands downloads to Demuse, and adds “Download video” to the right-click menu of YouTube's player.",
+  "icons": { "48": "48.png", "128": "128.png" },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "browser@demuse.app",
+      "strict_min_version": "115.0",
+      "data_collection_permissions": { "required": ["none"] }
+    }
+  },
+  "permissions": ["<all_urls>", "webRequest", "webRequestBlocking", "cookies", "nativeMessaging", "notifications", "storage"],
+  "background": { "scripts": ["background.js"] },
+  "browser_action": { "default_title": "Demuse", "default_icon": { "32": "32.png", "48": "48.png" } },
+  "content_scripts": [
+    {
+      "matches": ["*://*.youtube.com/*"],
+      "js": ["youtube.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

@@ -255,6 +255,11 @@ pub fn quiet(c: &mut Command) -> &mut Command {
     c
 }
 
+/// Starts a program that lives on without this one.
+pub fn apart(c: &mut Command) -> io::Result<()> {
+    c.process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ())
+}
+
 /// Opens a file or folder with whatever the desktop uses for it.
 pub fn open(path: &Path) {
     let run = Command::new("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
@@ -309,6 +314,13 @@ impl Door {
         }
         let _ = fs::remove_file(&path); // left behind by a crash
         Some(Door(UnixListener::bind(path).ok()))
+    }
+
+    /// Passes `message` to the only instance, if there's one.
+    pub fn tell(tag: &str, message: &str) -> bool {
+        use std::io::Write;
+        let path = private_dir().unwrap_or_else(std::env::temp_dir).join(format!("demuse{tag}.sock"));
+        UnixStream::connect(path).and_then(|mut s| s.write_all(message.as_bytes())).is_ok()
     }
 
     /// Waits for the next message; `None` if there won't be any.

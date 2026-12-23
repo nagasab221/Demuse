@@ -125,6 +125,29 @@ Building needs a C++ compiler, CMake and OpenSSL's headers. Extracting uses `7z`
 
 `demuse uninstall` takes it out again.
 
+## Firefox extension
+
+- **Catches downloads.** What Firefox would download opens in Demuse instead, with
+  the login of that site. Demuse is started if it isn't running, and if it can't be
+  reached, Firefox downloads as ever. So it does with what a page made by itself or
+  sent a form for, as those can't be asked for again. A click on the icon switches
+  it off and on.
+- **Download video** in the right-click menu of YouTube's player, also in Shorts.
+
+On Arch and its relatives:
+
+    ./target/release/demuse install      # tells Firefox where Demuse is
+    ./scripts/extension.sh install       # asks for sudo; then restart Firefox
+
+Elsewhere, and on Windows, Firefox only keeps extensions that Mozilla has signed:
+upload `target/demuse.xpi` (made by `./scripts/extension.sh`) at
+[addons.mozilla.org](https://addons.mozilla.org/developers/) with "On your own" and
+open the signed file it gives back. Until then it can be loaded for one session at
+`about:debugging`. For private windows, allow it in Firefox's settings for extensions.
+
+The extension only talks to Demuse on this computer. A site's cookies are kept with
+a download until it's finished.
+
 ## Command line
 
     demuse <link>                        open the window with a link
@@ -148,7 +171,7 @@ makes a release of it.
 
 `src/web` downloads ordinary links and Google Drive, `src/torrent` looks after
 torrents (`native/torrent.cpp` is its way to libtorrent), `src/unpack.rs` extracts
-archives, `src/video` runs yt-dlp, `src/engine` downloads from MEGA, `src/mega` speaks its
+archives, `src/browser.rs` listens to the extension (`extension/`), `src/video` runs yt-dlp, `src/engine` downloads from MEGA, `src/mega` speaks its
 API and crypto, `src/net.rs` is the HTTP and proxy client, `src/app` is the
 window. What differs between Linux and Windows is in `src/sys`. `cargo test` runs everything against local servers: a fake MEGA with fake
 proxies, a web server that misbehaves in many ways, a stand-in for yt-dlp, and pairs of

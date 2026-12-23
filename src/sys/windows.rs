@@ -451,6 +451,17 @@ pub fn quiet(c: &mut Command) -> &mut Command {
     c.creation_flags(CREATE_NO_WINDOW)
 }
 
+/// Starts a program that lives on without this one. Firefox ends all that its
+/// helpers started, unless they say otherwise.
+pub fn apart(c: &mut Command) -> io::Result<()> {
+    use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    if c.creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB).spawn().is_ok() {
+        return Ok(());
+    }
+    c.creation_flags(CREATE_NO_WINDOW).spawn().map(|_| ())
+}
+
 fn execute(what: &Path, with: Option<&str>) -> bool {
     let (what, with) = (wide_path(what), with.map(wide));
     let r = unsafe { ShellExecuteW(null_mut(), null(), what.as_ptr(), with.as_ref().map_or(null(), |w| w.as_ptr()), null(), SW_SHOWNORMAL) };
@@ -615,8 +626,7 @@ impl Door {
     /// that has it and returns `None`.
     pub fn claim(tag: &str, message: &str) -> Option<Door> {
         use std::io::Write;
-        let who = std::env::var("USERNAME").unwrap_or_default().replace('\\', "_");
-        let name = format!("\\\\.\\pipe\\demuse{tag}-{who}");
+        let name = Self::name(tag);
         for _ in 0..40 {
             match OpenOptions::new().write(true).open(&name) {
                 Ok(mut f) => {
@@ -638,6 +648,26 @@ impl Door {
             }
         }
         Some(Door(None))
+    }
+
+    /// Passes `message` to the only instance, if there's one.
+    pub fn tell(tag: &str, message: &str) -> bool {
+        use std::io::Write;
+        for _ in 0..40 {
+            match OpenOptions::new().write(true).open(Self::name(tag)) {
+                Ok(mut f) => {
+                    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+                    return f.write_all(message.as_bytes()).and_then(|_| f.flush()).is_ok();
+                }
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    fn name(tag: &str) -> String {
+        format!("\\\\.\\pipe\\demuse{tag}-{}", std::env::var("USERNAME").unwrap_or_default().replace('\\', "_"))
     }
 
     /// Waits for the next message; `None` if there won't be any.

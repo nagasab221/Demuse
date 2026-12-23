@@ -1,5 +1,7 @@
 #[cfg(feature = "gui")]
 pub mod app;
+#[cfg(feature = "gui")]
+pub mod browser;
 pub mod cli;
 pub mod convert;
 pub mod engine;

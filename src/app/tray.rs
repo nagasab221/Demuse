@@ -327,7 +327,7 @@ impl App {
     fn wait_hidden(&mut self) -> bool {
         match self.inbox.recv() {
             Ok(Msg::Open(link)) => {
-                self.open_link_if_any(&link);
+                self.take_in(&link);
                 true
             }
             Ok(Msg::Toggle) => true,
@@ -344,7 +344,7 @@ impl App {
             let front = self.in_front(ctx);
             let next = match m {
                 Msg::Open(link) => {
-                    self.open_link_if_any(&link);
+                    self.take_in(&link);
                     (!front).then_some(Next::Reopen)
                 }
                 Msg::Toggle if front => Some(Next::Hide),
@@ -378,8 +378,11 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    fn open_link_if_any(&mut self, link: &str) {
-        if !link.trim().is_empty() {
+    /// Opens a link, or something out of the browser.
+    fn take_in(&mut self, link: &str) {
+        if let Some(c) = crate::browser::Caught::read(link) {
+            self.open_caught(c);
+        } else if !link.trim().is_empty() {
             self.open_link(link);
         }
     }

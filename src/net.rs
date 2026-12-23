@@ -482,8 +482,9 @@ impl Conn {
     /// The same with further fields, each ending in a line break.
     pub fn request_with(&mut self, method: &str, path: &str, more: &str, body: Option<&[u8]>, p: Patience) -> Res<Head> {
         let (prefix, host) = (&self.prefix, &self.authority);
+        let agent = if more.contains("User-Agent: ") { String::new() } else { format!("User-Agent: {AGENT}\r\n") };
         let mut req = format!(
-            "{method} {prefix}{path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: keep-alive\r\n{more}"
+            "{method} {prefix}{path} HTTP/1.1\r\nHost: {host}\r\n{agent}Accept: */*\r\nConnection: keep-alive\r\n{more}"
         );
         if let Some(b) = body {
             req += &format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len());

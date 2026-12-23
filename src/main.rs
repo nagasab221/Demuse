@@ -11,6 +11,9 @@ fn main() {
         demuse::sys::terminal();
     }
     let result = match word(0) {
+        // This is how Firefox starts it, for the extension.
+        #[cfg(feature = "gui")]
+        _ if word(1) == demuse::browser::ID => demuse::browser::host(&tag()).map_err(|e| e.to_string()),
         "ls" => cli::ls(word(1)),
         "copies" => cli::copies(word(1)),
         "get" => cli::get(&args[1..]),
@@ -40,7 +43,7 @@ fn main() {
         eprintln!("demuse: {e}");
         // Started from its icon, nobody would see that.
         #[cfg(all(windows, feature = "gui"))]
-        if !matches!(word(0), "ls" | "copies" | "get" | "verify" | "install" | "uninstall") {
+        if !matches!(word(0), "ls" | "copies" | "get" | "verify" | "install" | "uninstall") && word(1) != demuse::browser::ID {
             demuse::sys::alert(&e);
         }
         std::process::exit(1);

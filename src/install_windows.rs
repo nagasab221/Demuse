@@ -87,8 +87,19 @@ pub fn register() -> io::Result<()> {
     reg::set(&format!("{can}\\FileAssociations"), ".torrent", FILE)?;
     reg::set(&format!("{can}\\UrlAssociations"), "magnet", LINK)?;
     reg::set("Software\\RegisteredApplications", "Demuse", &can)?;
+    // For the extension.
+    let helper = helper().ok_or(io::ErrorKind::NotFound)?;
+    std::fs::write(&helper, crate::browser::manifest(&std::env::current_exe()?))?;
+    reg::set(FIREFOX, "", &helper.display().to_string())?;
     sys::associations_changed();
     Ok(())
+}
+
+const FIREFOX: &str = "Software\\Mozilla\\NativeMessagingHosts\\demuse";
+
+/// What tells Firefox where Demuse is.
+fn helper() -> Option<std::path::PathBuf> {
+    Some(std::env::current_exe().ok()?.with_file_name("firefox.json"))
 }
 
 /// Takes all of that back.
@@ -106,6 +117,10 @@ pub fn unregister() -> io::Result<()> {
         reg::remove_key(&k)?;
     }
     reg::remove("Software\\RegisteredApplications", "Demuse")?;
+    reg::remove_key(FIREFOX)?;
+    if let Some(h) = helper() {
+        let _ = std::fs::remove_file(h);
+    }
     sys::associations_changed();
     Ok(())
 }

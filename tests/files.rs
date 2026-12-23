@@ -82,7 +82,8 @@ impl Server {
                 say(&mut out, "200 OK", "Content-Type: text/html; charset=utf-8\r\n", "<html>a page")?;
                 continue;
             }
-            if q.contains_key("cookie") && !h.get("cookie").is_some_and(|c| c.contains("pass=ok")) || q.contains_key("auth") && h.get("authorization").map(String::as_str) != Some("Basic bWU6cHc=") {
+            if q.contains_key("cookie") && !h.get("cookie").is_some_and(|c| c.contains("pass=ok")) || q.contains_key("auth") && h.get("authorization").map(String::as_str) != Some("Basic bWU6cHc=")
+                || q.contains_key("fox") && (h.get("user-agent").map(String::as_str), h.get("referer").map(String::as_str)) != (Some("Fox"), Some("http://a.b/")) {
                 say(&mut out, "401 Unauthorized", "", "")?;
                 continue;
             }
@@ -395,6 +396,26 @@ fn everything_carries_on_after_a_restart() {
     b.files.remove(&b.files.view().rows.iter().map(|r| r.j.id).collect::<Vec<_>>());
     b.wait("tidy folder", |_| b.left_over().is_empty());
     assert!(b.read("a.bin") == f);
+}
+
+/// As with a link from the browser, which was logged in.
+#[test]
+fn asks_like_the_browser_did() {
+    let f = data(3_000_000, 17);
+    let s = Server::start(&[("a.bin", f.clone())]);
+    let b = Bench::new("browser", |_| {});
+    let link = s.link("a.bin?cookie&fox&rate=900000");
+    assert!(matches!(b.files.look(&link, &AtomicBool::new(false)), Err(Trouble::Login)));
+    b.files.trust(&link, demuse::web::Pass { cookies: "127.0.0.1\tFALSE\t/\tFALSE\t0\tpass\tok".into(), referer: "http://a.b/".into(), agent: "Fox".into() });
+    let id = b.add(&link);
+    b.past(id, 300_000);
+    let b = b.again();
+    b.eng.set(|s| s.conns_per_download = 8);
+    b.done();
+    assert!(b.read("a.bin") == f);
+    b.files.shutdown();
+    let list = std::fs::read_to_string(b.dir.join("data/files/downloads.json")).unwrap();
+    assert!(list.contains("a.bin") && !list.contains("pass"), "it's forgotten in the end: {list}");
 }
 
 #[test]

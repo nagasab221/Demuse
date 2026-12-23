@@ -312,6 +312,28 @@ impl App {
         }
     }
 
+    /// Opens what the browser would have downloaded. What's still open from
+    /// before stays, as the browser has let go of that too.
+    fn open_caught(&mut self, c: crate::browser::Caught) {
+        use crate::browser::Kind;
+        if c.kind == Kind::Video {
+            return self.open_link(&c.link);
+        }
+        (self.adding, self.ask, self.tool) = (None, None, None);
+        self.files.trust(&c.link, c.pass);
+        if c.kind == Kind::Torrent {
+            let old = self.tpicker.take().map(|t| t.rest()).unwrap_or_default();
+            self.tpicker = Some(tpicker::TPicker::open(&self.eng, &self.torrents, &self.files, old.into_iter().chain([tpicker::Src::Link(c.link)]).collect(), self.window.clone()));
+            self.front = Side::Torrents;
+            return;
+        }
+        let mut links = self.dpicker.take().map(|d| d.links().to_vec()).unwrap_or_default();
+        links.retain(|l| *l != c.link);
+        links.push(c.link);
+        self.dpicker = Some(dpicker::DPicker::open(&self.eng, &self.files, links, self.window.clone()));
+        self.front = Side::Files;
+    }
+
     /// Where links are waiting for a choice, by [`Side`].
     fn picking(&self) -> [bool; 4] {
         [self.dpicker.is_some(), self.vpicker.is_some(), self.picker.is_some(), self.tpicker.is_some()]

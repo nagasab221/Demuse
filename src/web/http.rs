@@ -176,6 +176,8 @@ impl Jar {
 #[derive(Default)]
 pub struct Session {
     jar: Mutex<Jar>,
+    /// What else a browser said when it asked for this.
+    more: String,
 }
 
 /// Connections that nobody needs right now. Opening one takes longer than
@@ -208,7 +210,13 @@ pub struct Reply {
 
 impl Session {
     pub fn with(jar: Jar) -> Session {
-        Session { jar: Mutex::new(jar) }
+        Session { jar: Mutex::new(jar), more: String::new() }
+    }
+
+    /// Asks the way a browser did.
+    pub fn like(p: &super::Pass) -> Session {
+        let more = [("Referer", &p.referer), ("User-Agent", &p.agent)].iter().filter(|(_, v)| !v.is_empty() && !v.contains(|c: char| c.is_control())).map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+        Session { jar: Mutex::new(Jar::read(&p.cookies)), more }
     }
 
     fn fields(&self, a: &Address, range: Option<(u64, u64)>) -> String {
@@ -219,6 +227,7 @@ impl Session {
         if let Some((from, to)) = range {
             s += &format!("Range: bytes={from}-{to}\r\n");
         }
+        s += &self.more;
         // Packed, a file would arrive changed.
         s + "Accept-Encoding: identity\r\nAccept-Language: en-US,en;q=0.7\r\n"
     }
