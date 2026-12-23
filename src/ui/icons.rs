@@ -31,6 +31,11 @@ pub enum Icon {
     Tick,
     Link,
     Snail,
+    /// A magnet, for torrents.
+    Magnet,
+    /// A box with a lid, for archives.
+    Extract,
+    Up,
 }
 
 /// Draws `icon` about 12 points wide around `c`.
@@ -78,6 +83,25 @@ pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
             p.line_segment([c + vec2(5.7, -1.4) * k, c + vec2(3.9, -4.2) * k], Stroke::new(1.1 * k, color));
             p.line_segment([c + vec2(5.7, -1.4) * k, c + vec2(7.3, -4.4) * k], Stroke::new(1.1 * k, color));
         }
+        Icon::Magnet => {
+            let s = Stroke::new(1.6 * k.sqrt(), color);
+            let round = |r: f32, back: bool| (0..=16).map(move |i| { let i = if back { 16 - i } else { i }; angle(TAU / 2.0 - i as f32 / 16.0 * TAU / 2.0) * r + vec2(0.0, 0.8) });
+            let mut u = vec![vec2(-6.6, -6.8)];
+            u.extend(round(6.6, false));
+            u.extend([vec2(6.6, -6.8), vec2(2.6, -6.8)]);
+            u.extend(round(2.6, true));
+            u.push(vec2(-2.6, -6.8));
+            p.add(Shape::closed_line(u.into_iter().map(|v| c + v * k).collect(), s));
+            for x in [-6.6, 2.6] {
+                p.line_segment([c + vec2(x, -3.2) * k, c + vec2(x + 4.0, -3.2) * k], s);
+            }
+        }
+        Icon::Extract => {
+            line(&[(-6.0, -5.2), (6.0, -5.2), (6.0, -2.0), (-6.0, -2.0), (-6.0, -5.2)]);
+            line(&[(-5.0, -2.0), (-5.0, 5.6), (5.0, 5.6), (5.0, -2.0)]);
+            line(&[(-1.8, 1.0), (1.8, 1.0)]);
+        }
+        Icon::Up => line(&[(-3.4, 1.8), (0.0, -1.6), (3.4, 1.8)]),
         Icon::Tick => line(&[(-4.0, 0.2), (-1.2, 3.0), (4.2, -3.2)]),
         Icon::Pause => {
             for x in [-2.8, 2.8] {

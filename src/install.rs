@@ -42,11 +42,32 @@ pub fn set_autostart(on: bool, hidden: bool) -> io::Result<()> {
     fs::write(
         f,
         format!(
-            "[Desktop Entry]\nType=Application\nName=Demuse\nComment=Download files, videos and MEGA folders\nExec=\"{}\"{}\nIcon=demuse\nTerminal=false\n",
+            "[Desktop Entry]\nType=Application\nName=Demuse\nComment=Download files, torrents, videos and MEGA folders\nExec=\"{}\"{}\nIcon=demuse\nTerminal=false\n",
             bin.display(),
             if hidden { " --hidden" } else { "" }
         ),
     )
+}
+
+/// What a torrent program opens: magnet links and torrent files.
+const TORRENTS: [&str; 2] = ["x-scheme-handler/magnet", "application/x-bittorrent"];
+
+/// Whether the system opens torrents with Demuse. Takes a moment.
+pub fn torrents_open_here() -> bool {
+    TORRENTS.iter().all(|t| {
+        let o = std::process::Command::new("xdg-mime").args(["query", "default", t]).output();
+        o.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "demuse.desktop")
+    })
+}
+
+/// Has the system open torrents with Demuse from now on.
+pub fn open_torrents_here() -> Result<(), String> {
+    let [_, entry, _] = files();
+    if !entry.exists() {
+        return Err("Demuse has to be in the app menu for this. Run “demuse install” first.".into());
+    }
+    let o = std::process::Command::new("xdg-mime").args(["default", "demuse.desktop"]).args(TORRENTS).output().map_err(|e| format!("The system's settings can't be changed: {e}"))?;
+    if o.status.success() && torrents_open_here() { Ok(()) } else { Err("The system didn't take the change. Its own settings have default programs too.".into()) }
 }
 
 /// Deletes a file that may not be there.
@@ -78,10 +99,13 @@ pub fn install() -> io::Result<()> {
     fs::write(
         entry,
         format!(
-            "[Desktop Entry]\nType=Application\nName=Demuse\nGenericName=Download Manager\nComment=Download files, videos and MEGA folders\nExec=\"{}\" %u\nIcon=demuse\nTerminal=false\nCategories=Network;FileTransfer;\nStartupWMClass=demuse\n",
-            bin.display()
+            "[Desktop Entry]\nType=Application\nName=Demuse\nGenericName=Download Manager\nComment=Download files, torrents, videos and MEGA folders\nExec=\"{}\" %u\nIcon=demuse\nTerminal=false\nCategories=Network;FileTransfer;\nMimeType={};\nStartupWMClass=demuse\n",
+            bin.display(),
+            TORRENTS.join(";")
         ),
     )?;
+    // So that it's offered for torrents; not every desktop has or needs this.
+    let _ = std::process::Command::new("update-desktop-database").arg(home(".local/share/applications")).stderr(std::process::Stdio::null()).status();
     // KDE remembers icons it couldn't find; this is its signal to look again.
     let _ = std::process::Command::new("dbus-send")
         .args(["--session", "--type=signal", "/KIconLoader", "org.kde.KIconLoader.iconChanged", "int32:0"])

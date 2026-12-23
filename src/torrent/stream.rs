@@ -16,8 +16,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-/// How far ahead of the player everything is fetched first.
-const AHEAD: u64 = 12 << 20;
+/// How far ahead of the player everything is urgent. What's after that comes in
+/// order.
+const AHEAD: u64 = 2 << 20;
 
 #[derive(Default)]
 pub struct Server {
@@ -235,9 +236,10 @@ impl Torrents {
         let path = j.dest.join(info.path(file, &j.names));
         let (mut at, mut open, piece) = (from, None, info.piece.max(1));
         let mut buf = vec![0u8; 256 * 1024];
+        let last = (f.first + f.size.max(1) - 1) / piece;
         while at < to {
             let n = (f.first + at) / piece;
-            self.wait_for(id, n, (AHEAD / piece).max(3).min(info.pieces.saturating_sub(n)), &s)?;
+            self.wait_for(id, n, (AHEAD / piece).max(2).min(last + 1 - n), last, &s)?;
             let end = ((n + 1) * piece - f.first).min(to);
             let file = match &open {
                 Some(f) => f,
@@ -258,21 +260,27 @@ impl Torrents {
 
     /// Returns once a piece is there, or with an error if nobody waits for it
     /// any more.
-    fn wait_for(&self, id: u64, piece: u64, ahead: u64, s: &TcpStream) -> io::Result<()> {
+    fn wait_for(&self, id: u64, piece: u64, ahead: u64, last: u64, s: &TcpStream) -> io::Result<()> {
         let mut asked = None::<Instant>;
         while !self.have(id, piece) {
             if self.stop.load(Ordering::Relaxed) || !self.lock().jobs.iter().any(|s| s.j.id == id) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            if asked.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
-                asked = Some(Instant::now());
+            if asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
                 let ses = self.lock().session.clone();
-                if let Some(x) = ses {
-                    let _ = x.ask("need", Dict::default().with("id", id).with("from", piece).with("n", ahead));
+                // One that's only just starting isn't known there yet.
+                if ses.is_some_and(|x| x.ask("need", Dict::default().with("id", id).with("from", piece).with("n", ahead).with("last", last)).is_ok()) {
+                    asked = Some(Instant::now());
                 }
             }
             s.set_read_timeout(Some(Duration::from_millis(60)))?;
             if matches!(s.peek(&mut [0u8; 1]), Ok(0)) {
+                // The player jumped somewhere else, so this can wait. Whoever
+                // else is reading asks again soon.
+                let ses = self.lock().session.clone();
+                if let Some(x) = ses {
+                    let _ = x.ask("need", Dict::default().with("id", id).with("clear", true));
+                }
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
         }

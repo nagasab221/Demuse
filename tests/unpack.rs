@@ -115,6 +115,53 @@ fn whatever_goes_wrong_the_archive_stays() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// Free bytes where `d` is.
+fn free(d: &Path) -> u64 {
+    let o = Command::new("df").args(["-B1", "--output=avail"]).arg(d).output().unwrap();
+    String::from_utf8_lossy(&o.stdout).lines().last().unwrap().trim().parse().unwrap()
+}
+
+/// tar itself calls these fine. They're packed so weakly that a wrong byte
+/// only shows in the sum at the end.
+#[test]
+fn a_quietly_damaged_tar_stays() {
+    let d = dir("quiet");
+    std::fs::create_dir(d.join("in")).unwrap();
+    std::fs::write(d.join("in/big"), data(3_000_000, 9)).unwrap();
+    pack(&d.join("in"), &["tar", "-czf", "../a.tar.gz", "big"]);
+    let good = std::fs::read(d.join("a.tar.gz")).unwrap();
+    let mut b = good.clone();
+    b[1_500_000] ^= 1;
+    std::fs::write(d.join("a.tar.gz"), &b).unwrap();
+    let r = go(&d.join("a.tar.gz"), "");
+    assert!(matches!(&r, Err(Trouble::Failed(s)) if s.contains("damaged")), "{r:?}");
+    assert_eq!(names(&d), ["a.tar.gz", "in"]);
+    std::fs::write(d.join("a.tar.gz"), &good).unwrap();
+    assert_eq!(go(&d.join("a.tar.gz"), "").unwrap().folder, d.join("a"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn some_space_has_to_stay_free() {
+    assert!(demuse::unpack::SPARE >= 2 << 30, "a few gigabytes");
+    let d = dir("space");
+    std::fs::create_dir(d.join("in")).unwrap();
+    // Small when packed, and nobody knows before how large it gets.
+    std::fs::write(d.join("in/zeros"), vec![0u8; 400 << 20]).unwrap();
+    pack(&d.join("in"), &["7z", "a", "-mx1", "../a.7z", "zeros"]);
+    pack(&d.join("in"), &["tar", "-czf", "../b.tar.gz", "zeros"]);
+    std::fs::remove_dir_all(d.join("in")).unwrap();
+    let with = |n: &str, spare: u64| unpack(&find(&d.join(n)).unwrap(), "", &Meter { spare, ..Default::default() }, &AtomicBool::new(false), &|_| {});
+    // It would fit, but leave too little.
+    let r = with("a.7z", free(&d) - (200 << 20));
+    assert!(matches!(&r, Err(Trouble::Failed(s)) if s.starts_with("Not enough space") && s.contains("to spare")), "{r:?}");
+    let r = with("b.tar.gz", free(&d) - (200 << 20));
+    assert!(matches!(&r, Err(Trouble::Failed(s)) if s.starts_with("Stopped extracting")), "{r:?}");
+    assert_eq!(names(&d), ["a.7z", "b.tar.gz"], "both kept, and nothing left behind");
+    assert!(with("a.7z", 1 << 20).is_ok() && with("b.tar.gz", 1 << 20).is_ok());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// What the bar shows goes from nothing to everything, whatever does the work.
 #[test]
 fn tells_how_far_it_is() {
@@ -158,6 +205,10 @@ fn nothing_gets_out_of_its_folder() {
     assert_eq!(std::fs::read_to_string(d.join("precious")).unwrap(), "mine", "{r:?}");
     assert!(r.is_err() && names(&d.join("box")) == ["evil.tar"], "{r:?}");
     std::fs::remove_dir_all(&d).unwrap();
+}
+
+fn srv_parts(d: &Path) -> usize {
+    names(d).iter().filter(|n| n.starts_with("set.7z")).count()
 }
 
 /// The list keeps pointing to what came out, also after a restart.
@@ -209,6 +260,9 @@ fn the_list_follows_and_does_it_by_itself() {
     assert_eq!((row(&f, 1).j.target, row(&f, 2).j.target), (Some(down.join("Stuff")), Some(down.join("Stuff (2)"))));
 
     // Two parts from a real server: only after the last one, and by itself.
+    // At first there's too little space, which counts then as well.
+    let u = { u.shutdown(); Unpacker::start_with(store(""), eng.clone(), f.clone(), t.clone(), u64::MAX / 4) };
+    std::thread::sleep(Duration::from_millis(600));
     std::fs::create_dir(d.join("srv")).unwrap();
     pack(&d.join("in"), &["7z", "a", "-v1500k", "../srv/set.7z", "Stuff"]);
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -236,6 +290,12 @@ fn the_list_follows_and_does_it_by_itself() {
     std::thread::sleep(Duration::from_millis(1200));
     assert!(u.view().is_empty() && !row(&f, 3).j.extracted, "it waits for the second");
     HOLD.store(false, Ordering::Relaxed);
+    wait("space isn't looked at", &|| u.view().values().any(|s| matches!(s, State::Failed(e) if e.starts_with("Not enough space"))));
+    assert!(srv_parts(&down) == 2 && !row(&f, 3).j.extracted && row(&f, 3).j.status == Status::Done, "the archive is kept");
+    let list = u.view().into_iter().next().unwrap().0;
+    u.shutdown();
+    let u = Unpacker::start(store(""), eng.clone(), f.clone(), t.clone());
+    u.add(list.0, list.1, None);
     wait("the set isn't extracted", &|| row(&f, 3).j.extracted && row(&f, 4).j.extracted);
     assert_eq!(row(&f, 4).j.target, Some(down.join("Stuff (3)")));
     assert_eq!(names(&down), ["Stuff", "Stuff (2)", "Stuff (3)"]);

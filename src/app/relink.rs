@@ -45,7 +45,7 @@ fn share(k: &Kin) -> String {
 impl App {
     /// A question is open, so keys and links aren't for the page behind it.
     pub(super) fn asking(&self) -> bool {
-        self.removing.is_some() || self.relink.is_some() || self.ask.is_some()
+        self.removing.is_some() || self.relink.is_some() || self.ask.is_some() || self.prompt.is_some()
     }
 
     pub(super) fn continue_question(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -86,6 +86,7 @@ impl App {
             Side::Files => self.settle_files(&ask, yes),
             Side::Videos => self.settle_videos(&ask, yes),
             Side::Mega => self.settle_mega(&ask, yes),
+            Side::Torrents => {}
         }
         if !yes && !apart {
             self.close_picker(ask.side);
@@ -97,6 +98,7 @@ impl App {
             Side::Files => self.dpicker = None,
             Side::Videos => self.vpicker = None,
             Side::Mega => self.picker = None,
+            Side::Torrents => self.tpicker = None,
         }
     }
 
@@ -167,6 +169,7 @@ impl App {
                     Side::Files => files.relink(id, &text, &cancel),
                     Side::Videos => vids.relink(id, &text, &cancel),
                     Side::Mega => eng.relink(id, &text, &cancel),
+                    Side::Torrents => Err("Torrents don't need another link".into()),
                 });
                 ctx.request_repaint();
             });

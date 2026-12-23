@@ -159,12 +159,14 @@ struct Slot {
     /// The file that's being played, and how far its beginning is in percent
     /// while that's missing.
     playing: Option<(usize, Option<u32>)>,
+    /// Whether there are archives in it, and something to play.
+    has: Option<(bool, bool)>,
 }
 
 impl Slot {
     fn new(j: Job) -> Slot {
         let now = Instant::now();
-        Slot { j, mode: Mode::Out, info: None, live: Live::default(), speed: 0.0, up: 0.0, counted: None, fed: now, saved: now, checking: None, recheck: false, todo: None, work: None, after: None, peers: vec![], playing: None }
+        Slot { j, mode: Mode::Out, info: None, live: Live::default(), speed: 0.0, up: 0.0, counted: None, fed: now, saved: now, checking: None, recheck: false, todo: None, work: None, after: None, peers: vec![], playing: None, has: None }
     }
 
     fn open(&self) -> bool {
@@ -289,6 +291,9 @@ pub struct Row {
     pub again: Option<u64>,
     /// Data comes and goes right now, or it waits for others to connect.
     pub running: bool,
+    /// There are archives in it, and something to play.
+    pub packed: bool,
+    pub film: bool,
 }
 
 impl Row {
@@ -580,6 +585,7 @@ impl Torrents {
         let Some(s) = g.jobs.iter_mut().find(|s| s.j.id == id) else { return };
         let Some(info) = self.info(s) else { return };
         s.j.prio = prio.into();
+        s.has = None;
         s.j.size = info.wanted(prio);
         s.j.done = (0..info.files.len()).filter(|i| wants(prio, *i)).map(|i| s.j.files.get(i).copied().unwrap_or(0)).sum::<u64>().min(s.j.size);
         if s.j.status.0 == Status::Done && s.j.done < s.j.size && s.j.extracted.is_none() {
@@ -706,8 +712,13 @@ impl Torrents {
     }
 
     pub fn view(&self) -> View {
-        let g = self.lock();
+        let mut g = self.lock();
         let now = Instant::now();
+        for s in g.jobs.iter_mut().filter(|s| s.has.is_none() && s.j.known) {
+            let Some(i) = self.info(s) else { continue };
+            let wanted = || i.files.iter().enumerate().filter(|(n, f)| !f.pad && wants(&s.j.prio, *n)).map(|f| f.1.path.as_str());
+            s.has = Some((wanted().any(crate::unpack::is_archive), wanted().any(|p| stream::kind(p).is_some())));
+        }
         View {
             rows: g.jobs.iter().map(|s| Row {
                 j: Job { files: vec![], names: vec![], prio: String::new(), ..s.j.clone() },
@@ -715,9 +726,11 @@ impl Torrents {
                 up: s.up,
                 live: s.live.clone(),
                 task: s.work.as_ref().map(|w| (w.what, w.part.load(Ordering::Relaxed))).or(s.checking.map(|n| ("Checking", n)))
-                    .or(s.playing.and_then(|p| p.1).filter(|_| s.j.status.0 == Status::Active).map(|n| ("Ready to play", n))),
+                    .or(s.playing.and_then(|p| p.1).filter(|_| s.j.status.0 == Status::Active).map(|n| ("Buffering", n))),
                 again: s.after.filter(|_| s.j.status.0 == Status::Queued).map(|t| t.saturating_duration_since(now).as_secs() + 1),
                 running: matches!(s.mode, Mode::Run | Mode::Share | Mode::Look),
+                packed: s.has.is_some_and(|h| h.0),
+                film: s.has.is_some_and(|h| h.1),
             }).collect(),
             speed: g.speed,
             up: g.up,
@@ -1260,7 +1273,12 @@ impl Torrents {
             r => (r as f64 - others).max(r as f64 / 2.0) as u64,
         };
         if let Some(x) = &ses {
-            let c = Dict::default().with("download_rate_limit", ours);
+            // What was asked for in advance has to come before a jump in a film
+            // takes effect.
+            let plays = g.jobs.iter().any(|s| s.playing.is_some() && s.mode == Mode::Run);
+            // With a limit, a fast peer's share is saved up for twenty ticks and
+            // then comes at once, so those have to be short.
+            let c = Dict::default().with("download_rate_limit", ours).with("request_queue_time", if plays || ours > 0 { 1i64 } else { 3 }).with("tick_interval", if ours > 0 { 100i64 } else { 500 });
             if !c.but(&g.told).is_empty() {
                 let _ = x.ask("settings", Dict::default().with("set", c.clone()));
                 g.told = std::mem::take(&mut g.told).over(&c);

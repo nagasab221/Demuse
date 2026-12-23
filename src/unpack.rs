@@ -67,8 +67,9 @@ fn parse(name: &str) -> Option<(&str, Kind, u32)> {
     }
 }
 
+/// Whether that's an archive, or a part of one, by its name or path.
 pub fn is_archive(name: &str) -> bool {
-    parse(name).is_some()
+    parse(name.rsplit('/').next().unwrap_or(name)).is_some()
 }
 
 /// Whether two names are parts of one archive.
@@ -117,11 +118,21 @@ pub enum Trouble {
     Failed(String),
 }
 
+/// What has to stay free on the disk besides what's extracted.
+pub const SPARE: u64 = 3 << 30;
+
 /// How far extracting is, in bytes. The size is 0 until it's known.
-#[derive(Default)]
 pub struct Meter {
     pub done: AtomicU64,
     pub size: AtomicU64,
+    /// See [`SPARE`].
+    pub spare: u64,
+}
+
+impl Default for Meter {
+    fn default() -> Meter {
+        Meter { done: AtomicU64::new(0), size: AtomicU64::new(0), spare: SPARE }
+    }
 }
 
 impl Meter {
@@ -210,8 +221,10 @@ fn list(seven: &Path, a: &Archive, password: &str) -> Result<Listing, Trouble> {
 }
 
 /// Runs a program to its end, unless it's to stop. What's fed to it counts as
-/// progress, or else what it writes.
-fn run(mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBool) -> Result<(i32, String), Trouble> {
+/// progress, or else what it writes. It's also stopped when less than `least`
+/// is free where it works: other downloads need space too, and not every
+/// archive tells how large it gets.
+fn run(mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBool, (work, least): (&Path, u64)) -> Result<(i32, String), Trouble> {
     c.stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| Trouble::Failed(format!("The program for extracting doesn't start: {e}")))?;
     let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
@@ -260,6 +273,12 @@ fn run(mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBoo
                 stop.store(true, Ordering::Relaxed);
                 break Err(Trouble::Cancelled);
             }
+            if let Some(free) = free_space(work).filter(|f| *f < least) {
+                let _ = child.kill();
+                let _ = child.wait();
+                stop.store(true, Ordering::Relaxed);
+                break Err(Trouble::Failed(format!("Stopped extracting, as only {} is left on the disk. The archive was kept.", crate::fmt::size(free))));
+            }
             match child.try_wait() {
                 Ok(Some(st)) => break Ok(st.code().unwrap_or(-1)),
                 Ok(None) => {
@@ -277,19 +296,30 @@ fn run(mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBoo
     })
 }
 
+/// What's in a folder.
+#[derive(Default, PartialEq, Clone, Copy)]
+struct Got {
+    files: usize,
+    bytes: u64,
+    links: usize,
+}
+
 /// Counts files, and makes sure that every folder can be moved and removed.
-fn tame(dir: &Path) -> std::io::Result<usize> {
+fn tame(dir: &Path) -> std::io::Result<Got> {
     use std::os::unix::fs::PermissionsExt;
-    let mut n = 0;
+    let mut n = Got::default();
     for f in fs::read_dir(dir)?.flatten() {
         if f.file_type()?.is_dir() {
             let mode = f.metadata()?.permissions().mode();
             if mode & 0o700 != 0o700 {
                 fs::set_permissions(f.path(), fs::Permissions::from_mode(mode | 0o700))?;
             }
-            n += tame(&f.path())?;
+            let i = tame(&f.path())?;
+            n = Got { files: n.files + i.files, bytes: n.bytes + i.bytes, links: n.links + i.links };
         } else {
-            n += 1;
+            n.files += 1;
+            n.bytes += f.metadata()?.len();
+            n.links += f.file_type()?.is_symlink() as usize;
         }
     }
     Ok(n)
@@ -303,32 +333,57 @@ fn settle(dir: &Path) -> std::io::Result<()> {
     if unsafe { libc::syncfs(f.as_raw_fd()) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+/// Compares what's in a gzip file with its checksum, which tar doesn't do:
+/// it would call a damaged one fine.
+fn gzip_sound(p: &Path, seven: Option<&PathBuf>, meter: &Meter, cancel: &AtomicBool, work: &Path) -> Result<bool, Trouble> {
+    // gzip's 2 is a mere warning, such as about zeros after the end; 7-Zip's isn't.
+    let (p7, fine) = match (program(&["gzip"]), seven) {
+        (Some(g), _) => ((g, "-t"), 2),
+        (_, Some(s)) => ((s.clone(), "t"), 0),
+        _ => return Err(Trouble::Failed("This needs the program gzip".into())),
+    };
+    let mut c = Command::new(p7.0);
+    c.arg(p7.1).arg("--").arg(p);
+    let code = run(c, None, meter, cancel, (work, 0))?.0;
+    Ok(code == 0 || code == fine)
+}
+
 /// Extracts an archive into a new folder next to it, and then deletes it.
+/// That's the one way to do it, asked for or not: with enough space, and only
+/// after everything came out and is safely on the disk.
 /// `temp` hears of the folder it works in.
 pub fn unpack(a: &Archive, password: &str, meter: &Meter, cancel: &AtomicBool, temp: &dyn Fn(&Path)) -> Result<Done, Trouble> {
     let dir = a.first.parent().unwrap_or(Path::new("/"));
     let fail = |e: std::io::Error| Trouble::Failed(disk_error(&e, dir));
     let seven = program(&["7z", "7zz", "7za"]);
     let mut files = 1;
+    let mut exact = false;
     let mut size: u64 = a.all.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
     if let Some(s) = seven.as_ref().filter(|_| a.kind != Kind::Tar) {
         let l = list(s, a, password)?;
-        (files, size) = (l.files, l.size);
+        (files, size, exact) = (l.files, l.size, true);
         if files == 0 {
             return Err(Trouble::Failed("There's nothing in this archive".into()));
         }
     }
-    if let Some(free) = free_space(dir).filter(|f| *f < size) {
-        return Err(Trouble::Failed(format!("Not enough space to extract: needs {}, {} free", crate::fmt::size(size), crate::fmt::size(free))));
+    if let Some(free) = free_space(dir).filter(|f| *f < size.saturating_add(meter.spare)) {
+        let s = crate::fmt::size;
+        return Err(Trouble::Failed(format!("Not enough space to extract: needs {} and {} to spare, {} free", s(size), s(meter.spare), s(free))));
     }
+    // One of unknown size may take what there is, except for the spare part.
+    let least = if exact { meter.spare / 3 } else { meter.spare };
     meter.done.store(0, Ordering::Relaxed);
     meter.size.store(size, Ordering::Relaxed);
     let work = dir.join(format!("{TEMP}{:08x}", fastrand::u32(..)));
     temp(&work);
     fs::create_dir(&work).map_err(fail)?;
-    let r = fill(a, seven, password, meter, cancel, &work, files).and_then(|w| Ok((put(a, &work).map_err(fail)?, w)));
+    let r = fill(a, seven, password, meter, cancel, (&work, least), (files, if exact { size } else { 0 })).and_then(|(w, got)| Ok((put(a, &work).map_err(fail)?, w, got)));
     let _ = fs::remove_dir_all(&work);
-    let (folder, mut warning) = r?;
+    let (folder, mut warning, got) = r?;
+    // The archive goes only if all of it is where it's supposed to be.
+    if warning.is_none() && !(tame(&folder).is_ok_and(|g| g == got) && settle(dir).is_ok()) {
+        warning = Some("Extracted, but the archive was kept, as the files couldn't be checked".into());
+    }
     if warning.is_none() {
         for f in &a.all {
             if let Err(e) = fs::remove_file(f) {
@@ -339,8 +394,11 @@ pub fn unpack(a: &Archive, password: &str, meter: &Meter, cancel: &AtomicBool, t
     Ok(Done { folder, warning })
 }
 
-/// Has a program extract into `work`; returns what it warned about.
-fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, meter: &Meter, cancel: &AtomicBool, work: &Path, files: usize) -> Result<Option<String>, Trouble> {
+/// Has a program extract into `room`; returns what it warned about, and what
+/// came out.
+#[allow(clippy::too_many_arguments)]
+fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, meter: &Meter, cancel: &AtomicBool, room: (&Path, u64), (files, bytes): (usize, u64)) -> Result<(Option<String>, Got), Trouble> {
+    let work = room.0;
     let last = a.first.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let (code, said) = match (a.kind, seven) {
         (Kind::Tar, _) => {
@@ -351,26 +409,26 @@ fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, meter: &Meter, canc
                 c.args(match last.as_str() { "gz" | "tgz" => vec!["-z"], "xz" | "txz" => vec!["-J"], "bz2" | "tbz2" => vec!["-j"], "zst" | "tzst" => vec!["--zstd"], _ => vec![] });
             }
             c.args(["-x", "--no-same-owner", "-f", "-"]).current_dir(work);
-            run(c, Some(fs::File::open(&a.first).map_err(|e| Trouble::Failed(disk_error(&e, work)))?), meter, cancel)?
+            run(c, Some(fs::File::open(&a.first).map_err(|e| Trouble::Failed(disk_error(&e, work)))?), meter, cancel, room)?
         }
         (_, Some(p)) => {
             let mut c = Command::new(p);
             let mut o = std::ffi::OsString::from("-o");
             o.push(work);
             c.args(["x", "-y", "-aou", "-bsp1", "-bso0"]).arg(o).arg(format!("-p{password}")).arg("--").arg(&a.first);
-            run(c, None, meter, cancel)?
+            run(c, None, meter, cancel, room)?
         }
         (Kind::Rar | Kind::RarPart, None) => {
             let p = program(&["unrar"]).ok_or(Trouble::Failed("This needs the program 7-Zip (package 7zip)".into()))?;
             let mut c = Command::new(p);
             c.args(["x", "-y", "-or", "-idcdn"]).arg(if password.is_empty() { "-p-".to_string() } else { format!("-p{password}") }).arg("--").arg(&a.first).arg(work.join(""));
-            run(c, None, meter, cancel)?
+            run(c, None, meter, cancel, room)?
         }
         (Kind::Zip, None) if a.all.len() == 1 && password.is_empty() => {
             let p = program(&["bsdtar"]).ok_or(Trouble::Failed("This needs the program 7-Zip (package 7zip)".into()))?;
             let mut c = Command::new(p);
             c.args(["-x", "--no-same-owner", "-f"]).arg(&a.first).current_dir(work);
-            run(c, None, meter, cancel)?
+            run(c, None, meter, cancel, room)?
         }
         _ => return Err(Trouble::Failed("This needs the program 7-Zip (package 7zip)".into())),
     };
@@ -381,14 +439,21 @@ fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, meter: &Meter, canc
         let why = complaint(&said);
         return Err(Trouble::Failed(format!("Couldn't be extracted, so the archive was kept: {why}")));
     }
+    if a.kind == Kind::Tar && matches!(last.as_str(), "gz" | "tgz") && !gzip_sound(&a.first, program(&["7z", "7zz", "7za"]).as_ref(), meter, cancel, work)? {
+        return Err(Trouble::Failed("Couldn't be extracted, so the archive was kept: it's damaged".into()));
+    }
     meter.reach(u64::MAX);
     let bad = |e: std::io::Error| Trouble::Failed(disk_error(&e, work));
     let got = tame(work).map_err(bad)?;
-    if got < files {
-        return Err(Trouble::Failed(format!("Only {got} of {files} files came out of the archive, so it was kept")));
+    if got.files < files {
+        return Err(Trouble::Failed(format!("Only {} of {files} files came out of the archive, so it was kept", got.files)));
+    }
+    // Links count differently from what they lead to.
+    if got.bytes < bytes && got.links == 0 {
+        return Err(Trouble::Failed(format!("Only {} of {} came out of the archive, so it was kept", crate::fmt::size(got.bytes), crate::fmt::size(bytes))));
     }
     settle(work).map_err(bad)?;
-    Ok((code == 1).then(|| format!("Extracted, but the archive was kept, as something was odd about it: {}", complaint(&said))))
+    Ok(((code == 1).then(|| format!("Extracted, but the archive was kept, as something was odd about it: {}", complaint(&said))), got))
 }
 
 /// Gives what came out its place: a folder of its own, or the one that
@@ -402,7 +467,6 @@ fn put(a: &Archive, work: &Path) -> std::io::Result<PathBuf> {
     };
     let to = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name} ({n})"))).map(|n| dir.join(n)).find(|p| fs::symlink_metadata(p).is_err()).expect("some number is free");
     fs::rename(from, &to)?;
-    let _ = settle(dir);
     Ok(to)
 }
 
@@ -449,6 +513,8 @@ pub struct Unpacker {
     files: Arc<Files>,
     torrents: Arc<Torrents>,
     store: Store,
+    /// See [`SPARE`].
+    spare: u64,
     stop: AtomicBool,
 }
 
@@ -462,13 +528,18 @@ struct Item {
 
 impl Unpacker {
     pub fn start(store: Store, eng: Arc<Engine>, files: Arc<Files>, torrents: Arc<Torrents>) -> Arc<Unpacker> {
+        Self::start_with(store, eng, files, torrents, SPARE)
+    }
+
+    /// The same with another idea of what has to stay free.
+    pub fn start_with(store: Store, eng: Arc<Engine>, files: Arc<Files>, torrents: Arc<Torrents>, spare: u64) -> Arc<Unpacker> {
         // Begun when Demuse was stopped the hard way.
         if let Some(d) = store.load::<PathBuf>(NOTE).filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(TEMP))) {
             let _ = tame(&d);
             let _ = fs::remove_dir_all(d);
         }
         let _ = fs::remove_file(store.dir.join(NOTE));
-        let me = Arc::new(Unpacker { tasks: Mutex::default(), known: Mutex::default(), eng, files, torrents, store, stop: AtomicBool::new(false) });
+        let me = Arc::new(Unpacker { tasks: Mutex::default(), known: Mutex::default(), eng, files, torrents, store, spare, stop: AtomicBool::new(false) });
         let u = me.clone();
         spawn("unpacker", move || u.manage());
         let u = me.clone();
@@ -602,7 +673,7 @@ impl Unpacker {
         let (n, mut last, mut warning) = (archives.len(), None, None);
         for (k, path) in archives.iter().enumerate() {
             let a = find(path).map_err(Trouble::Failed)?;
-            let own = Meter::default();
+            let own = Meter { spare: self.spare, ..Default::default() };
             let mut tries = vec![password.to_string()];
             if password.is_empty() {
                 tries.extend(self.known.lock().unwrap().iter().rev().cloned());

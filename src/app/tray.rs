@@ -2,13 +2,11 @@
 //! while the downloads carry on. Wayland can't hide or raise a window, so
 //! "hiding" closes it and "showing" opens it anew, around the same [`App`].
 
-use super::App;
-use crate::engine::{Brief, Engine};
+use super::{App, Parts};
+use crate::engine::Brief;
 use crate::fmt;
 use crate::power::Power;
 use crate::single;
-use crate::video::Videos;
-use crate::web::Files;
 use eframe::egui;
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, StandardItem};
@@ -59,9 +57,7 @@ struct Tray {
     post: Post,
     icons: Vec<Icon>,
     shown: Arc<AtomicBool>,
-    eng: Arc<Engine>,
-    vids: Arc<Videos>,
-    files: Arc<Files>,
+    parts: Parts,
     now: Now,
 }
 
@@ -113,10 +109,10 @@ impl ksni::Tray for Tray {
         } else if self.now.busy {
             menu.push(item("Pause downloads", "media-playback-pause", |t| t.pause(true)));
         }
-        menu.push(CheckmarkItem { label: "Snail mode".into(), checked: self.now.snail, activate: Box::new(|t: &mut Self| { t.eng.set(|s| s.snail = !s.snail); t.refresh() }), ..Default::default() }.into());
+        menu.push(CheckmarkItem { label: "Snail mode".into(), checked: self.now.snail, activate: Box::new(|t: &mut Self| { t.parts.eng.set(|s| s.snail = !s.snail); t.refresh() }), ..Default::default() }.into());
         match self.now.power {
-            Some(Power::Sleep) => menu.push(item("Don't sleep when finished", "dialog-cancel", |t| t.eng.set_power(None))),
-            Some(Power::ShutDown) => menu.push(item("Don't shut down when finished", "dialog-cancel", |t| t.eng.set_power(None))),
+            Some(Power::Sleep) => menu.push(item("Don't sleep when finished", "dialog-cancel", |t| t.parts.eng.set_power(None))),
+            Some(Power::ShutDown) => menu.push(item("Don't shut down when finished", "dialog-cancel", |t| t.parts.eng.set_power(None))),
             None => {}
         }
         menu.extend([MenuItem::Separator, item("Quit", "application-exit", |t| t.post.send(Msg::Quit))]);
@@ -133,27 +129,28 @@ impl ksni::Tray for Tray {
 
 impl Tray {
     fn pause(&mut self, on: bool) {
-        self.eng.pause_all(on);
-        self.vids.pause_all(on);
-        self.files.pause_all(on);
+        self.parts.eng.pause_all(on);
+        self.parts.vids.pause_all(on);
+        self.parts.files.pause_all(on);
+        self.parts.torrents.pause_all(on);
         self.refresh();
     }
 
     fn refresh(&mut self) {
-        self.now = Now::of(&brief(&self.eng, &self.vids, &self.files), self.eng.with_settings(|s| s.snail));
+        self.now = Now::of(&brief(&self.parts), self.parts.eng.with_settings(|s| s.snail));
         if let Some(c) = &*self.post.ctx.lock().unwrap_or_else(|p| p.into_inner()) {
             c.request_repaint();
         }
     }
 }
 
-/// All three lists taken together.
-fn brief(eng: &Engine, vids: &Videos, files: &Files) -> Brief {
-    let mut b = eng.brief();
-    let held = eng.with_settings(|s| [s.videos_paused, s.downloads_paused]);
+/// All lists taken together.
+fn brief(p: &Parts) -> Brief {
+    let mut b = p.eng.brief();
+    let held = p.eng.with_settings(|s| [s.videos_paused, s.downloads_paused, s.torrents_paused]);
     // Only paused if everything that has something to do is.
     let mut paused = if b.files > 0 { Some(b.paused) } else { None };
-    for ((speed, average, left, n), held) in [vids.brief(), files.brief()].into_iter().zip(held) {
+    for ((speed, average, left, n), held) in [p.vids.brief(), p.files.brief(), p.torrents.brief()].into_iter().zip(held) {
         if n > 0 {
             paused = Some(paused.unwrap_or(true) && held);
         }
@@ -168,11 +165,11 @@ fn brief(eng: &Engine, vids: &Videos, files: &Files) -> Brief {
 
 /// Keeps the icon's words current, and brings the window up before the
 /// computer sleeps or shuts down, so that can still be stopped.
-fn keep_current(tray: ksni::blocking::Handle<Tray>, eng: Arc<Engine>, vids: Arc<Videos>, files: Arc<Files>, post: Post) {
+fn keep_current(tray: ksni::blocking::Handle<Tray>, parts: Parts, post: Post) {
     let (mut said, mut warned) = (Now::default(), false);
     while !tray.is_closed() {
-        let b = brief(&eng, &vids, &files);
-        let now = Now::of(&b, eng.with_settings(|s| s.snail));
+        let b = brief(&parts);
+        let now = Now::of(&b, parts.eng.with_settings(|s| s.snail));
         if now != said {
             said = now.clone();
             tray.update(move |t| t.now = now);
@@ -181,6 +178,11 @@ fn keep_current(tray: ksni::blocking::Handle<Tray>, eng: Arc<Engine>, vids: Arc<
             post.send(Msg::Open(String::new()));
         }
         warned = b.power_in.is_some();
+        // Torrent files that turned up in the watched folder.
+        let new = parts.torrents.take_incoming();
+        if !new.is_empty() {
+            post.send(Msg::Open(new.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n")));
+        }
         std::thread::sleep(Duration::from_secs(1));
     }
 }
@@ -190,7 +192,7 @@ fn icon(png: &[u8]) -> egui::IconData {
 }
 
 /// Runs Demuse until it's quit. `hidden` starts it with the tray icon only.
-pub fn run(eng: Arc<Engine>, vids: Arc<Videos>, files: Arc<Files>, link: Option<String>, inbox: single::Inbox, hidden: bool) -> Result<(), String> {
+pub fn run(parts: Parts, link: Option<String>, inbox: single::Inbox, hidden: bool) -> Result<(), String> {
     let (tx, rx) = channel();
     let post = Post { tx, ctx: Default::default() };
     let p = post.clone();
@@ -200,17 +202,17 @@ pub fn run(eng: Arc<Engine>, vids: Arc<Videos>, files: Arc<Files>, link: Option<
         Icon { width: i.width as i32, height: i.height as i32, data: i.rgba.chunks_exact(4).flat_map(|c| [c[3], c[0], c[1], c[2]]).collect() }
     };
     let shown = Arc::new(AtomicBool::new(true));
-    let tray = Tray { post: post.clone(), icons: ICONS.iter().map(argb).collect(), shown: shown.clone(), eng: eng.clone(), vids: vids.clone(), files: files.clone(), now: Now::of(&brief(&eng, &vids, &files), eng.with_settings(|s| s.snail)) };
+    let tray = Tray { post: post.clone(), icons: ICONS.iter().map(argb).collect(), shown: shown.clone(), parts: parts.clone(), now: Now::of(&brief(&parts), parts.eng.with_settings(|s| s.snail)) };
     let tray = tray.assume_sni_available(true).spawn();
     match &tray {
         Ok(t) => {
-            let (t, e, v, f, p) = (t.clone(), eng.clone(), vids.clone(), files.clone(), post.clone());
-            std::thread::spawn(move || keep_current(t, e, v, f, p));
+            let (t, parts, p) = (t.clone(), parts.clone(), post.clone());
+            std::thread::spawn(move || keep_current(t, parts, p));
         }
         Err(_) => shown.store(false, Ordering::Relaxed),
     }
 
-    let app = Rc::new(RefCell::new(App::new(eng.clone(), vids.clone(), files.clone(), link, rx, post.ctx.clone(), shown)));
+    let app = Rc::new(RefCell::new(App::new(parts.clone(), link, rx, post.ctx.clone(), shown)));
     let mut result = Ok(());
     let mut open = !hidden;
     loop {
@@ -237,9 +239,14 @@ pub fn run(eng: Arc<Engine>, vids: Arc<Videos>, files: Arc<Files>, link: Option<
             Next::Hide => open = false,
         }
     }
-    vids.shutdown();
-    files.shutdown();
-    eng.shutdown();
+    // Side by side, as each may take a moment.
+    std::thread::scope(|s| {
+        s.spawn(|| parts.unpacker.shutdown());
+        s.spawn(|| parts.vids.shutdown());
+        s.spawn(|| parts.files.shutdown());
+        s.spawn(|| parts.torrents.shutdown());
+    });
+    parts.eng.shutdown();
     if let Ok(t) = tray {
         t.shutdown().wait();
     }
@@ -254,7 +261,7 @@ fn options() -> eframe::NativeOptions {
             .with_icon(icon(ICONS[2]))
             .with_decorations(false)
             .with_inner_size([860.0, 560.0])
-            .with_min_inner_size([660.0, 320.0]),
+            .with_min_inner_size([660.0, 372.0]),
         ..Default::default()
     };
     // Waiting for the screen would hang for as long as the window is minimized

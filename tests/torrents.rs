@@ -182,11 +182,15 @@ fn survives_a_restart_and_obeys_the_limits() {
     let rate = (d.row(id).j.got - n) as f64 / t.elapsed().as_secs_f64();
     assert!((150e3..450e3).contains(&rate), "{rate} instead of 307200");
     d.eng.set(|x| x.snail = true);
-    // One very fast neighbour gets its share in a few large helpings.
-    let (n, t) = (d.row(id).j.got, Instant::now());
-    std::thread::sleep(Duration::from_secs(9));
-    let rate = (d.row(id).j.got - n) as f64 / t.elapsed().as_secs_f64();
-    assert!(rate < 90e3, "{rate} in snail mode");
+    // What was on its way still comes. Then it's slow, and evenly so.
+    std::thread::sleep(Duration::from_millis(3500));
+    let (from, mut last, mut most) = (d.row(id).j.got, d.row(id).j.got, 0);
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_secs(1));
+        let n = d.row(id).j.got;
+        (most, last) = (most.max(n - last), n);
+    }
+    assert!((60 << 10..400 << 10).contains(&(last - from)) && most < 130 << 10, "{} in 8 seconds of snail mode, {most} in one", last - from);
     assert!(d.t.detail(id, Part::Peers).peers.iter().any(|p| p.progress == 1_000_000), "the other one has all of it");
 
     d.t.pause(&[id]);
@@ -264,19 +268,20 @@ fn a_magnet_link_and_nothing_overwritten() {
 
 #[test]
 fn moves_renames_and_plays_on_the_way() {
-    let a = data(2_500_000, 7);
+    let a = data(24_000_000, 7);
     let tor = make("Film", &[("film.mkv", &a), ("info.txt", b"hello")], &["udp://127.0.0.1:9/announce"]);
     let (s, d) = (Demuse::new("seed4"), Demuse::new("get4"));
     s.put("Film/film.mkv", &a);
     s.put("Film/info.txt", b"hello");
     s.share(&tor);
-    d.eng.set(|x| x.limit = 500 * 1024);
+    // The whole takes 24 seconds at this speed.
+    d.eng.set(|x| x.limit = 1000 * 1024);
     let id = d.t.add(New { later: true, ..d.new_one(&tor, Some(&s)) }).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert!(d.row(id).j.status.0 == Status::Paused && !d.down().exists());
     assert_eq!(d.t.film(id), Some(0));
 
-    // A player asks for its end right away, long before that would come.
+    // A player jumps to where it would be only after 16 seconds.
     let link = d.t.link(id, 0).unwrap();
     let (host, path) = link.strip_prefix("http://").unwrap().split_once('/').unwrap();
     let get = |range: &str| {
@@ -288,11 +293,11 @@ fn moves_renames_and_plays_on_the_way() {
         b.split_off(at)
     };
     let t = Instant::now();
-    assert_eq!(get("2400000-"), a[2_400_000..]);
+    assert!(get("16000000-16299999") == a[16_000_000..16_300_000]);
     let r = d.row(id);
-    assert!(t.elapsed() < Duration::from_secs(9) && r.j.status.0 == Status::Active && r.j.done < 2_000_000, "took {:?} at {}", t.elapsed(), r.j.done);
+    assert!(t.elapsed() < Duration::from_secs(7) && r.j.status.0 == Status::Active && r.j.done < 10_000_000, "took {:?} at {}", t.elapsed(), r.j.done);
     d.eng.set(|x| x.limit = 0);
-    assert_eq!(get("0-2499999"), a);
+    assert!(get("0-23999999") == a);
     let mut c = std::net::TcpStream::connect(host).unwrap();
     c.write_all(b"GET /guess/film.mkv HTTP/1.1\r\n\r\n").unwrap();
     let mut b = String::new();

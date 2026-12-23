@@ -379,7 +379,22 @@ List news(Session& s) {
     return out;
 }
 
-/// Plays a file: what's needed first comes first.
+/// Leaves top priority to the pieces from `a` up to `b`. Those are picked before
+/// all others but in any order, so there may only be a few of them.
+void only_top(lt::torrent_handle const& h, int a, int b) {
+    auto const now = h.get_piece_priorities();
+    std::vector<std::pair<lt::piece_index_t, lt::download_priority_t>> change;
+    for (int i = 0; i < int(now.size()); ++i) {
+        bool const in = i >= a && i < b;
+        bool const top = now[std::size_t(i)] == lt::top_priority;
+        // What nobody wants stays out.
+        if (in != top && now[std::size_t(i)] != lt::dont_download) change.emplace_back(lt::piece_index_t(i), in ? lt::top_priority : lt::download_priority_t(6));
+    }
+    if (!change.empty()) h.prioritize_pieces(change);
+}
+
+/// Plays a file: players look at its end before they begin, and the rest is
+/// fetched in order.
 void play(lt::torrent_handle const& h, bdecode_node const& d) {
     auto const ti = h.torrent_file();
     if (!ti) return;
@@ -387,12 +402,8 @@ void play(lt::torrent_handle const& h, bdecode_node const& d) {
     lt::file_index_t const f(int(num(d, "file")));
     if (f >= fs.end_file() || fs.file_size(f) == 0) return;
     int const a = static_cast<int>(fs.map_file(f, 0, 1).piece), z = static_cast<int>(fs.map_file(f, fs.file_size(f) - 1, 1).piece);
-    // Players look at a film's end before they begin.
-    int const edge = std::max(1, int((4 << 20) / ti->piece_length()));
-    std::vector<std::pair<lt::piece_index_t, lt::download_priority_t>> top;
-    for (int i = a; i <= z; ++i)
-        if (i < a + edge || i > z - edge) top.emplace_back(lt::piece_index_t(i), lt::top_priority);
-    h.prioritize_pieces(top);
+    int const tail = std::max(1, int((1 << 20) / ti->piece_length()));
+    only_top(h, std::max(a, z + 1 - tail), z + 1);
     h.set_flags(tf::sequential_download);
     h.set_sequential_range(lt::piece_index_t(a), lt::piece_index_t(z));
 }
@@ -445,8 +456,14 @@ entry call(Session* s, bdecode_node const& d) {
     else if (what == "play") play(h, d);
     else if (what == "need") {
         // Someone waits for these, the first one most.
+        if (num(d, "clear")) h.clear_piece_deadlines();
         int const a = int(num(d, "from")), n = int(num(d, "n"));
-        for (int i = 0; i < n; ++i) h.set_piece_deadline(lt::piece_index_t(a + i), 150 * i);
+        if (n > 0) {
+            only_top(h, a, a + n);
+            for (int i = 0; i < n; ++i) h.set_piece_deadline(lt::piece_index_t(a + i), 150 * i);
+            // From there on in order, and what's before it at last.
+            h.set_sequential_range(lt::piece_index_t(a), lt::piece_index_t(std::max(a, int(num(d, "last")))));
+        }
     } else if (what == "have") {
         Dict o;
         o["have"] = h.have_piece(lt::piece_index_t(int(num(d, "piece")))) ? 1 : 0;

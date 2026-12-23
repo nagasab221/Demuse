@@ -11,6 +11,8 @@ mod relink;
 #[cfg(debug_assertions)]
 mod testing;
 mod thumbs;
+mod torrents;
+mod tpicker;
 pub mod tray;
 mod vpicker;
 
@@ -21,6 +23,8 @@ use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, mix, Palette, ThemeChoice};
 use crate::ui::widgets::{self as w, Kind, Mark};
 use crate::fmt;
+use crate::torrent::Torrents;
+use crate::unpack::{self, Unpacker};
 use crate::video::{self, Videos};
 use crate::web::Files;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, Layout, Rect, RichText, Sense, Stroke, Ui};
@@ -75,6 +79,8 @@ enum Page {
     /// Ordinary downloads, or while `App::dpicker` is there, choosing from a
     /// link.
     Downloads,
+    /// The same for torrents, with `App::tpicker`.
+    Torrents,
     /// The same for videos, with `App::vpicker`.
     Videos,
     /// The same for MEGA, with `App::picker`.
@@ -83,12 +89,13 @@ enum Page {
     Settings,
 }
 
-/// The three lists of downloads.
+/// The lists of downloads.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Side {
     Files = 0,
     Videos = 1,
     Mega = 2,
+    Torrents = 3,
 }
 
 /// Files waiting for a yes before they're removed.
@@ -103,6 +110,8 @@ struct Removal {
     side: Side,
     /// They're begun anew instead.
     anew: bool,
+    /// Whether what's on the disk goes too, where that's a choice.
+    files: Option<bool>,
 }
 
 /// What a folder is being chosen for.
@@ -114,6 +123,11 @@ enum Folder {
     MegaPicker,
     Video,
     VideoPicker,
+    Torrent,
+    TorrentPicker,
+    /// Where these torrents are to be moved.
+    Move,
+    Watch,
 }
 
 /// The numbers at the top of a page.
@@ -124,15 +138,36 @@ struct Figures<'a> {
     history: &'a [f32],
     /// Bytes to come; 0 to give no time.
     left: u64,
+    /// The speed of uploads, where there are any.
+    up: Option<f64>,
+}
+
+/// What the window looks after.
+#[derive(Clone)]
+pub struct Parts {
+    pub eng: Arc<Engine>,
+    pub vids: Arc<Videos>,
+    pub files: Arc<Files>,
+    pub torrents: Arc<Torrents>,
+    pub unpacker: Arc<Unpacker>,
 }
 
 pub struct App {
     eng: Arc<Engine>,
     vids: Arc<Videos>,
     files: Arc<Files>,
+    torrents: Arc<Torrents>,
+    unpacker: Arc<Unpacker>,
     dpicker: Option<dpicker::DPicker>,
-    /// The lists of ordinary downloads and of videos.
-    cards: [cards::CardList; 2],
+    tpicker: Option<tpicker::TPicker>,
+    /// What each list keeps between frames, by [`Side`]; MEGA's has its own.
+    cards: [cards::CardList; 4],
+    /// The details under the list of torrents.
+    panel: torrents::Panel,
+    /// Something that's asked for in words.
+    prompt: Option<torrents::Prompt>,
+    /// Whether torrents open here, once that was looked up.
+    default: torrents::Default,
     ask: Option<relink::Ask>,
     relink: Option<relink::Relink>,
     /// The browsers that logins can come from, once that was looked up.
@@ -162,15 +197,21 @@ pub struct App {
 }
 
 impl App {
-    #[allow(clippy::too_many_arguments)]
-    fn new(eng: Arc<Engine>, vids: Arc<Videos>, files: Arc<Files>, link: Option<String>, inbox: Receiver<tray::Msg>, window: Arc<Mutex<Option<egui::Context>>>, tray_shown: Arc<AtomicBool>) -> App {
+    fn new(parts: Parts, link: Option<String>, inbox: Receiver<tray::Msg>, window: Arc<Mutex<Option<egui::Context>>>, tray_shown: Arc<AtomicBool>) -> App {
+        let Parts { eng, vids, files, torrents, unpacker } = parts;
         let mut app = App {
             page: Page::Downloads,
             thumbs: thumbs::Thumbs::new(vids.clone(), window.clone()),
             eng,
             vids,
             files,
+            torrents,
+            unpacker,
             dpicker: None,
+            tpicker: None,
+            panel: torrents::Panel::new(),
+            prompt: None,
+            default: torrents::Default::look(&window),
             cards: Default::default(),
             ask: None,
             relink: None,
@@ -209,11 +250,20 @@ impl App {
         self.link.clear();
         self.ask = None;
         let mega = video::link::mega(text);
-        let mut all = video::link::find_all(text);
-        let word = text.trim();
+        let (torrents, rest) = tpicker::sources(text);
+        let mut all = video::link::find_all(&rest);
+        let word = rest.trim();
+        if !torrents.is_empty() {
+            let old = self.tpicker.take().map(|t| t.rest()).unwrap_or_default();
+            self.tpicker = Some(tpicker::TPicker::open(&self.eng, &self.torrents, &self.files, torrents.into_iter().chain(old).collect(), self.window.clone()));
+            self.go_to(Page::Torrents);
+        }
+        if !mega && all.is_empty() && torrents_only(word, self.tpicker.is_some()) {
+            return;
+        }
         if !mega && all.is_empty() {
-            if ["magnet:", "ftp:", "sftp:"].iter().any(|s| word.contains(s)) {
-                self.eng.notify("Demuse can't open magnet or FTP links. A torrent program such as qBittorrent, or your file manager, can.".into());
+            if ["ftp:", "sftp:"].iter().any(|s| word.contains(s)) {
+                self.eng.notify("Demuse can't open FTP links. Your file manager can.".into());
                 return;
             }
             // Typed by hand, most likely.
@@ -240,8 +290,8 @@ impl App {
     }
 
     /// Where links are waiting for a choice.
-    fn picking(&self) -> [bool; 3] {
-        [self.dpicker.is_some(), self.vpicker.is_some(), self.picker.is_some()]
+    fn picking(&self) -> [bool; 4] {
+        [self.dpicker.is_some(), self.vpicker.is_some(), self.picker.is_some(), self.tpicker.is_some()]
     }
 
     fn go_to(&mut self, page: Page) {
@@ -255,7 +305,7 @@ impl App {
         all.iter().find(|b| b.key == key).or(all.first()).map_or("your browser".into(), |b| b.name.into())
     }
 
-    /// The box for links, the same on all three pages. What's pasted decides where
+    /// The box for links, the same on every page. What's pasted decides where
     /// it leads.
     fn link_box(&mut self, ui: &mut Ui, hint: &str) {
         ui.horizontal(|ui| {
@@ -280,15 +330,16 @@ impl App {
         self.missing.0.clone()
     }
 
-    /// The lists of ordinary downloads and of videos.
-    fn both(&self, v: &View) -> [cards::Cards; 2] {
-        let (files, videos) = (v.settings.downloads_paused, v.settings.videos_paused);
+    /// The lists of ordinary downloads, of videos and of torrents.
+    fn lists(&self, v: &View) -> [cards::Cards; 3] {
+        let (files, videos, torrents) = (v.settings.downloads_paused, v.settings.videos_paused, v.settings.torrents_paused);
+        let busy = self.unpacker.view();
         #[cfg(debug_assertions)]
         if std::env::var_os("DEMUSE_DEMO").is_some() {
-            return [cards::Cards::files(testing::demo_files(), files, 60), cards::Cards::videos(testing::demo_videos(), videos, 60)];
+            return [cards::Cards::files(testing::demo_files(), files, 60, &testing::demo_unpacking()), cards::Cards::videos(testing::demo_videos(), videos, 60), cards::Cards::torrents(testing::demo_torrents(), torrents, 60, &busy)];
         }
         let n = self.eng.limiter().telling(60);
-        [cards::Cards::files(self.files.view(), files, n), cards::Cards::videos(self.vids.view(), videos, n)]
+        [cards::Cards::files(self.files.view(), files, n, &busy), cards::Cards::videos(self.vids.view(), videos, n), cards::Cards::torrents(self.torrents.view(), torrents, n, &busy)]
     }
 
     /// The speed lately, for steady estimates.
@@ -307,7 +358,7 @@ impl App {
     // ── Around the pages ─────────────────────────────────────────────────────
 
     /// The pages down the left; a pill slides to the current one.
-    fn rail(&mut self, ui: &mut Ui, p: &Palette, v: &View, both: &[cards::Cards; 2]) {
+    fn rail(&mut self, ui: &mut Ui, p: &Palette, v: &View, lists: &[cards::Cards; 3]) {
         egui::Panel::left("rail").exact_size(RAIL).resizable(false).frame(egui::Frame::NONE.fill(p.sunken)).show_separator_line(false).show(ui, |ui| {
             let bar = ui.max_rect();
             let x = bar.center().x;
@@ -315,9 +366,10 @@ impl App {
             icons::mark(ui.painter(), pos2(x, bar.top() + 25.0), 23.0, p.accent, Color32::WHITE);
             let spots = [
                 (Page::Downloads, Icon::Download, "Downloads", bar.top() + 76.0),
-                (Page::Videos, Icon::Video, "Videos", bar.top() + 127.0),
-                (Page::Mega, Icon::Mega, "MEGA", bar.top() + 178.0),
-                (Page::Proxies, Icon::Relay, "Proxies", bar.top() + 229.0),
+                (Page::Torrents, Icon::Magnet, "Torrents", bar.top() + 127.0),
+                (Page::Videos, Icon::Video, "Videos", bar.top() + 178.0),
+                (Page::Mega, Icon::Mega, "MEGA", bar.top() + 229.0),
+                (Page::Proxies, Icon::Relay, "Proxies", bar.top() + 280.0),
                 (Page::Settings, Icon::Gear, "Settings", bar.bottom() - 34.0),
             ];
             let size = vec2(60.0, 47.0);
@@ -336,8 +388,9 @@ impl App {
                 ui.painter().text(rect.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, name, theme::sans(10.5), ink);
                 // Something is going on there.
                 let busy = match page {
-                    Page::Downloads => both[0].active(),
-                    Page::Videos => both[1].active(),
+                    Page::Downloads => lists[0].active(),
+                    Page::Videos => lists[1].active(),
+                    Page::Torrents => lists[2].active(),
                     Page::Mega => v.rows.iter().any(|r| matches!(r.status, Status::Active | Status::Checking)),
                     _ => false,
                 };
@@ -354,7 +407,7 @@ impl App {
 
     /// The line at the bottom: the limit for everything, where data comes from
     /// or goes to, and the totals.
-    fn footer(&mut self, ui: &mut Ui, p: &Palette, v: &View, speeds: [f64; 3]) {
+    fn footer(&mut self, ui: &mut Ui, p: &Palette, v: &View, speeds: [f64; 4]) {
         egui::Panel::bottom("footer").exact_size(38.0).frame(egui::Frame::NONE.fill(p.card)).show_separator_line(false).show(ui, |ui| {
             let bar = ui.max_rect().shrink2(vec2(SIDE, 0.0));
             ui.painter().hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, p.line));
@@ -378,8 +431,12 @@ impl App {
                 ui.painter().text(pos2(left, bar.center().y), Align2::LEFT_CENTER, "These limits are for everything", theme::sans(12.0), p.faint);
                 return;
             }
-            if matches!(self.page, Page::Videos | Page::Downloads) {
-                let dest = if self.page == Page::Videos { &v.settings.video_dest } else { &v.settings.file_dest };
+            if matches!(self.page, Page::Videos | Page::Downloads | Page::Torrents) {
+                let dest = match self.page {
+                    Page::Videos => &v.settings.video_dest,
+                    Page::Torrents => &v.settings.torrent_dest,
+                    _ => &v.settings.file_dest,
+                };
                 let free = crate::engine::free_space(dest).map(|n| format!(" · {} free", fmt::size(n))).unwrap_or_default();
                 let g = fits(ui, format!("Saves to {}{free}", short_path(dest)));
                 let rect = Rect::from_min_size(bar.min, vec2(g.size().x, bar.height()));
@@ -415,7 +472,7 @@ impl App {
         header(ui, p, "MEGA", "");
         self.link_box(ui, "Paste a MEGA file or folder link");
         let (done, size) = v.current().map_or((0, 0), |o| (o.done, o.size));
-        self.figures(ui, p, &Figures { speed: v.speed, average: self.typical(v), history: &v.history, left: if v.settings.paused { 0 } else { size - done.min(size) } });
+        self.figures(ui, p, &Figures { speed: v.speed, average: self.typical(v), history: &v.history, left: if v.settings.paused { 0 } else { size - done.min(size) }, up: None });
         self.overall(ui, p, v);
         self.files(ui, p, v);
     }
@@ -445,8 +502,17 @@ impl App {
             x = w::on_baseline(&painter, pos2(x, base), "–", big(), p.faint);
         }
         w::on_baseline(&painter, pos2(rect.left() + 156.0, cap), "Time left", theme::sans(12.5), p.sub);
+        let mut from = (x + 24.0).max(rect.left() + 310.0);
+        if let Some(up) = f.up {
+            let (num, unit) = fmt::speed_parts(up);
+            let at = from - 10.0;
+            let x = w::on_baseline(&painter, pos2(at, base), &num, big(), live(up >= 1024.0));
+            let x = w::on_baseline(&painter, pos2(x + 5.0, base), unit, theme::sans(15.0), p.sub);
+            w::on_baseline(&painter, pos2(at, cap), "Upload", theme::sans(12.5), p.sub);
+            from = (x + 24.0).max(at + 146.0);
+        }
 
-        let graph = Rect::from_min_max(pos2((x + 24.0).max(rect.left() + 310.0), rect.top() + 16.0), pos2(rect.right(), cap + 2.0));
+        let graph = Rect::from_min_max(pos2(from, rect.top() + 16.0), pos2(rect.right(), cap + 2.0));
         if graph.width() > 60.0 {
             sparkline(ui, p, graph, f.history);
         }
@@ -509,7 +575,7 @@ impl App {
             }
             w::menu_line(ui);
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-            ui.painter().text(pos2(rect.left() + 9.0, rect.center().y - 1.0), Align2::LEFT_CENTER, "Once, when all three lists are done", theme::sans(11.5), w::pal(ui).sub);
+            ui.painter().text(pos2(rect.left() + 9.0, rect.center().y - 1.0), Align2::LEFT_CENTER, "Once, when every list is done", theme::sans(11.5), w::pal(ui).sub);
         });
     }
 
@@ -634,6 +700,14 @@ impl App {
                                 pk.set_dest(&dir);
                             }
                         }
+                        Folder::TorrentPicker => {
+                            if let Some(pk) = &mut self.tpicker {
+                                pk.set_dest(&dir);
+                            }
+                        }
+                        Folder::Move => self.torrents.move_to(&self.panel.moving, &dir),
+                        Folder::Watch => self.eng.set(|s| s.watch_folder = Some(dir)),
+                        Folder::Torrent => self.eng.set(|s| s.torrent_dest = dir),
                         Folder::File => self.eng.set(|s| s.file_dest = dir),
                         Folder::Video => self.eng.set(|s| s.video_dest = dir),
                         Folder::Mega | Folder::MegaPicker => {
@@ -658,8 +732,13 @@ impl App {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let (start, ctx) = (start.to_path_buf(), ctx.clone());
+        let title = match what {
+            Folder::Move => "Move to",
+            Folder::Watch => "Folder to watch for torrent files",
+            _ => "Download to",
+        };
         std::thread::spawn(move || {
-            let _ = tx.send(rfd::FileDialog::new().set_directory(start).set_title("Download to").pick_folder());
+            let _ = tx.send(rfd::FileDialog::new().set_directory(start).set_title(title).pick_folder());
             ctx.request_repaint();
         });
         self.folder_choice = Some((what, rx));
@@ -744,46 +823,61 @@ impl App {
                 self.open_link(&t);
             }
         }
+        // Files dropped onto the window, where the system passes them on.
+        let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.as_ref()).map(|p| p.display().to_string()).collect());
+        if !dropped.is_empty() && !self.asking() {
+            self.open_link(&dropped.join("\n"));
+        }
         self.poll_folder();
+        self.poll_torrent_files();
 
-        let both = self.both(&v);
+        let lists = self.lists(&v);
         let picking = self.picking();
-        self.rail(ui, &p, &v, &both);
-        self.footer(ui, &p, &v, [both[0].speed(), both[1].speed(), v.speed]);
+        self.rail(ui, &p, &v, &lists);
+        self.footer(ui, &p, &v, [lists[0].speed(), lists[1].speed(), lists[2].speed(), v.speed]);
         let page = egui::Frame::NONE.fill(p.card).inner_margin(egui::Margin { left: SIDE as i8, right: SIDE as i8, top: 0, bottom: 0 });
         egui::CentralPanel::default().frame(page).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match self.page {
                 Page::Downloads if self.dpicker.is_some() => self.pick_download(ui, &p),
-                Page::Downloads => self.cards(ui, &p, &v, &both[0]),
+                Page::Downloads => self.cards(ui, &p, &v, &lists[0]),
+                Page::Torrents if self.tpicker.is_some() => self.pick_torrent(ui, &p),
+                Page::Torrents => self.cards(ui, &p, &v, &lists[2]),
                 Page::Videos if self.vpicker.is_some() => self.pick_video(ui, &p),
-                Page::Videos => self.cards(ui, &p, &v, &both[1]),
+                Page::Videos => self.cards(ui, &p, &v, &lists[1]),
                 Page::Mega if self.picker.is_some() => self.pick(ui, &p),
                 Page::Mega => self.mega(ui, &p, &v),
                 Page::Proxies => self.proxies(ui, &p, &v),
                 Page::Settings => self.settings(ui, &p, &v),
             }
         });
-        self.questions(&ctx, &p, &v, &both);
+        self.questions(&ctx, &p, &v, &lists);
         self.continue_question(&ctx, &p);
         self.relink_question(&ctx, &p);
+        self.prompt_question(&ctx, &p);
+        self.default_question(&ctx, &p, &v);
         // Links of several kinds came together: on to the next page of them.
         let now = self.picking();
-        if (0..3).any(|i| picking[i] && !now[i]) {
-            if let Some(i) = (0..3).find(|i| now[*i]) {
-                self.go_to([Page::Downloads, Page::Videos, Page::Mega][i]);
+        if (0..4).any(|i| picking[i] && !now[i]) {
+            if let Some(i) = (0..4).find(|i| now[*i]) {
+                self.go_to([Page::Downloads, Page::Videos, Page::Mega, Page::Torrents][i]);
             }
         }
         chrome::window_edges(&ctx, &p);
 
-        let busy = v.route != RouteView::Idle || v.finder.running || now.contains(&true) || both.iter().any(|b| b.coming()) || v.rows.iter().any(|r| r.status == Status::Checking);
+        let busy = v.route != RouteView::Idle || v.finder.running || now.contains(&true) || lists.iter().any(|b| b.coming()) || v.rows.iter().any(|r| r.status == Status::Checking);
         ctx.request_repaint_after(Duration::from_millis(if busy { 250 } else { 1000 }));
     }
 }
 
 /// Whether there's a link in this that can be opened.
 fn has_link(text: &str) -> bool {
-    !crate::mega::link::find_all(text).is_empty() || !video::link::find_all(text).is_empty() || text.trim_start().starts_with("magnet:")
+    !crate::mega::link::find_all(text).is_empty() || !video::link::find_all(text).is_empty() || !tpicker::sources(text).0.is_empty()
+}
+
+/// Whether nothing else than torrents was given.
+fn torrents_only(rest: &str, torrents: bool) -> bool {
+    torrents && rest.is_empty()
 }
 
 /// A path as people write it, with ~ for home.

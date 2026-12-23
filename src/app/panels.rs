@@ -6,14 +6,14 @@ use crate::engine::store::ProxyMode;
 use crate::install;
 
 impl App {
-    pub(super) fn questions(&mut self, ctx: &egui::Context, p: &Palette, v: &View, both: &[cards::Cards; 2]) {
+    pub(super) fn questions(&mut self, ctx: &egui::Context, p: &Palette, v: &View, lists: &[cards::Cards; 3]) {
         if let (Some(secs), Some(power)) = (v.power_in, v.power) {
             let r = w::modal("power", ctx).show(ctx, |ui| {
                 ui.set_width(330.0);
                 let sleep = power == Power::Sleep;
                 ui.heading(format!("{} in {secs} s", if sleep { "Going to sleep" } else { "Shutting down" }));
                 ui.add_space(2.0);
-                let failed = v.rows.iter().filter(|r| r.status == Status::Failed).count() + both.iter().map(|b| b.failed()).sum::<usize>();
+                let failed = v.rows.iter().filter(|r| r.status == Status::Failed).count() + lists.iter().map(|b| b.failed()).sum::<usize>();
                 let note = if failed > 0 { format!(", but {failed} failed") } else { String::new() };
                 ui.label(RichText::new(format!("The downloads have finished{note}.")).color(p.sub));
                 ui.add_space(10.0);
@@ -40,12 +40,24 @@ impl App {
                 for (_, text) in [(gone.lost > 0, lost), (gone.kept > 0, kept)].into_iter().filter(|(say, _)| *say) {
                     ui.label(RichText::new(text).color(p.sub));
                 }
+                if let Some(on) = gone.files {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let label = |ui: &mut Ui| ui.add(egui::Label::new(RichText::new("Delete its files as well").color(p.ink)).selectable(false).sense(Sense::click()));
+                        if w::check(ui, on).clicked() | label(ui).clicked() {
+                            if let Some(r) = &mut self.removing {
+                                r.files = Some(!on);
+                            }
+                        }
+                    });
+                }
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    let yes = w::button(ui, if gone.anew { "Start over" } else { "Remove" }, Kind::Danger, true).clicked();
+                    let yes = w::button(ui, if gone.anew { "Start over" } else if gone.files == Some(true) { "Delete" } else { "Remove" }, Kind::Danger, true).clicked();
                     if yes {
                         match gone.side {
                             _ if gone.anew => self.files.restart(&gone.ids),
+                            Side::Torrents => self.torrents.remove_with(&gone.ids, gone.files == Some(true)),
                             Side::Mega => self.eng.remove(&gone.ids),
                             side => self.keeper(side).remove(&gone.ids),
                         }
@@ -175,6 +187,12 @@ impl App {
                     self.eng.set(|s| s.conns_per_download = n);
                 }
             });
+            setting(ui, p, "Extract archives automatically", "For every list. An archive is deleted once all of it came out, and 3 GB always stay free", |ui| {
+                if w::switch(ui, s.extract).clicked() {
+                    self.eng.set(|s| s.extract = !s.extract);
+                }
+            });
+            self.torrent_settings(ui, p, v);
             group(ui, p, "Videos");
             setting(ui, p, "Save to", &s.video_dest.display().to_string(), |ui| {
                 if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
@@ -292,13 +310,13 @@ impl App {
 }
 
 /// The name of a few settings that belong together.
-fn group(ui: &mut Ui, p: &Palette, name: &str) {
+pub(super) fn group(ui: &mut Ui, p: &Palette, name: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     ui.painter().text(rect.left_bottom() - vec2(0.0, 6.0), Align2::LEFT_BOTTOM, name, theme::semibold(13.0), p.accent);
 }
 
 /// One line of the settings page: a name, what it does, its control.
-fn setting(ui: &mut Ui, p: &Palette, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
+pub(super) fn setting(ui: &mut Ui, p: &Palette, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
     let mut slot = ui.new_child(egui::UiBuilder::new().id_salt((name, rect.top() as i32)).max_rect(rect).layout(Layout::right_to_left(Align::Center)));
@@ -320,7 +338,7 @@ fn setting(ui: &mut Ui, p: &Palette, name: &str, about: &str, control: impl FnOn
 }
 
 /// Minus, number, plus, in one sunken tray.
-fn stepper(ui: &mut Ui, p: &Palette, n: usize, min: usize, max: usize, step: usize) -> Option<usize> {
+pub(super) fn stepper(ui: &mut Ui, p: &Palette, n: usize, min: usize, max: usize, step: usize) -> Option<usize> {
     let (rect, _) = ui.allocate_exact_size(vec2(92.0, 28.0), Sense::hover());
     ui.painter().rect_filled(rect, 8, p.sunken);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, n, theme::sans(12.5), p.ink);

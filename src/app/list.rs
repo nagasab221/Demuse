@@ -1,5 +1,6 @@
 //! The file list.
 
+use crate::unpack::{Progress, State};
 use super::*;
 use crate::engine::{OpRow, Row};
 use crate::order::{Order, SortBy};
@@ -31,6 +32,8 @@ pub struct List {
     search: Option<String>,
     /// An open right-click menu: on the selected files, or on the list.
     menu: Option<egui::Pos2>,
+    /// What's being extracted, or couldn't be.
+    packed: HashMap<u64, State>,
     blank_menu: Option<egui::Pos2>,
     /// Rows in order, and what that was worked out from.
     sorted: Vec<usize>,
@@ -71,6 +74,35 @@ struct Look {
     yielding: bool,
     dates: bool,
     searching: bool,
+    packed: HashMap<u64, State>,
+}
+
+impl Look {
+    fn extracting(&self, r: &Row) -> Option<Progress> {
+        match self.packed.get(&r.id) {
+            Some(State::Running(x)) => Some(*x),
+            Some(State::Waiting) => Some(Progress::default()),
+            _ => None,
+        }
+    }
+
+    /// Whether there's a button for it: not while it's at it.
+    fn can_extract(&self, r: &Row) -> bool {
+        can_extract(r) && self.extracting(r).is_none()
+    }
+
+    /// Why it isn't extracted.
+    fn trouble(&self, r: &Row) -> Option<String> {
+        match self.packed.get(&r.id) {
+            Some(State::Failed(e)) => Some(e.clone()),
+            Some(State::Password) => Some("Needs a password to be extracted".into()),
+            _ => None,
+        }
+    }
+}
+
+fn can_extract(r: &Row) -> bool {
+    r.status == Status::Done && !r.extracted && unpack::is_archive(&r.name)
 }
 
 /// Things to do with the selected files.
@@ -85,6 +117,8 @@ enum Act {
     Copy,
     Relink,
     Remove,
+    Extract,
+    StopExtracting,
 }
 
 impl App {
@@ -99,6 +133,7 @@ impl App {
             return;
         }
         self.arrange(v);
+        self.list.packed = self.unpacker.view().into_iter().filter(|x| x.0.0 == unpack::List::Mega).map(|x| (x.0.1, x.1)).collect();
         let find = self.list.search.as_deref().unwrap_or("").trim().to_lowercase();
         let here: HashSet<u64> = v.ops.iter().filter(|o| self.filter.has(o)).map(|o| o.id).collect();
         let titles: HashMap<u64, String> = if find.is_empty() { HashMap::new() } else { v.ops.iter().map(|o| (o.id, o.title.to_lowercase())).collect() };
@@ -173,6 +208,7 @@ impl App {
             yielding: v.rows.iter().any(|r| r.high && r.status == Status::Active && r.conns > 0),
             dates: v.settings.order.by == SortBy::Date,
             searching: !find.is_empty(),
+            packed: self.list.packed.clone(),
         };
         let area = ui.available_rect_before_wrap();
         if lines.is_empty() && !find.is_empty() {
@@ -385,7 +421,7 @@ impl App {
             if icons::button(ui, Icon::Close, "Select nothing (Esc)").clicked() {
                 self.list.selected.clear();
             }
-            for (name, act, _) in acts(&rows).into_iter().rev() {
+            for (name, act, _) in acts(&rows, &self.list.packed).into_iter().rev() {
                 if matches!(act, Act::Pause | Act::Resume | Act::Retry | Act::High(_) | Act::Remove) && w::button(ui, name, Kind::Quiet, true).clicked() {
                     self.act(ui.ctx(), v, act);
                 }
@@ -399,7 +435,7 @@ impl App {
 
     fn file_menu(&mut self, ui: &mut Ui, v: &View, shown: &[&Row]) {
         let rows = self.chosen(v);
-        for (name, act, key) in acts(&rows) {
+        for (name, act, key) in acts(&rows, &self.list.packed) {
             if matches!(act, Act::Remove) {
                 if rows.len() < shown.len() && w::menu_item(ui, "Select all", Mark::Key("Ctrl+A")) {
                     self.list.selected = shown.iter().map(|r| r.id).collect();
@@ -451,6 +487,12 @@ impl App {
         let only = |s: Status| rows.iter().filter(|r| r.status == s).map(|r| r.id).collect::<Vec<_>>();
         match act {
             Act::Open => open_path(&first.target),
+            Act::Extract => match rows[..] {
+                [r] => self.extract_mega(r),
+                _ => rows.iter().filter(|r| can_extract(r)).for_each(|r| self.unpacker.add(unpack::List::Mega, r.id, None)),
+            },
+            Act::StopExtracting => ids.iter().for_each(|i| self.unpacker.cancel(unpack::List::Mega, *i)),
+            Act::Folder if rows.len() == 1 && first.extracted => open_path(&first.target),
             Act::Folder => open_path(&common_place(rows.iter().copied())),
             Act::Pause => self.eng.pause(&ids),
             Act::Resume => self.eng.resume(&only(Status::Paused)),
@@ -475,7 +517,7 @@ impl App {
                 None if rows.len() == 1 => ("Remove this file?", rows[0].name.clone()),
                 None => ("Remove these files?", format!("{} files", rows.len())),
             };
-            self.removing = Some(Removal { ids, question, name, lost: done, kept: rows.len() - open.len(), side: Side::Mega, anew: false });
+            self.removing = Some(Removal { ids, question, name, lost: done, kept: rows.len() - open.len(), side: Side::Mega, anew: false, files: None });
         } else {
             self.eng.remove(&ids);
         }
@@ -602,11 +644,20 @@ impl App {
         let over = resp.hovered() || resp.contains_pointer();
         backdrop(ui, p, rect, over, self.list.selected.contains(&r.id));
         let (up, low) = (rect.center().y - 9.0, rect.center().y + 9.0);
-        tile(ui, p, rect, Icon::File);
-        let right = rect.right() - 10.0 - slide(ui, &resp, over);
+        tile(ui, p, rect, if r.extracted { Icon::Folder } else if unpack::is_archive(&r.name) { Icon::Extract } else { Icon::File });
+        // It stays where it is when the rest makes room for the buttons.
+        let (room, extract) = if look.can_extract(r) {
+            let (x, clicked) = cards::pill(ui, p, pos2(rect.right() - 10.0, rect.center().y), "Extract", ("extract", r.id));
+            (rect.with_max_x(x - 2.0), clicked)
+        } else {
+            (rect, false)
+        };
+        let right = room.right() - 10.0 - slide(ui, &resp, over);
         let (word, color) = state(p, v, r, look);
         let end_up = figure(ui, pos2(right, up), word, color);
+        let busy = look.extracting(r);
         let size = match r.status {
+            _ if busy.is_some_and(|x| x.size > 0) => busy.map(|x| progress(x.done, x.size)).unwrap_or_default(),
             Status::Done | Status::Checking => fmt::size(r.size),
             _ => progress(r.done, r.size),
         };
@@ -619,14 +670,21 @@ impl App {
         let (cut, _) = write(ui, pos2(x, up), end_up - 14.0, &r.name, theme::semibold(13.0), p.ink);
         let (about, color) = match r.error.as_ref().filter(|_| r.status == Status::Failed) {
             Some(e) => (e.clone(), p.danger),
+            None if busy.is_some() => ("Extracting".into(), p.sub),
+            None if r.extracted => (format!("Extracted to {}", r.target.file_name().unwrap_or_default().to_string_lossy()), p.sub),
+            None if look.trouble(r).is_some() => (look.trouble(r).unwrap_or_default(), p.warn),
             None => {
                 let kind = Path::new(&r.name).extension().filter(|e| e.len() <= 5).map_or("File".into(), |e| format!("{} file", e.to_string_lossy().to_uppercase()));
                 (if look.dates && r.time > 0 { format!("{kind} · {}", fmt::date(r.time)) } else { kind }, p.sub)
             }
         };
         let (cut_low, _) = write(ui, pos2(rect.left() + NAME, low), end_low - 14.0, &about, theme::sans(12.0), color);
-        file_bar(ui, p, rect, r);
-        self.file_buttons(ui, v, r, rect, over);
+        file_bar(ui, p, rect, r, look);
+        self.file_buttons(ui, v, r, look, room, over);
+        if extract {
+            self.extract_mega(r);
+            return None;
+        }
         file_hit(ui, r, resp, cut || cut_low)
     }
 
@@ -637,7 +695,14 @@ impl App {
         let over = resp.hovered() || resp.contains_pointer();
         backdrop(ui, p, rect.with_min_x(rect.left() - 8.0), over, self.list.selected.contains(&r.id));
         let mid = rect.center().y;
-        let right = rect.right() - 10.0 - slide(ui, &resp, over);
+        // It stays where it is when the rest makes room for the buttons.
+        let (room, extract) = if look.can_extract(r) {
+            let (x, clicked) = cards::pill(ui, p, pos2(rect.right() - 10.0, rect.center().y), "Extract", ("extract", r.id));
+            (rect.with_max_x(x - 2.0), clicked)
+        } else {
+            (rect, false)
+        };
+        let right = room.right() - 10.0 - slide(ui, &resp, over);
         let end = match r.status {
             Status::Failed => {
                 let msg = r.error.as_deref().unwrap_or("Failed");
@@ -648,11 +713,19 @@ impl App {
                 ui.painter().galley(pos2(x, mid - g.size().y / 2.0), g, p.danger);
                 x
             }
+            Status::Done if look.extracting(r).is_some_and(|x| x.size > 0) => {
+                let x = look.extracting(r).unwrap_or_default();
+                let end = figure(ui, pos2(right, mid), state(p, v, r, look).0, p.ink);
+                figure(ui, pos2((right - 72.0).min(end - 16.0), mid), progress(x.done, x.size), p.sub)
+            }
             Status::Done => {
-                icons::paint(ui.painter(), pos2(right - 6.0, mid), Icon::Tick, p.sub);
+                icons::paint(ui.painter(), pos2(right - 6.0, mid), if r.extracted { Icon::Folder } else { Icon::Tick }, p.sub);
                 let mut end = figure(ui, pos2(right - 26.0, mid), fmt::size(r.size), p.sub);
                 if look.dates && r.time > 0 {
                     end = figure(ui, pos2(end.min(right - 90.0) - 14.0, mid), fmt::date(r.time), p.sub);
+                }
+                if let Some(e) = look.trouble(r) {
+                    end = figure(ui, pos2(end - 14.0, mid), if e.chars().count() > 34 { "Couldn't be extracted".into() } else { e }, p.warn);
                 }
                 end
             }
@@ -673,17 +746,39 @@ impl App {
         }
         let calm = matches!(r.status, Status::Queued | Status::Paused);
         let (cut, _) = write(ui, pos2(x, mid), end - 14.0, &r.name, theme::sans(12.5), if calm { p.ink.gamma_multiply(0.75) } else { p.ink });
-        file_bar(ui, p, rect, r);
-        self.file_buttons(ui, v, r, rect, over);
+        file_bar(ui, p, rect, r, look);
+        self.file_buttons(ui, v, r, look, room, over);
+        if extract {
+            self.extract_mega(r);
+            return None;
+        }
+        let resp = match look.trouble(r) {
+            Some(e) => resp.on_hover_text(e),
+            None => resp,
+        };
         file_hit(ui, r, resp, cut)
     }
 
-    fn file_buttons(&mut self, ui: &mut Ui, v: &View, r: &Row, rect: Rect, over: bool) {
+    fn extract_mega(&mut self, r: &Row) {
+        if self.list.packed.get(&r.id) == Some(&State::Password) {
+            self.prompt = Some(torrents::Prompt::password(unpack::List::Mega, r.id, &r.name));
+        } else {
+            self.unpacker.add(unpack::List::Mega, r.id, None);
+        }
+    }
+
+    fn file_buttons(&mut self, ui: &mut Ui, v: &View, r: &Row, look: &Look, rect: Rect, over: bool) {
         if !over {
             return;
         }
         let mut child = buttons(ui, rect, r.id);
         let ui = &mut child;
+        if look.extracting(r).is_some() {
+            if icons::button(ui, Icon::Close, "Stop extracting; the archive stays").clicked() {
+                self.unpacker.cancel(unpack::List::Mega, r.id);
+            }
+            return;
+        }
         if icons::button(ui, Icon::Close, if r.status == Status::Done { "Take off the list" } else { "Remove" }).clicked() {
             self.ask_remove(v, &[r]);
         }
@@ -705,7 +800,7 @@ impl App {
             }
             Status::Done => {
                 if icons::button(ui, Icon::Folder, "Open its folder").clicked() {
-                    open_path(r.target.parent().unwrap_or(&r.target));
+                    open_path(if r.extracted { &r.target } else { r.target.parent().unwrap_or(&r.target) });
                 }
             }
             Status::Checking => {}
@@ -721,6 +816,9 @@ impl App {
 
 /// What a file is doing, in a word or with its speed.
 fn state(p: &Palette, v: &View, r: &Row, look: &Look) -> (String, Color32) {
+    if let Some(x) = look.extracting(r) {
+        return cards::extracting(p, x);
+    }
     let word = match r.status {
         Status::Active if r.speed > 512.0 => {
             let left = (r.size - r.done.min(r.size)) as f64 / r.speed;
@@ -739,7 +837,11 @@ fn state(p: &Palette, v: &View, r: &Row, look: &Look) -> (String, Color32) {
     (word.into(), p.sub)
 }
 
-fn file_bar(ui: &Ui, p: &Palette, rect: Rect, r: &Row) {
+fn file_bar(ui: &Ui, p: &Palette, rect: Rect, r: &Row, look: &Look) {
+    if let Some(x) = look.extracting(r).filter(|x| x.size > 0) {
+        under(ui, p, rect, ("unpack-bar", r.id), x.done, x.size, p.accent);
+        return;
+    }
     if matches!(r.status, Status::Active | Status::Checking) || (r.done > 0 && r.status != Status::Done) {
         let color = match r.status {
             Status::Active | Status::Checking => p.accent,
@@ -765,11 +867,18 @@ fn file_hit(_: &Ui, r: &Row, resp: egui::Response, cut: bool) -> Option<Hit> {
 }
 
 /// What can be done with these files, in the menu's order.
-fn acts(rows: &[&Row]) -> Vec<(&'static str, Act, Mark<'static>)> {
+fn acts(rows: &[&Row], packed: &HashMap<u64, State>) -> Vec<(&'static str, Act, Mark<'static>)> {
     let any = |s: &[Status]| rows.iter().any(|r| s.contains(&r.status));
     let all_done = rows.iter().all(|r| r.status == Status::Done);
     let open: Vec<_> = rows.iter().filter(|r| !matches!(r.status, Status::Done | Status::Checking)).collect();
     let mut v = vec![];
+    let busy = |r: &Row| matches!(packed.get(&r.id), Some(State::Waiting | State::Running(_)));
+    if rows.iter().any(|r| busy(r)) {
+        v.push(("Stop extracting", Act::StopExtracting, Mark::None));
+    }
+    if rows.iter().any(|r| can_extract(r) && !busy(r)) {
+        v.push(("Extract", Act::Extract, Mark::None));
+    }
     if rows.len() == 1 && all_done {
         v.push(("Open", Act::Open, Mark::None));
     }

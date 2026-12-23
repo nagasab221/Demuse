@@ -313,6 +313,22 @@ impl Files {
         Ok(if page { Found::Page(e) } else { Found::File(e) })
     }
 
+    /// Fetches something small, such as a torrent file, all at once.
+    pub fn small(&self, link: &str, limit: usize, cancel: &AtomicBool) -> Result<Vec<u8>, Trouble> {
+        let get = |s: &Arc<Session>| {
+            let p = patience(cancel);
+            let mut r = s.open(link, None, p)?;
+            match r.head.status {
+                200 => r.conn.read_all(&r.head, limit, p).map_err(http::unreachable),
+                401 => Err(Trouble::Login),
+                403 => Err(Trouble::Refused),
+                404 | 410 => Err(Trouble::Stale("There's nothing at this link any more".into())),
+                n => Err(Trouble::Passing(format!("The site answered with error {n}"), None)),
+            }
+        };
+        self.signed(false, cancel, |r| matches!(r, Err(Trouble::Login | Trouble::Refused)), get).0
+    }
+
     /// Asks a server about one file of a folder.
     pub fn detail(&self, e: &Entry, cancel: &AtomicBool) -> Option<Source> {
         self.resolve(&e.link, e.login, cancel).0.ok()

@@ -206,6 +206,24 @@ impl App {
     pub(super) fn pick_download(&mut self, ui: &mut Ui, p: &Palette) {
         let Some(mut pk) = self.dpicker.take() else { return };
         if pk.poll(&self.files, &self.window) {
+            // A torrent file is only the beginning.
+            let mut torrents = vec![];
+            pk.picks.retain(|k| {
+                let is = k.e.name.to_lowercase().ends_with(".torrent") && k.e.size().is_none_or(|n| n < 64 << 20);
+                if is {
+                    torrents.push(tpicker::Src::Link(k.e.link.clone()));
+                }
+                !is
+            });
+            if !torrents.is_empty() {
+                self.tpicker = Some(tpicker::TPicker::open(&self.eng, &self.torrents, &self.files, torrents, self.window.clone()));
+                if pk.picks.is_empty() {
+                    self.go_to(Page::Torrents);
+                    if pk.pages.is_empty() && pk.trouble.is_none() {
+                        return;
+                    }
+                }
+            }
             if !pk.pages.is_empty() {
                 // Those may have a video.
                 let alone = pk.picks.is_empty() && pk.trouble.is_none();

@@ -32,6 +32,9 @@ fn main() {
 #[cfg(feature = "gui")]
 fn window(link: &str, hidden: bool) -> Result<(), String> {
     use demuse::engine::{store::Store, Engine};
+    // Whoever is running already has another idea of where a short path begins.
+    let whole = std::path::Path::new(link).canonicalize().ok().filter(|p| !link.is_empty() && p.is_file()).map(|p| p.display().to_string());
+    let link = whole.as_deref().unwrap_or(link);
     let custom_data = std::env::var("DEMUSE_DATA").ok();
     let tag = custom_data.map(|d| format!("-{:x}", d.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32))).unwrap_or_default();
     let Some(inbox) = demuse::single::claim(&tag, (!hidden).then_some(link)) else { return Ok(()) };
@@ -39,6 +42,8 @@ fn window(link: &str, hidden: bool) -> Result<(), String> {
     let eng = Engine::start(store, Default::default()).map_err(|e| e.to_string())?;
     let vids = demuse::video::Videos::start(Store::open(Store::default_dir()).map_err(|e| e.to_string())?, eng.clone()).map_err(|e| format!("can't get ready for videos: {e}"))?;
     let files = demuse::web::Files::start(Store::open(Store::default_dir().join("files")).map_err(|e| e.to_string())?, eng.clone()).map_err(|e| format!("can't get ready for downloads: {e}"))?;
+    let torrents = demuse::torrent::Torrents::start(Store::open(Store::default_dir().join("torrents")).map_err(|e| e.to_string())?, eng.clone()).map_err(|e| format!("can't get ready for torrents: {e}"))?;
+    let unpacker = demuse::unpack::Unpacker::start(Store::open(Store::default_dir()).map_err(|e| e.to_string())?, eng.clone(), files.clone(), torrents.clone());
     let link = Some(link.to_string()).filter(|l| !l.is_empty());
-    demuse::app::tray::run(eng, vids, files, link, inbox, hidden)
+    demuse::app::tray::run(demuse::app::Parts { eng, vids, files, torrents, unpacker }, link, inbox, hidden)
 }

@@ -130,15 +130,54 @@ pub fn demo_files() -> crate::web::View {
         ("driver.zip", "https://example.com/x", Status::Queued, 12, 90, 0.0, Some("No internet connection"), None),
         ("song.flac", "https://example.com/x", Status::Paused, 12, 30, 0.0, None, None),
         ("report.pdf", drive, Status::Done, 3, 3, 0.0, None, None),
+        ("Game assets.zip", "https://example.com/x", Status::Done, 1400, 1400, 0.0, None, None),
+        ("Textures.part1.rar", "https://example.com/x", Status::Done, 2900, 2900, 0.0, None, None),
+        ("Locked.7z", "https://example.com/x", Status::Done, 90, 90, 0.0, None, None),
+        ("Huge.tar.zst", "https://example.com/x", Status::Done, 5100, 5100, 0.0, None, None),
+        ("Project.zip", "https://example.com/x", Status::Done, 77, 77, 0.0, None, None),
     ];
     let rows = samples.into_iter().enumerate().map(|(i, s)| Row {
         speed: s.5, again: (i == 6).then_some(4), passing: (i == 2).then_some(37),
         j: Job {
             id: i as u64 + 1, url: s.1.into(), name: s.0.into(), dest: "/tmp".into(), part: "/tmp/x".into(), target: Some("/tmp/x".into()), size: s.4 * MB, done: s.3 * MB, mark: None, login: false,
-            status: s.2, error: s.6.map(String::from), stale: i == 5, note: None, high: i == 1, set: s.7, extracted: false,
+            status: s.2, error: s.6.map(String::from), stale: i == 5, note: None, high: i == 1, set: s.7, extracted: i == 13,
         },
     }).collect();
     View { rows, speed: 1_276_000.0, history: (0..120).map(|i| 1.1e6 + ((i as f32) * 0.17).sin() * 2.1e5).collect() }
+}
+
+pub fn demo_unpacking() -> std::collections::HashMap<(crate::unpack::List, u64), crate::unpack::State> {
+    use crate::unpack::{List::Files, Progress, State};
+    [((Files, 11), State::Running(Progress { done: 1200 << 20, size: 3400 << 20, speed: 212e6, at: (1, 1) })), ((Files, 12), State::Password), ((Files, 13), State::Failed("Not enough space to extract: needs 9.10 GB and 3.00 GB to spare, 8.42 GB free".into()))].into()
+}
+
+pub fn demo_torrents() -> crate::torrent::View {
+    use crate::engine::store::Share;
+    use crate::torrent::{Job, Live, Row, State, View};
+    const MB: u64 = 1 << 20;
+    // Name, status, done, size, speed, up, seeds, peers, film, archive
+    let samples = [
+        ("Sintel (2010) 4K", Status::Active, 1312, 2890, 1_050_000.0, 84_000.0, 41, 58, true, false),
+        ("debian-13.2.0-amd64-DVD-1.iso", Status::Active, 210, 3790, 226_000.0, 12_000.0, 12, 14, false, false),
+        ("Some magnet link", Status::Active, 0, 0, 0.0, 0.0, 0, 3, false, false),
+        ("A collection of public domain books with a very long name that can't fit into one line of this list, volumes 1 to 90", Status::Queued, 0, 8100, 0.0, 0.0, 0, 0, false, false),
+        ("Checked again", Status::Checking, 700, 700, 0.0, 0.0, 0, 0, false, false),
+        ("Paused one", Status::Paused, 81, 300, 0.0, 0.0, 0, 0, false, false),
+        ("Broken one", Status::Failed, 12, 4000, 0.0, 0.0, 0, 0, false, false),
+        ("Big Buck Bunny", Status::Done, 691, 691, 0.0, 311_000.0, 0, 6, true, false),
+        ("Free game assets", Status::Done, 1500, 1500, 0.0, 0.0, 0, 0, false, true),
+        ("Extracted already", Status::Done, 420, 420, 0.0, 0.0, 0, 0, false, true),
+    ];
+    let rows = samples.into_iter().enumerate().map(|(i, s)| Row {
+        speed: s.4, up: s.5, again: None, running: s.1 == Status::Active || i == 7, film: s.8, packed: s.9,
+        live: Live { peers: s.7, seeds: s.6, known_peers: 210, known_seeds: 95, copies: 41_200, wasted: 0 },
+        task: (s.1 == Status::Checking).then_some(("Checking", 37)),
+        j: Job {
+            id: i as u64 + 1, name: s.0.into(), dest: "/tmp".into(), status: State(s.1), known: i != 2, placed: true, size: s.3 * MB, done: s.2 * MB, got: s.2 * MB, given: if i == 0 || i == 7 { 390 * MB } else { 0 }, files: vec![0; 3], added: 1_797_000_000,
+            high: i == 1, sharing: i == 7, share: (i == 7).then_some(Share::Forever), error: (i == 6).then(|| "Not enough space: needs 3.89 GB, 1.10 GB free".into()), extracted: (i == 9).then(|| "/tmp/Assets".into()), ..Default::default()
+        },
+    }).collect();
+    View { rows, speed: 1_276_000.0, up: 407_000.0, history: (0..120).map(|i| 1.1e6 + ((i as f32) * 0.13).sin() * 2.6e5).collect(), port: 51413, deaf: None }
 }
 
 pub fn demo(mut v: View) -> View {

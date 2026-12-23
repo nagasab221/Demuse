@@ -1,7 +1,7 @@
 # Demuse
 
-A small, fast download manager for Linux: ordinary links and Google Drive, videos,
-and MEGA. Written in Rust with egui. Paste a link anywhere in the window and it
+A small, fast download manager for Linux: ordinary links and Google Drive,
+torrents, videos and MEGA. Written in Rust with egui. Paste a link anywhere in the window and it
 opens the right page.
 
 **Everything**:
@@ -14,6 +14,10 @@ opens the right page.
 - One speed limit for all pages, at the bottom left. The snail next to it slows
   everything to 30 KB/s without dropping connections.
 - Pause, resume, reorder, retry; progress survives a crash or a power cut.
+- **Extracts archives** (zip, RAR, 7z, tar, in parts and with passwords) with one
+  click, or automatically. The archive is deleted only when the program reported no
+  error, every file is there in its full size and all of it is safely on the disk;
+  the list then points to the new folder. 3 GB always stay free.
 - Pages that need a login can use the one in your browser (Firefox, Chrome,
   Chromium, Brave, Edge, Vivaldi, Opera), if you allow it in the settings.
 
@@ -24,6 +28,20 @@ opens the right page.
   Office files. When a file's daily limit is used up, it's tried again later.
 - Checked against the size and, when the server names one, the checksum.
 - A link to a web page is searched for a video.
+
+**Torrents**, with [libtorrent](https://libtorrent.org) built in:
+
+- Magnet links, torrent files, links to them, and a folder that's watched for new
+  ones. Can be the system's program for torrents; it asks once.
+- Shows what's inside first: tick files, set their priority, filter by name. A
+  magnet link can also start right away.
+- Plays films and music while they download, in your usual player.
+- Details with files, peers, trackers and a map of the pieces.
+- Sharing stops when a torrent is finished, at a ratio, or never.
+- Move, rename, check again, add trackers, download in order, limit uploads.
+- Continues with files you already have, and never writes over others.
+- DHT, PeX, LPD, uTP, UPnP and NAT-PMP, encryption; v1, v2 and hybrid torrents.
+- Never goes through the free proxies.
 
 **Videos** from YouTube, Twitch, Kick, Instagram, Reddit and everything else
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) knows:
@@ -63,8 +81,12 @@ The look follows [Ohman](https://github.com/P4R1H/Ohman); the type is IBM Plex (
 
 ## Install
 
+    ./scripts/torrent-engine.sh          # once: builds libtorrent, takes a few minutes
     cargo build --release
     ./target/release/demuse install      # app menu entry, ~/.local/bin/demuse
+
+Building needs a C++ compiler, CMake and OpenSSL's headers. Extracting uses `7z`
+(package 7zip) and `bsdtar`.
 
 `demuse uninstall` takes it out again.
 
@@ -78,8 +100,11 @@ The look follows [Ohman](https://github.com/P4R1H/Ohman); the type is IBM Plex (
 
 ## Development
 
-`src/web` downloads ordinary links and Google Drive, `src/video` runs yt-dlp, `src/engine` downloads from MEGA, `src/mega` speaks its
+`src/web` downloads ordinary links and Google Drive, `src/torrent` looks after
+torrents (`native/torrent.cpp` is its way to libtorrent), `src/unpack.rs` extracts
+archives, `src/video` runs yt-dlp, `src/engine` downloads from MEGA, `src/mega` speaks its
 API and crypto, `src/net.rs` is the HTTP and proxy client, `src/app` is the
 window. `cargo test` runs everything against local servers: a fake MEGA with fake
-proxies, a web server that misbehaves in many ways, and a stand-in for yt-dlp. Debug builds take scripted input
+proxies, a web server that misbehaves in many ways, a stand-in for yt-dlp, and pairs of
+Demuses that share torrents with each other. Debug builds take scripted input
 for off-screen UI checks; see `src/app/testing.rs`.
