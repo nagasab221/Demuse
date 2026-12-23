@@ -189,6 +189,9 @@ impl Engine {
                 return end.expect("it broke off");
             }
             let on = t.blocks.lock().unwrap().finish(claim.id, b, Instant::now());
+            if let Some(a) = via.filter(|_| b == claim.start) {
+                self.lock().mega.pool.delivered(&a);
+            }
             if let Some(e) = end {
                 return e;
             }

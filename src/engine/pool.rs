@@ -215,6 +215,13 @@ impl Pool {
         }
     }
 
+    /// Something whole came through it. The rest may still take minutes.
+    pub fn delivered(&mut self, a: &ProxyAddr) {
+        if let Some(p) = self.map.get_mut(a).filter(|p| p.state == State::Ready) {
+            p.state = State::Good;
+        }
+    }
+
     /// A connection failed. One is bad luck; a few in a row mean it's gone.
     pub fn failed(&mut self, a: &ProxyAddr, now: Instant) {
         let Some(p) = self.map.get_mut(a) else { return };

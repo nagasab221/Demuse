@@ -176,12 +176,15 @@ impl Mega {
     fn served(&self) -> u64 { self.ips.iter().map(|i| i.served.load(SeqCst)).sum() }
 
     /// A proxy whose traffic reaches the server as address number `who`.
-    fn proxy(&self, scheme: Scheme, who: usize) -> String {
+    fn proxy(&self, scheme: Scheme, who: usize) -> String { self.slow_proxy(scheme, who, 0) }
+    /// One that takes `ms` to connect.
+    fn slow_proxy(&self, scheme: Scheme, who: usize, ms: u64) -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let (at, port) = (l.local_addr().unwrap(), self.ports[who]);
         std::thread::spawn(move || {
             for mut s in l.incoming().flatten() {
                 std::thread::spawn(move || -> Option<()> {
+                    std::thread::sleep(Duration::from_millis(ms));
                     if scheme == Scheme::Http {
                         let mut h = Vec::new();
                         while !h.ends_with(b"\r\n\r\n") { let mut b = [0]; s.read_exact(&mut b).ok()?; h.push(b[0]) }
@@ -519,7 +522,9 @@ fn the_speed_limit_holds_and_can_be_lifted() {
 #[test]
 fn uses_the_own_connection_and_proxies_together() {
     let m = Mega::start(vec![("aaaaaaaa", remote("a.bin", data(20_000_000, 40), 40))], vec![ip(i64::MAX, 0, 150_000), ip(i64::MAX, 0, 150_000)]);
-    *m.proxies.lock().unwrap() = m.proxy(Scheme::Http, 1);
+    // By then the own connection has taken all of the file, and the proxy gets
+    // a long piece of that. It counts before the end of it.
+    *m.proxies.lock().unwrap() = m.slow_proxy(Scheme::Http, 1, 1500);
     let b = Bench::new("both");
     let l = list(&m);
     let e = b.engine(&m, |_| {});
