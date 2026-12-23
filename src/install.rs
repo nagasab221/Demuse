@@ -60,6 +60,15 @@ pub fn torrents_open_here() -> bool {
     })
 }
 
+/// Whether that was really chosen. A system without any other program for
+/// torrents takes Demuse without having been asked.
+pub fn torrents_chosen() -> bool {
+    let dir = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|d| d.is_absolute()).unwrap_or_else(|| home(".config"));
+    let all = fs::read_to_string(dir.join("mimeapps.list")).unwrap_or_default();
+    let mut chosen = all.lines().map(str::trim).skip_while(|l| *l != "[Default Applications]").skip(1).take_while(|l| !l.starts_with('['));
+    chosen.any(|l| l.strip_prefix(TORRENTS[0]).and_then(|l| l.trim_start().strip_prefix('=')).is_some_and(|l| l.trim().starts_with("demuse.desktop")))
+}
+
 /// Has the system open torrents with Demuse from now on.
 pub fn open_torrents_here() -> Result<(), String> {
     let [_, entry, _] = files();

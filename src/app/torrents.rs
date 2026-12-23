@@ -35,7 +35,8 @@ impl Panel {
 
 /// Whether the system opens torrents with Demuse, which takes a moment to ask.
 pub struct Default {
-    here: Arc<Mutex<Option<bool>>>,
+    /// Whether it does, and whether somebody chose that.
+    here: Arc<Mutex<Option<(bool, bool)>>>,
     asking: bool,
 }
 
@@ -44,7 +45,7 @@ impl Default {
         let (here, w) = (Arc::new(Mutex::new(None)), window.clone());
         let h = here.clone();
         std::thread::spawn(move || {
-            *h.lock().unwrap() = Some(install::torrents_open_here());
+            *h.lock().unwrap() = Some((install::torrents_open_here(), install::torrents_chosen()));
             if let Some(c) = &*w.lock().unwrap_or_else(|p| p.into_inner()) {
                 c.request_repaint();
             }
@@ -53,7 +54,7 @@ impl Default {
     }
 
     fn is(&self) -> Option<bool> {
-        *self.here.lock().unwrap()
+        self.here.lock().unwrap().map(|h| h.0)
     }
 }
 
@@ -553,9 +554,10 @@ impl App {
     /// Asks once, at the first look at the window, and never again.
     pub(super) fn default_question(&mut self, ctx: &egui::Context, p: &Palette, v: &View) {
         if !v.settings.torrent_asked {
-            if let (Some(here), false) = (self.default.is(), self.asking() || self.picking().contains(&true)) {
+            let chosen = self.default.here.lock().unwrap().map(|h| h.1);
+            if let (Some(chosen), false) = (chosen, self.asking() || self.picking().contains(&true)) {
                 self.eng.set(|s| s.torrent_asked = true);
-                self.default.asking = !here;
+                self.default.asking = !chosen;
             }
         }
         if !self.default.asking {
@@ -585,7 +587,7 @@ impl App {
 
     fn make_default(&mut self) {
         match install::open_torrents_here() {
-            Ok(()) => *self.default.here.lock().unwrap() = Some(true),
+            Ok(()) => *self.default.here.lock().unwrap() = Some((true, true)),
             Err(e) => self.eng.notify(e),
         }
     }
