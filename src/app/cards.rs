@@ -37,6 +37,8 @@ pub struct Card {
     pub finished: u64,
     /// How long it was being downloaded, in milliseconds; 0 if unknown.
     pub took: u64,
+    /// Firefox handed it over and would take it back.
+    pub caught: bool,
     /// When a file on MEGA was last changed, 0 if unknown.
     pub time: u64,
     pub conns: usize,
@@ -184,7 +186,7 @@ impl Cards {
                 let (packed, id) = (unpack::is_archive(&j.name), j.id);
                 Card {
                     side: Side::Files, id: j.id, url: j.url, name: j.name, status: Some(j.status), error: j.error, note: j.note, size: j.size, done: j.done, speed: r.speed, again: r.again,
-                    task: r.passing.map(|n| ("Catching up", n)), stale: j.stale, high: j.high, set: j.set, dest: j.dest, target: j.target, extracted: j.extracted, packed, added: j.added, finished: j.finished, took: j.took, ..Default::default()
+                    task: r.passing.map(|n| ("Catching up", n)), stale: j.stale, high: j.high, set: j.set, dest: j.dest, target: j.target, extracted: j.extracted, packed, caught: j.pass.as_ref().is_some_and(|p| p.from > 0), added: j.added, finished: j.finished, took: j.took, ..Default::default()
                 }.unpacking(busy.get(&(List::Files, id)))
             }).collect(),
         }
@@ -592,6 +594,8 @@ pub enum Do {
     High(bool),
     Next,
     Relink,
+    /// Firefox downloads it instead.
+    Firefox,
     CopyLink,
     CopyName,
     Remove,
@@ -754,6 +758,13 @@ impl App {
                 self.removing = Some(Removal { gone: each, question: "Start over?", name, lost, kept: 0, anew: true, files: None, trash: vec![] });
             }
             Do::Relink => self.relink = Some(relink::Relink::new(first.side, first.id, &first.name)),
+            Do::Firefox => {
+                let links: Vec<String> = rows.iter().map(|r| r.url.clone()).collect();
+                if self.to_firefox(&links) {
+                    each.iter().for_each(|(s, ids)| self.keeper(*s).pause(ids));
+                    self.ask_remove(rows);
+                }
+            }
             Do::CopyLink => ctx.copy_text(rows.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join("\n")),
             Do::CopyName => ctx.copy_text(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join("\n")),
             Do::Remove => self.ask_remove(rows),
@@ -826,6 +837,7 @@ pub(super) fn doable(all: &[Cards; 4], rows: &[&Card]) -> Vec<(&'static str, Do,
         (torrent && whole, "Move to…", Do::Move, Mark::None),
         (torrent && whole && one && all_t(&|t| t.j.placed), "Rename…", Do::Rename, Mark::None),
         (one && !torrent && !all_done && !rows[0].is(Status::Checking), "Change link…", Do::Relink, Mark::None),
+        (!all_done && every(&|r| r.caught), super::dpicker::IN_FIREFOX, Do::Firefox, Mark::None),
         (every(&|r| r.side == Side::Files && r.is(Status::Failed) && r.done > 0), "Start over", Do::Restart, Mark::None),
         (links, if one { "Copy link" } else { "Copy links" }, Do::CopyLink, Mark::None),
         (!links, if one { "Copy name" } else { "Copy names" }, Do::CopyName, Mark::None),

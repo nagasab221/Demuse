@@ -21,8 +21,31 @@ pub fn drag_region(ui: &mut egui::Ui, rect: Rect, id: &str) {
     if drag.double_clicked() {
         ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     } else if drag.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        hand_over(ui.ctx(), ViewportCommand::StartDrag);
     }
+}
+
+fn handed() -> Id {
+    Id::new("mouse-handed-over")
+}
+
+/// Leaves the mouse to the desktop, which moves or resizes the window with it.
+fn hand_over(ctx: &egui::Context, what: ViewportCommand) {
+    ctx.send_viewport_cmd(what);
+    ctx.data_mut(|d| d.insert_temp(handed(), true));
+    ctx.request_repaint();
+}
+
+/// Lets go of the mouse after that. On Wayland nobody says when the button comes
+/// up, so it would seem to be held for good, and nothing else would react to it.
+pub fn let_go(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if ctx.data_mut(|d| d.remove_temp::<bool>(handed())).is_none() {
+        return;
+    }
+    // Far away, so that it's no click on anything.
+    let pos = pos2(-1e4, -1e4);
+    let up = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: raw.modifiers };
+    raw.events.splice(0..0, [egui::Event::PointerMoved(pos), up, egui::Event::PointerGone]);
 }
 
 /// Minimise, maximise and close at the right end of `bar`; returns their left edge.
@@ -101,6 +124,40 @@ pub fn window_edges(ctx: &egui::Context, p: &Palette) {
     };
     ctx.set_cursor_icon(cursor);
     if ctx.input(|i| i.pointer.primary_pressed()) {
-        ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+        hand_over(ctx, ViewportCommand::BeginResize(dir));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton};
+
+    /// The desktop never tells when the button came up.
+    #[test]
+    fn the_bar_can_be_held_again_and_again() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>| {
+            time += 0.05;
+            let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))), time: Some(time), events, ..Default::default() };
+            let_go(&ctx, &mut raw);
+            let mut over = false;
+            let out = ctx.run_ui(raw, |ui| {
+                drag_region(ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 40.0)), "bar");
+                over = ui.interact(Rect::from_min_size(pos2(50.0, 100.0), vec2(80.0, 30.0)), Id::new("button"), Sense::click()).hovered();
+            });
+            (out.viewport_output.values().any(|v| v.commands.contains(&ViewportCommand::StartDrag)), over)
+        };
+        let press = |pos| Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() };
+        frame(vec![]);
+        for _ in 0..3 {
+            frame(vec![Event::PointerMoved(pos2(200.0, 20.0))]);
+            frame(vec![press(pos2(200.0, 20.0))]);
+            assert!(frame(vec![Event::PointerMoved(pos2(230.0, 25.0))]).0, "it moves");
+            frame(vec![Event::PointerGone]);
+            frame(vec![Event::PointerMoved(pos2(80.0, 110.0))]);
+            assert!(frame(vec![]).1, "the button sees the mouse");
+        }
     }
 }

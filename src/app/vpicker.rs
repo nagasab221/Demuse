@@ -365,15 +365,20 @@ impl App {
             ui.add(egui::Label::new(RichText::new(l).font(theme::sans(12.0)).color(p.faint)).truncate());
         }
         ui.add_space(16.0);
+        let back = self.from_firefox(&pk.links);
+        let first = if back.is_empty() { Kind::Primary } else { Kind::Soft };
         ends(ui, |ui| {
+            if !back.is_empty() && w::button(ui, super::dpicker::IN_FIREFOX, Kind::Primary, true).clicked() && self.to_firefox(&back) {
+                return true;
+            }
             let again = if ask {
-                let yes = w::button(ui, "Use my login", Kind::Primary, true).clicked();
+                let yes = w::button(ui, "Use my login", first, true).clicked();
                 if yes {
                     self.eng.set(|s| s.login = true);
                 }
                 yes
             } else {
-                !pk.links.is_empty() && w::button(ui, "Try again", Kind::Primary, true).clicked()
+                !pk.links.is_empty() && w::button(ui, "Try again", first, true).clicked()
             };
             if again {
                 let mut new = VPicker::open(&self.eng, &self.vids, pk.links.clone(), self.window.clone());

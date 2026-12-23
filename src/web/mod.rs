@@ -65,6 +65,14 @@ pub struct Pass {
     pub cookies: String,
     pub referer: String,
     pub agent: String,
+    /// Which Firefox it was, by its helper's number; 0 if it can't be told
+    /// anything.
+    #[serde(skip_serializing_if = "none")]
+    pub from: u8,
+}
+
+fn none(n: &u8) -> bool {
+    *n == 0
 }
 
 /// One download on the list, as saved.
@@ -322,6 +330,12 @@ impl Files {
             let i = g.passes.iter().position(|p| !g.jobs.iter().any(|s| s.j.pass.is_some() && s.j.url == p.0)).unwrap_or(0);
             g.passes.remove(i);
         }
+    }
+
+    /// The Firefox that a link is from and could go back to, and the page it
+    /// was on.
+    pub fn caught(&self, link: &str) -> Option<(u8, String)> {
+        self.pass(link).filter(|p| p.from > 0).map(|p| (p.from, p.referer))
     }
 
     fn pass(&self, link: &str) -> Option<Pass> {

@@ -417,6 +417,9 @@ impl App {
                     if r.side != Side::Torrents && w::button(&mut slot, "Change link", if r.stale { Kind::Primary } else { Kind::Soft }, true).clicked() {
                         self.act(ui.ctx(), all, &l.rows, Do::Relink);
                     }
+                    if r.caught && w::button(&mut slot, super::dpicker::IN_FIREFOX, Kind::Soft, true).clicked() {
+                        self.act(ui.ctx(), all, &l.rows, Do::Firefox);
+                    }
                     y += 34.0;
                 } else if matches!(r.unpack, Some(crate::unpack::State::Password(_))) {
                     let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("trouble").max_rect(Rect::from_min_size(pos2(left, y + 2.0), vec2(body.right() - left, 26.0))).layout(Layout::left_to_right(Align::Center)));
@@ -425,6 +428,13 @@ impl App {
                     }
                     y += 34.0;
                 }
+            } else if let Some(r) = picked.first().filter(|l| picked.len() == 1 && l.rows.len() == 1).map(|l| l.rows[0]).filter(|r| r.caught && r.open()) {
+                // It's tried again and again, which nobody has to wait for.
+                let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("trouble").max_rect(Rect::from_min_size(pos2(left, y + 2.0), vec2(body.right() - left, 26.0))).layout(Layout::left_to_right(Align::Center)));
+                if w::button(&mut slot, super::dpicker::IN_FIREFOX, Kind::Soft, true).clicked() {
+                    self.act(ui.ctx(), all, &[r], Do::Firefox);
+                }
+                y += 34.0;
             }
         }
         // The rest in columns, as many as there's room for.

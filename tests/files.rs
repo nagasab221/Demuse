@@ -87,6 +87,10 @@ impl Server {
                 say(&mut out, "401 Unauthorized", "", "")?;
                 continue;
             }
+            if q.contains_key("person") && h.get("user-agent").is_some_and(|a| a.starts_with("Mozilla/")) {
+                say(&mut out, "403 Forbidden", "cf-mitigated: challenge\r\nContent-Type: text/html\r\n", "<html>Are you a person?")?;
+                continue;
+            }
             // Now and then there's a page about something else.
             if q.contains_key("moody") && self.asked.fetch_add(1, SeqCst) % 3 == 2 {
                 say(&mut out, "200 OK", "Content-Type: text/html\r\n", "<html>Quota exceeded")?;
@@ -406,16 +410,32 @@ fn asks_like_the_browser_did() {
     let b = Bench::new("browser", |_| {});
     let link = s.link("a.bin?cookie&fox&rate=900000");
     assert!(matches!(b.files.look(&link, &AtomicBool::new(false)), Err(Trouble::Login)));
-    b.files.trust(&link, demuse::web::Pass { cookies: "127.0.0.1\tFALSE\t/\tFALSE\t0\tpass\tok".into(), referer: "http://a.b/".into(), agent: "Fox".into() });
+    b.files.trust(&link, demuse::web::Pass { cookies: "127.0.0.1\tFALSE\t/\tFALSE\t0\tpass\tok".into(), referer: "http://a.b/".into(), agent: "Fox".into(), from: 2 });
+    assert_eq!(b.files.caught(&link), Some((2, "http://a.b/".into())));
     let id = b.add(&link);
     b.past(id, 300_000);
     let b = b.again();
+    assert!(b.files.caught(&link).is_some());
     b.eng.set(|s| s.conns_per_download = 8);
     b.done();
     assert!(b.read("a.bin") == f);
     b.files.shutdown();
     let list = std::fs::read_to_string(b.dir.join("data/files/downloads.json")).unwrap();
     assert!(list.contains("a.bin") && !list.contains("pass"), "it's forgotten in the end: {list}");
+}
+
+/// Some let everyone in but those who only say that they're a browser.
+#[test]
+fn says_who_it_is_when_doubted() {
+    let f = data(3_000_000, 23);
+    let s = Server::start(&[("a.bin", f.clone())]);
+    let b = Bench::new("doubt", |s| s.conns_per_download = 4);
+    let link = s.link("a.bin?person");
+    b.files.trust(&link, demuse::web::Pass { agent: "Mozilla/5.0 Firefox/150.0".into(), ..Default::default() });
+    b.add(&link);
+    b.add(&s.link("a.bin?person&2"));
+    b.done();
+    assert!(b.read("a.bin") == f && b.read("a (2).bin") == f);
 }
 
 #[test]

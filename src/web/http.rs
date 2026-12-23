@@ -2,6 +2,7 @@
 
 use super::Trouble;
 use crate::net::{Conn, Head, NetError, Patience, Url};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -176,8 +177,18 @@ impl Jar {
 #[derive(Default)]
 pub struct Session {
     jar: Mutex<Jar>,
-    /// What else a browser said when it asked for this.
+    /// What else a browser said when it asked for this, and what it calls
+    /// itself.
     more: String,
+    agent: String,
+    /// Demuse says who it is, as passing for a browser didn't do.
+    own: AtomicBool,
+}
+
+/// Whether a site wants proof that there's a person. Cloudflare asks those for
+/// it that call themselves a browser but don't quite look like one.
+fn doubted(h: &Head) -> bool {
+    h.get("cf-mitigated").is_some_and(|v| v.eq_ignore_ascii_case("challenge"))
 }
 
 /// Connections that nobody needs right now. Opening one takes longer than
@@ -210,13 +221,13 @@ pub struct Reply {
 
 impl Session {
     pub fn with(jar: Jar) -> Session {
-        Session { jar: Mutex::new(jar), more: String::new() }
+        Session { jar: Mutex::new(jar), ..Default::default() }
     }
 
     /// Asks the way a browser did.
     pub fn like(p: &super::Pass) -> Session {
-        let more = [("Referer", &p.referer), ("User-Agent", &p.agent)].iter().filter(|(_, v)| !v.is_empty() && !v.contains(|c: char| c.is_control())).map(|(k, v)| format!("{k}: {v}\r\n")).collect();
-        Session { jar: Mutex::new(Jar::read(&p.cookies)), more }
+        let field = |k: &str, v: &str| if v.is_empty() || v.contains(|c: char| c.is_control()) { String::new() } else { format!("{k}: {v}\r\n") };
+        Session { jar: Mutex::new(Jar::read(&p.cookies)), more: field("Referer", &p.referer), agent: field("User-Agent", &p.agent), ..Default::default() }
     }
 
     fn fields(&self, a: &Address, range: Option<(u64, u64)>) -> String {
@@ -228,19 +239,27 @@ impl Session {
             s += &format!("Range: bytes={from}-{to}\r\n");
         }
         s += &self.more;
+        s += if self.own.load(Ordering::Relaxed) { concat!("User-Agent: Demuse/", env!("CARGO_PKG_VERSION"), "\r\n") } else { &self.agent };
         // Packed, a file would arrive changed.
         s + "Accept-Encoding: identity\r\nAccept-Language: en-US,en;q=0.7\r\n"
     }
 
     /// Asks for a part of a file whose place is known, on `conn` if that fits.
     pub fn part(&self, conn: &mut Option<Conn>, a: &Address, from: u64, to: u64, p: Patience) -> Result<Head, NetError> {
-        let fields = self.fields(a, Some((from, to)));
-        if let Some(c) = conn.as_mut().filter(|c| c.fits(&a.url) && c.current()) {
-            return c.request_with("GET", &a.url.path, &fields, None, p);
+        loop {
+            let fields = self.fields(a, Some((from, to)));
+            let head = if let Some(c) = conn.as_mut().filter(|c| c.fits(&a.url) && c.current()) {
+                c.request_with("GET", &a.url.path, &fields, None, p)?
+            } else {
+                let (c, head) = ask(a, &fields, p)?;
+                *conn = Some(c);
+                head
+            };
+            if !doubted(&head) || self.own.swap(true, Ordering::Relaxed) {
+                return Ok(head);
+            }
+            *conn = None;
         }
-        let (c, head) = ask(a, &fields, p)?;
-        *conn = Some(c);
-        Ok(head)
     }
 
     /// Asks for `link` and follows wherever it leads.
@@ -256,6 +275,9 @@ impl Session {
             // Hugging Face says it before it passes one on to where files are.
             if let Some(s) = head.get("x-linked-etag").map(|e| e.trim_matches('"')).filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
                 sum = Some(format!("sha256:{}", s.to_ascii_lowercase())).filter(|_| at.url.host == "huggingface.co");
+            }
+            if doubted(&head) && !self.own.swap(true, Ordering::Relaxed) {
+                continue;
             }
             match (head.status, head.get("location")) {
                 (301 | 302 | 303 | 307 | 308, Some(to)) => at = at.join(to).ok_or_else(|| Trouble::Final("This link leads somewhere Demuse can't follow".into()))?,

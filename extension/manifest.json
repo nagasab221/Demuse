@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Demuse",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Hands downloads to Demuse, and adds “Download video” to the right-click menu of YouTube's player.",
   "icons": { "48": "48.png", "128": "128.png" },
   "browser_specific_settings": {

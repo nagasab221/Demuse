@@ -15,6 +15,8 @@ const LABEL: f32 = 72.0;
 const ROW: f32 = 25.0;
 /// What can be had of a ZIP.
 const HOW: [&str; 2] = ["Whole ZIP", "Choose files"];
+/// Gives a link back to where it was clicked.
+pub(super) const IN_FIREFOX: &str = "Download in Firefox";
 /// Of a folder with more files than this, not every size is looked up.
 const LOOKED_UP: usize = 300;
 
@@ -53,6 +55,8 @@ pub struct DPicker {
     parts: Vec<Option<(Found, Option<Kin>)>>,
     trouble: Option<Trouble>,
     failed: usize,
+    /// The links that didn't work.
+    lost: Vec<String>,
     /// Folders inside a shared one that stayed closed.
     missing: usize,
     picks: Vec<Pick>,
@@ -108,6 +112,7 @@ impl DPicker {
             links,
             trouble: None,
             failed: 0,
+            lost: vec![],
             missing: 0,
             picks: vec![],
             pages: vec![],
@@ -162,6 +167,7 @@ impl DPicker {
                         }
                         Err(t) => {
                             self.failed += 1;
+                            self.lost.push(self.links[i].clone());
                             self.trouble.get_or_insert(t);
                         }
                     }
@@ -340,7 +346,8 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(what).color(p.sub)).truncate());
             });
             ui.add_space(14.0);
-            close |= ends(ui, |ui| w::button(ui, "Cancel", Kind::Soft, true).clicked());
+            let back = self.from_firefox(&pk.links);
+            close |= ends(ui, |ui| w::button(ui, "Cancel", Kind::Soft, true).clicked() | (!back.is_empty() && w::button(ui, IN_FIREFOX, Kind::Soft, true).clicked() && self.to_firefox(&back)));
         }
         // It may have been replaced by another link's.
         if !close && self.dpicker.is_none() {
@@ -369,8 +376,13 @@ impl App {
         ui.add_space(6.0);
         ui.add(egui::Label::new(RichText::new(&pk.links[0]).font(theme::sans(12.0)).color(p.faint)).truncate());
         ui.add_space(16.0);
+        let back = self.from_firefox(&pk.links);
         ends(ui, |ui| {
-            let yes = w::button(ui, if ask { "Use my login" } else { "Try again" }, Kind::Primary, true).clicked();
+            // It knows this link, and has its own logins.
+            if !back.is_empty() && w::button(ui, IN_FIREFOX, Kind::Primary, true).clicked() && self.to_firefox(&back) {
+                return true;
+            }
+            let yes = w::button(ui, if ask { "Use my login" } else { "Try again" }, if back.is_empty() { Kind::Primary } else { Kind::Soft }, true).clicked();
             if yes {
                 if ask {
                     self.eng.set(|s| s.login = true);
@@ -411,8 +423,20 @@ impl App {
             info += &format!("{}{}", if one { "" } else { ", " }, fmt::size(n));
         }
         let can = !on.is_empty() && std::path::Path::new(pk.dest.trim()).is_absolute() && on.iter().all(|k| !k.e.name.trim().is_empty());
-        let go = foot(ui, (&info, p.sub), true, can, idle, |_| {});
+        // Of several, those that Demuse can't open.
+        let back = self.from_firefox(if pk.lost.is_empty() { &pk.links } else { &pk.lost });
+        let mut leave = false;
+        let go = foot(ui, (&info, p.sub), true, can, idle, |ui| {
+            leave = !back.is_empty() && w::button(ui, if pk.lost.is_empty() { IN_FIREFOX } else { "Rest in Firefox" }, Kind::Soft, true).clicked();
+        });
         pk.tall = ui.cursor().top() - top + EDGE;
+        if leave && self.to_firefox(&back) {
+            if pk.lost.is_empty() {
+                return true;
+            }
+            pk.links.retain(|l| !pk.lost.contains(l));
+            (pk.failed, pk.lost) = (0, vec![]);
+        }
         let Some(go) = go else { return false };
         let kins: Vec<(usize, Kin)> = pk.picks.iter().enumerate().filter(|(_, k)| k.on).filter_map(|(i, k)| Some((i, k.kin.clone()?))).collect();
         if kins.is_empty() || go == Go::Later {

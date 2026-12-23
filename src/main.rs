@@ -2,6 +2,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use demuse::cli;
+#[cfg(feature = "gui")]
+use demuse::single::tag;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,6 +32,7 @@ fn main() {
         "--quit" => {
             // Whoever is running hears of it, and otherwise there's nothing to do.
             demuse::single::claim(&tag(), Some(demuse::single::QUIT));
+            demuse::browser::dismiss(&tag());
             Ok(())
         }
         #[cfg(feature = "gui")]
@@ -48,12 +51,6 @@ fn main() {
         }
         std::process::exit(1);
     }
-}
-
-/// Tells instances with separate data folders apart.
-#[cfg(feature = "gui")]
-fn tag() -> String {
-    std::env::var("DEMUSE_DATA").ok().map(|d| format!("-{:x}", d.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32))).unwrap_or_default()
 }
 
 #[cfg(feature = "gui")]

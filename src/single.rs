@@ -9,6 +9,11 @@ pub const QUIT: &str = "\u{4}quit";
 
 pub struct Inbox(Door);
 
+/// Tells instances with separate data folders apart.
+pub fn tag() -> String {
+    std::env::var("DEMUSE_DATA").ok().map(|d| format!("-{:x}", d.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32))).unwrap_or_default()
+}
+
 /// Takes the place of the only instance, or passes `link` to the one that's
 /// running and returns `None`. Without a link, not even an empty one, that one
 /// isn't disturbed. `tag` keeps separate data folders apart.

@@ -236,7 +236,11 @@ impl App {
                 let c = ui.available_rect_before_wrap().center();
                 icons::paint_large(ui.painter(), c - vec2(0.0, 74.0), Icon::Magnet, 2.4, p.faint);
                 words(ui, c - vec2(0.0, 28.0), e, p.ink, 420.0);
+                let back = if let Src::Link(l) = &pk.src { self.from_firefox(std::slice::from_ref(l)) } else { vec![] };
                 slot(ui, c + vec2(0.0, 18.0), |ui| {
+                    if !back.is_empty() && w::button(ui, super::dpicker::IN_FIREFOX, Kind::Primary, true).clicked() && self.to_firefox(&back) {
+                        return Some(Choice::Skip);
+                    }
                     if pk.queue.is_empty() { w::button(ui, "Close", Kind::Soft, true).clicked().then_some(Choice::Cancel) } else { w::button(ui, "Next", Kind::Soft, true).clicked().then_some(Choice::Skip) }
                 })
             }

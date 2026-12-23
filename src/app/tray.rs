@@ -287,9 +287,10 @@ const FRAME: Duration = Duration::from_micros(6900);
 struct Shell(Rc<RefCell<App>>, Instant);
 
 impl eframe::App for Shell {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, _raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        super::chrome::let_go(ctx, raw);
         #[cfg(debug_assertions)]
-        self.0.borrow_mut().scripted(_ctx, _raw);
+        self.0.borrow_mut().scripted(ctx, raw);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

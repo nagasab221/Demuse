@@ -145,6 +145,11 @@ upload `target/demuse.xpi` (made by `./scripts/extension.sh`) at
 open the signed file it gives back. Until then it can be loaded for one session at
 `about:debugging`. For private windows, allow it in Firefox's settings for extensions.
 
+What Demuse can't download, or shouldn't, goes back with “Download in Firefox”: it's in
+the window for a new link, and next to the error of a download that doesn't work.
+Firefox then opens the link as if there was no Demuse. A click on the extension's icon
+leaves all downloads to Firefox until the next one.
+
 The extension only talks to Demuse on this computer. A site's cookies are kept with
 a download until it's finished.
 

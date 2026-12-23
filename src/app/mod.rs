@@ -334,6 +334,22 @@ impl App {
         self.front = Side::Files;
     }
 
+    /// Those of these links that Firefox would take back.
+    fn from_firefox(&self, links: &[String]) -> Vec<String> {
+        links.iter().filter(|l| self.files.caught(l).is_some()).cloned().collect()
+    }
+
+    /// Has Firefox download these after all. Returns whether it does.
+    fn to_firefox(&self, links: &[String]) -> bool {
+        let tag = crate::single::tag();
+        let all = links.iter().filter_map(|l| self.files.caught(l).map(|c| (l, c)));
+        let ok = all.fold(true, |ok, (l, (n, referer))| crate::browser::give_back(&tag, n, l, &referer) && ok);
+        if !ok {
+            self.eng.notify("Firefox doesn't answer. It was closed since, or its Demuse extension is an older one".into());
+        }
+        ok
+    }
+
     /// Where links are waiting for a choice, by [`Side`].
     fn picking(&self) -> [bool; 4] {
         [self.dpicker.is_some(), self.vpicker.is_some(), self.picker.is_some(), self.tpicker.is_some()]
@@ -713,6 +729,10 @@ fn foot(ui: &mut Ui, info: (&str, Color32), later: bool, can: bool, idle: bool, 
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 7.0;
         let now = w::button(ui, "Download", Kind::Primary, can).clicked() || enter && can;
+        if w::button(ui, "Cancel", Kind::Soft, true).clicked() {
+            // The same as the cross.
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("dialog-x"), true));
+        }
         let wait = later && w::button(ui, "Later", Kind::Soft, can).on_hover_text("Puts it on the list, paused").clicked();
         more(ui);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(RichText::new(info.0).font(theme::sans(12.5)).color(info.1)));
