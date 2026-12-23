@@ -117,6 +117,7 @@ pub fn about(r: &Row) -> String {
 /// Why a running torrent has no speed.
 pub fn doing(r: Option<&Row>) -> &'static str {
     match r {
+        Some(r) if r.alone => "Nobody found yet, still looking",
         Some(r) if !r.j.known => "Getting the file list",
         Some(r) if r.live.peers == 0 => "Looking for peers",
         _ => "Connecting",
@@ -667,6 +668,7 @@ impl App {
         turn(ui, "Ask peers for more peers", "PeX", s.torrent_pex, |s| &mut s.torrent_pex);
         turn(ui, "Find peers in this network", "LPD, for other computers at home", s.torrent_lan, |s| &mut s.torrent_lan);
         turn(ui, "Give way to other traffic", "uTP, which slows down when the line is busy", s.torrent_utp, |s| &mut s.torrent_utp);
+        turn(ui, "Ask public trackers", "Finds peers sooner, and for torrents without trackers. Never for private ones", s.torrent_public, |s| &mut s.torrent_public);
         let n = crate::torrent::meta::trackers(&s.torrent_trackers).len();
         setting(ui, p, "Extra trackers", &if n == 0 { "For every torrent that isn't private".into() } else { format!("{n} for every torrent that isn't private") }, |ui| {
             if w::button(ui, "Edit", Kind::Soft, true).clicked() {

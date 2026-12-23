@@ -2,12 +2,13 @@
 //! safely on the disk, and nothing that's there already is written over.
 
 use crate::engine::store::{Status, Store};
+use crate::pace::Pace;
 use crate::engine::{disk_error, free_space, spawn, Engine, Stage};
 use crate::torrent::{meta, Torrents};
 use crate::web::Files;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -125,13 +126,18 @@ pub const SPARE: u64 = 3 << 30;
 pub struct Meter {
     pub done: AtomicU64,
     pub size: AtomicU64,
+    /// Where each file ends among all bytes, in the order they come out; empty
+    /// if the archive doesn't tell beforehand.
+    pub ends: Mutex<Vec<u64>>,
+    /// Files that came out, as far as only the program tells.
+    pub told: AtomicU64,
     /// See [`SPARE`].
     pub spare: u64,
 }
 
 impl Default for Meter {
     fn default() -> Meter {
-        Meter { done: AtomicU64::new(0), size: AtomicU64::new(0), spare: SPARE }
+        Meter { done: AtomicU64::new(0), size: AtomicU64::new(0), ends: Mutex::default(), told: AtomicU64::new(0), spare: SPARE }
     }
 }
 
@@ -139,6 +145,18 @@ impl Meter {
     /// Counts what came out, but never backwards or past the end.
     fn reach(&self, n: u64) {
         self.done.fetch_max(n.min(self.size.load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
+}
+
+impl Meter {
+    /// Files that are out, and how many there are; 0 if that isn't known.
+    pub fn files(&self) -> (u64, u64) {
+        let e = self.ends.lock().unwrap_or_else(|p| p.into_inner());
+        if e.is_empty() {
+            return (self.told.load(Ordering::Relaxed), 0);
+        }
+        let done = self.done.load(Ordering::Relaxed);
+        (e.partition_point(|x| *x <= done) as u64, e.len() as u64)
     }
 }
 
@@ -162,6 +180,7 @@ fn program(names: &[&str]) -> Option<PathBuf> {
 struct Listing {
     size: u64,
     files: usize,
+    ends: Vec<u64>,
 }
 
 fn text(b: &[u8]) -> String {
@@ -201,7 +220,7 @@ fn list(seven: &Path, a: &Archive, password: &str) -> Result<Listing, Trouble> {
     if o.status.code().is_none_or(|c| c > 1) {
         return Err(Trouble::Failed(format!("Can't be extracted: {}", complaint(&err))));
     }
-    let (mut l, mut size, mut secret) = (Listing { size: 0, files: 0 }, 0, false);
+    let (mut l, mut size, mut secret) = (Listing { size: 0, files: 0, ends: vec![] }, 0, false);
     for line in out.lines() {
         match line.split_once(" = ").or(line.split_once(" =")) {
             Some(("Size", n)) => size = n.trim().parse().unwrap_or(0),
@@ -212,6 +231,7 @@ fn list(seven: &Path, a: &Archive, password: &str) -> Result<Listing, Trouble> {
                 if size != u64::MAX {
                     l.files += 1;
                     l.size += size;
+                    l.ends.push(l.size);
                 }
             }
             _ => {}
@@ -227,14 +247,24 @@ fn list(seven: &Path, a: &Archive, password: &str) -> Result<Listing, Trouble> {
 fn run(mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBool, (work, least): (&Path, u64)) -> Result<(i32, String), Trouble> {
     c.stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| Trouble::Failed(format!("The program for extracting doesn't start: {e}")))?;
-    let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+    let (mut out, err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
     let (stop, fed) = (AtomicBool::new(false), feed.is_some());
     std::thread::scope(|s| {
         let said = s.spawn(move || {
-            let mut b = vec![];
-            let _ = err.by_ref().take(64 * 1024).read_to_end(&mut b);
-            let _ = std::io::copy(&mut err, &mut std::io::sink());
-            text(&b)
+            let (mut said, mut line, mut err) = (vec![], vec![], std::io::BufReader::new(err));
+            while err.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+                // "x name" is a file that came out, with ": " and what's wrong
+                // with it, if anything is.
+                let file = fed && line.starts_with(b"x ");
+                if file && !line.ends_with(b"/\n") {
+                    meter.told.fetch_add(1, Ordering::Relaxed);
+                }
+                if said.len() < 64 * 1024 && (!file || line.windows(2).any(|w| w == b": ")) {
+                    said.extend_from_slice(&line);
+                }
+                line.clear();
+            }
+            text(&said)
         });
         s.spawn(|| {
             // " 34% 12 - name", each over the last one.
@@ -362,6 +392,7 @@ pub fn unpack(a: &Archive, password: &str, meter: &Meter, cancel: &AtomicBool, t
     if let Some(s) = seven.as_ref().filter(|_| a.kind != Kind::Tar) {
         let l = list(s, a, password)?;
         (files, size, exact) = (l.files, l.size, true);
+        *meter.ends.lock().unwrap_or_else(|p| p.into_inner()) = l.ends;
         if files == 0 {
             return Err(Trouble::Failed("There's nothing in this archive".into()));
         }
@@ -373,6 +404,7 @@ pub fn unpack(a: &Archive, password: &str, meter: &Meter, cancel: &AtomicBool, t
     // One of unknown size may take what there is, except for the spare part.
     let least = if exact { meter.spare / 3 } else { meter.spare };
     meter.done.store(0, Ordering::Relaxed);
+    meter.told.store(0, Ordering::Relaxed);
     meter.size.store(size, Ordering::Relaxed);
     let work = dir.join(format!("{TEMP}{:08x}", fastrand::u32(..)));
     temp(&work);
@@ -408,7 +440,7 @@ fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, meter: &Meter, canc
                 // The common one has to be told how it's compressed.
                 c.args(match last.as_str() { "gz" | "tgz" => vec!["-z"], "xz" | "txz" => vec!["-J"], "bz2" | "tbz2" => vec!["-j"], "zst" | "tzst" => vec!["--zstd"], _ => vec![] });
             }
-            c.args(["-x", "--no-same-owner", "-f", "-"]).current_dir(work);
+            c.args([if p.ends_with("bsdtar") { "-xv" } else { "-x" }, "--no-same-owner", "-f", "-"]).current_dir(work);
             run(c, Some(fs::File::open(&a.first).map_err(|e| Trouble::Failed(disk_error(&e, work)))?), meter, cancel, room)?
         }
         (_, Some(p)) => {
@@ -488,6 +520,12 @@ pub struct Progress {
     pub speed: f64,
     /// Which of how many archives it is.
     pub at: (usize, usize),
+    /// Files that are out, and how many there are; 0 if that isn't known.
+    pub files: (u64, u64),
+    /// Seconds to go, once that can be told.
+    pub left: Option<u64>,
+    /// The disk hasn't taken anything for a while.
+    pub still: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -681,18 +719,20 @@ impl Unpacker {
             let over = AtomicBool::new(false);
             let end = std::thread::scope(|s| {
                 s.spawn(|| {
-                    let (mut speed, mut before, mut t) = (0.0, 0, std::time::Instant::now());
+                    let (mut pace, mut before, mut t) = (Pace::default(), (0, 0), std::time::Instant::now());
                     while !over.load(Ordering::Relaxed) {
                         let (done, size) = (own.done.load(Ordering::Relaxed), own.size.load(Ordering::Relaxed));
                         let secs = t.elapsed().as_secs_f64();
-                        if secs > 0.2 {
-                            let new = done.saturating_sub(before) as f64 / secs;
-                            // Steady after the first moments.
-                            speed = if speed == 0.0 { new } else { speed * 0.7 + new * 0.3 };
-                            (before, t) = (done, std::time::Instant::now());
+                        let files = own.files();
+                        if done < before.0 || size == 0 {
+                            // Not begun yet, or once more with another password.
+                            (pace, before, t) = (Pace::default(), (done, files.0), std::time::Instant::now());
+                        } else if secs > 0.5 {
+                            pace.add(done - before.0, files.0.saturating_sub(before.1), secs, (size - done.min(size), files.1.saturating_sub(files.0)));
+                            (before, t) = ((done, files.0), std::time::Instant::now());
                         }
                         if let Some(t) = self.lock().iter_mut().find(|t| t.at == at) {
-                            t.state = State::Running(Progress { done, size, speed, at: (k + 1, n) });
+                            t.state = State::Running(Progress { done, size, speed: pace.speed(), at: (k + 1, n), files, left: pace.left().map(|s| s.round() as u64), still: pace.still() });
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }

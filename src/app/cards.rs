@@ -784,8 +784,7 @@ impl App {
         let (cut_low, _) = match (trouble, &j.note) {
             (Some(e), _) => write(ui, pos2(x, low), end_low - 14.0, e, theme::sans(12.0), if j.is(Status::Failed) { p.danger } else { p.warn }),
             _ if extracting.is_some() => {
-                let x = extracting.unwrap_or_default();
-                let s = if x.size == 0 { "Waiting to be extracted".into() } else if x.at.1 > 1 { format!("Extracting {} of {}", x.at.0, x.at.1) } else { "Extracting".into() };
+                let s = extracting_line(extracting.unwrap_or_default());
                 write(ui, pos2(left, low), end_low - 14.0, &s, theme::sans(12.0), p.sub)
             }
             (None, Some(n)) if done => write(ui, pos2(x, low), end_low - 14.0, n, theme::sans(12.0), p.warn),
@@ -930,9 +929,31 @@ pub(super) fn extracting(p: &Palette, x: Progress) -> (String, Color32) {
     match x {
         x if x.size == 0 => ("Waiting".into(), p.sub),
         x if x.done >= x.size => ("Finishing".into(), p.sub),
-        x if x.speed > 2048.0 => (format!("{} · {}", fmt::speed(x.speed), fmt::time(((x.size - x.done) as f64 / x.speed) as u64)), p.ink),
-        _ => ("Starting".into(), p.sub),
+        x if x.done == 0 => ("Starting".into(), p.sub),
+        x => {
+            let now = if x.still { "Waiting for the disk".into() } else { fmt::speed(x.speed) };
+            (x.left.map_or(now.clone(), |l| format!("{now} · {}", fmt::time(l.max(1)))), if x.still { p.sub } else { p.ink })
+        }
     }
+}
+
+/// "12 of 114 files", as far as that's known.
+pub(super) fn files_out(x: Progress) -> Option<String> {
+    let n = |n: u64| list::thousands(n as usize);
+    match x.files {
+        (_, 0 | 1) if x.files.0 < 2 => None,
+        (a, 0) => Some(format!("{} files", n(a))),
+        (a, b) => Some(format!("{} of {} files", n(a), n(b))),
+    }
+}
+
+/// What the line below the name says meanwhile.
+pub(super) fn extracting_line(x: Progress) -> String {
+    let mut s = if x.size == 0 { "Waiting to be extracted".into() } else if x.at.1 > 1 { format!("Extracting {} of {}", x.at.0, x.at.1) } else { "Extracting".to_string() };
+    if let Some(f) = files_out(x).filter(|_| x.size > 0) {
+        s += &format!(" · {f}");
+    }
+    s
 }
 
 /// A small button in a row that's always in sight, ending at `at`; returns

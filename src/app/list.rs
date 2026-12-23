@@ -670,7 +670,7 @@ impl App {
         let (cut, _) = write(ui, pos2(x, up), end_up - 14.0, &r.name, theme::semibold(13.0), p.ink);
         let (about, color) = match r.error.as_ref().filter(|_| r.status == Status::Failed) {
             Some(e) => (e.clone(), p.danger),
-            None if busy.is_some() => ("Extracting".into(), p.sub),
+            None if busy.is_some() => (cards::extracting_line(busy.unwrap_or_default()), p.sub),
             None if r.extracted => (format!("Extracted to {}", r.target.file_name().unwrap_or_default().to_string_lossy()), p.sub),
             None if look.trouble(r).is_some() => (look.trouble(r).unwrap_or_default(), p.warn),
             None => {
@@ -716,7 +716,8 @@ impl App {
             Status::Done if look.extracting(r).is_some_and(|x| x.size > 0) => {
                 let x = look.extracting(r).unwrap_or_default();
                 let end = figure(ui, pos2(right, mid), state(p, v, r, look).0, p.ink);
-                figure(ui, pos2((right - 72.0).min(end - 16.0), mid), progress(x.done, x.size), p.sub)
+                let files = cards::files_out(x).map(|f| format!("{f} · ")).unwrap_or_default();
+                figure(ui, pos2((right - 72.0).min(end - 16.0), mid), files + &progress(x.done, x.size), p.sub)
             }
             Status::Done => {
                 icons::paint(ui.painter(), pos2(right - 6.0, mid), if r.extracted { Icon::Folder } else { Icon::Tick }, p.sub);
@@ -1031,7 +1032,7 @@ fn how_many(done: usize, files: usize) -> String {
     }
 }
 
-fn thousands(n: usize) -> String {
+pub(super) fn thousands(n: usize) -> String {
     if n < 1000 { n.to_string() } else { format!("{},{:03}", n / 1000, n % 1000) }
 }
 

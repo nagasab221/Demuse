@@ -39,6 +39,8 @@ namespace {
 struct Session {
     lt::session ses;
     std::mutex lock;
+    /// Held while news is read: fetching some frees what was fetched before.
+    std::mutex reading;
     std::map<std::int64_t, lt::torrent_handle> all;
     explicit Session(lt::session_params p) : ses(std::move(p)) {}
 };
@@ -352,6 +354,7 @@ void piece_map(Dict& out, lt::torrent_handle const& h) {
 
 /// What has happened since the last time.
 List news(Session& s) {
+    std::lock_guard<std::mutex> only(s.reading);
     std::vector<lt::alert*> all;
     s.ses.pop_alerts(&all);
     List out;
@@ -460,7 +463,8 @@ entry call(Session* s, bdecode_node const& d) {
     } else if (what == "announce") {
         h.force_reannounce(0, -1, lt::torrent_handle::ignore_min_interval);
         h.force_dht_announce();
-    } else if (what == "sequential") h.set_flags(num(d, "on") ? tf::sequential_download : lt::torrent_flags_t{}, tf::sequential_download);
+    } else if (what == "dht") h.force_dht_announce();
+    else if (what == "sequential") h.set_flags(num(d, "on") ? tf::sequential_download : lt::torrent_flags_t{}, tf::sequential_download);
     else if (what == "prio") h.prioritize_files(priorities(str(d, "prio")));
     else if (what == "play") play(h, d);
     else if (what == "need") {

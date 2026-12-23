@@ -337,7 +337,7 @@ fn a_shared_torrent_is_extracted_too() {
     tor.extend(sums);
     tor.extend(b"ee");
     let store = |sub: &str| Store::open(d.join("data").join(sub)).unwrap();
-    store("").write("settings.json", &serde_json::to_vec(&Settings { dest: d.join("m"), extract: true, share: Share::Forever, ..Default::default() }).unwrap()).unwrap();
+    store("").write("settings.json", &serde_json::to_vec(&Settings { dest: d.join("m"), extract: true, share: Share::Forever, torrent_public: false, ..Default::default() }).unwrap()).unwrap();
     let start = || {
         let eng = Engine::start(store(""), Api::default()).unwrap();
         let f = Files::start(store("files"), eng.clone()).unwrap();
@@ -375,4 +375,32 @@ fn a_shared_torrent_is_extracted_too() {
     println!("left after deleting with files: {:?}", names(&d.join("down")));
     u.shutdown(); t.shutdown(); f.shutdown(); eng.shutdown();
     std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Prints how a real archive goes. It's deleted afterwards, so give a copy.
+#[test]
+#[ignore]
+fn real_time_left() {
+    let p = PathBuf::from(std::env::var("DEMUSE_ARCHIVE").unwrap());
+    let d = p.parent().unwrap().to_path_buf();
+    let a = demuse::unpack::find(&p).unwrap();
+    let m = Meter::default();
+    let mut pace = demuse::pace::Pace::default();
+    let (begin, over) = (Instant::now(), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let (mut before, mut k) = ((0, 0), 0);
+            while !over.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                let (done, size, f) = (m.done.load(Ordering::Relaxed), m.size.load(Ordering::Relaxed), m.files());
+                if size == 0 { continue }
+                pace.add(done - before.0, f.0 - before.1, 0.5, (size - done, f.1 - f.0));
+                (before, k) = ((done, f.0), k + 1);
+                if k % 8 == 0 { println!("{:>3.0}s  {} of {} files  {:.0}%  {:.0} MB/s  left {:?} still {}", begin.elapsed().as_secs_f64(), f.0, f.1, done as f64 / size as f64 * 100.0, pace.speed() / 1e6, pace.left().map(|l| l.round()), pace.still()) }
+            }
+        });
+        let r = demuse::unpack::unpack(&a, "", &m, &AtomicBool::new(false), &|_| ());
+        over.store(true, Ordering::Relaxed);
+        println!("{:.0}s in all: {:?} in {d:?}", begin.elapsed().as_secs_f64(), r.is_ok());
+    });
 }

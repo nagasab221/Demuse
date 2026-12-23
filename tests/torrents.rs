@@ -51,7 +51,7 @@ impl Demuse {
     fn open(dir: PathBuf) -> Demuse {
         let store = Store::open(dir.join("data")).unwrap();
         if store.read("settings.json").is_none() {
-            let s = Settings { dest: dir.join("m"), torrent_dest: dir.join("down"), ..Default::default() };
+            let s = Settings { dest: dir.join("m"), torrent_dest: dir.join("down"), torrent_public: false, ..Default::default() };
             store.write("settings.json", &serde_json::to_vec(&s).unwrap()).unwrap();
         }
         let eng = Engine::start(store, Api::default()).unwrap();
@@ -162,7 +162,7 @@ fn downloads_chooses_shares_and_carries_on() {
     d.put("Set/mine.txt", b"mine");
     d.t.remove_with(&[id], true);
     let t = Instant::now();
-    while d.down().join("Set/a.bin").exists() && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(50)) }
+    while (d.down().join("Set/a.bin").exists() || d.down().join("Set/sub").exists()) && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(50)) }
     assert!(!d.down().join("Set/a.bin").exists() && !d.down().join("Set/sub").exists() && d.has("Set/mine.txt", b"mine"));
     gone(&s.close());
     gone(&d.close());
@@ -369,4 +369,36 @@ fn waits_its_turn_and_stops_at_the_ratio() {
     assert_eq!(d.t.view().rows[3].j.name, "new.bin");
     assert!(!watch.join("new.torrent").exists() && watch.join("old.torrent").exists());
     for x in [s, d, e] { gone(&x.close()) }
+}
+
+/// A free film whose link and torrent file name no tracker, over the real
+/// network: `cargo test --test torrents real_ -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn real_without_trackers() {
+    let name = std::env::var("DEMUSE_CASE").unwrap_or("plain".into());
+    let dir = std::env::temp_dir().join(format!("demuse-t-real-{name}-{}", std::process::id()));
+    let store = Store::open(dir.join("data")).unwrap();
+    let s = Settings { dest: dir.join("m"), torrent_dest: dir.join("down"), torrent_public: std::env::var("DEMUSE_PUBLIC").is_ok(), ..Default::default() };
+    store.write("settings.json", &serde_json::to_vec(&s).unwrap()).unwrap();
+    let eng = Engine::start(store, Api::default()).unwrap();
+    let t = Torrents::start(Store::open(dir.join("data/torrents")).unwrap(), eng.clone()).unwrap();
+    let torrent = std::env::var("DEMUSE_TORRENT").ok().map(|p| std::fs::read(p).unwrap());
+    let magnet = if torrent.is_some() { String::new() } else { "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10".into() };
+    t.add(New { torrent, magnet, dest: dir.join("down"), ..Default::default() }).unwrap();
+    let begin = Instant::now();
+    let mut last = String::new();
+    while begin.elapsed() < Duration::from_secs(45) {
+        let v = t.view();
+        let r = &v.rows[0];
+        let now = format!("{:?} known {} peers {} seeds {} of {}/{} got {} MB {:?} deaf {:?}", r.j.status.0, r.j.known, r.live.peers, r.live.seeds, r.live.known_peers, r.live.known_seeds, r.j.done >> 20, r.j.error, v.deaf);
+        if now != last { println!("{name} {:>4.1}s {now}", begin.elapsed().as_secs_f64()); last = now }
+        if r.j.done > 12 << 20 { break }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if let Ok(k) = std::env::var("DEMUSE_KEEP") {
+        for f in std::fs::read_dir(dir.join("data/torrents")).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "torrent")) { std::fs::copy(f.path(), &k).unwrap(); }
+    }
+    t.shutdown(); eng.shutdown();
+    std::fs::remove_dir_all(&dir).unwrap();
 }

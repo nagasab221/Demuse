@@ -250,6 +250,31 @@ pub fn sweep(files: &[PathBuf], dest: &Path) {
     dirs.iter().for_each(|d| _ = std::fs::remove_dir(d));
 }
 
+/// Trackers open to every torrent. A torrent without any of its own is found
+/// far sooner through them. Chosen by what they answered on 2026-12-23
+/// and by how long they've been around.
+pub const PUBLIC: [&str; 10] = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.qu.ax:6969/announce",
+    "udp://tracker-udp.gbitt.info:80/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://tracker.dler.org:6969/announce",
+];
+
+/// What every torrent that isn't private asks, besides its own.
+pub fn for_all(s: &crate::engine::store::Settings) -> Vec<String> {
+    let mut all = trackers(&s.torrent_trackers);
+    if s.torrent_public {
+        all.extend(PUBLIC.iter().map(|t| t.to_string()).filter(|t| !trackers(&s.torrent_trackers).contains(t)));
+    }
+    all
+}
+
 /// Links to trackers out of any text.
 pub fn trackers(text: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![];
@@ -269,6 +294,16 @@ mod tests {
     fn info() -> Info {
         let f = |path: &str, size, first| File { path: path.into(), size, first, pad: false };
         Info { folder: true, piece: 100, files: vec![f("T/a.bin", 1000, 0), f("T/sub/b?.bin", 30, 1000), f("T/c.bin", 500, 1030)], ..Default::default() }
+    }
+
+    #[test]
+    fn public_trackers_unless_turned_off() {
+        let mut s = crate::engine::store::Settings { torrent_trackers: format!("udp://mine.example:1/announce {}", PUBLIC[0]), ..Default::default() };
+        let all = for_all(&s);
+        assert!(all.len() == PUBLIC.len() + 1 && all[0] == "udp://mine.example:1/announce");
+        assert_eq!(trackers(&PUBLIC.join(" ")), PUBLIC);
+        s.torrent_public = false;
+        assert_eq!(for_all(&s).len(), 2);
     }
 
     #[test]

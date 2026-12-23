@@ -84,6 +84,8 @@ pub struct Settings {
     pub encrypt: Encrypt,
     pub torrent_conns: usize,
     /// Trackers that every public torrent gets as well.
+    /// Asks the well-known public trackers as well.
+    pub torrent_public: bool,
     pub torrent_trackers: String,
     /// Torrent files that turn up in this folder are opened, or added without
     /// asking.
@@ -162,6 +164,7 @@ impl Default for Settings {
             torrent_utp: true,
             encrypt: Encrypt::Prefer,
             torrent_conns: 150,
+            torrent_public: true,
             torrent_trackers: String::new(),
             watch_folder: None,
             watch_quiet: false,

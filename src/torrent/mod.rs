@@ -11,7 +11,7 @@ use crate::engine::{average, disk_error, free_space, spawn, Engine, Stage};
 use meta::{prio_of, wants, Info, There};
 use native::{Dict, Session, Value};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 const LIST: &str = "torrents.json";
+/// How long to look before saying that nobody has it.
+const ALONE: Duration = Duration::from_secs(60);
+/// When to ask DHT again, in seconds from a torrent's start. libtorrent asks
+/// once at that moment, often before DHT itself has found anybody, and then
+/// only a quarter of an hour later.
+const AGAIN: [u64; 7] = [3, 8, 15, 30, 60, 150, 300];
+/// Knowing this many is enough.
+const PLENTY: i64 = 30;
 const DHT: &str = "network.state";
 /// Without data for this long, one doesn't keep others waiting.
 const STALLED: Duration = Duration::from_secs(90);
@@ -248,6 +256,8 @@ pub struct Detail {
 struct Inner {
     jobs: Vec<Slot>,
     looks: Vec<Look>,
+    /// Since when each torrent runs, and how often DHT was asked again.
+    asked: HashMap<u64, (Instant, usize)>,
     gone: Vec<Gone>,
     next_id: u64,
     session: Option<Arc<Session>>,
@@ -291,6 +301,8 @@ pub struct Row {
     pub again: Option<u64>,
     /// Data comes and goes right now, or it waits for others to connect.
     pub running: bool,
+    /// It has looked for a while and nobody has it.
+    pub alone: bool,
     /// There are archives in it, and something to play.
     pub packed: bool,
     pub film: bool,
@@ -386,6 +398,7 @@ impl Torrents {
                 next_id: jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1,
                 jobs: jobs.into_iter().map(Slot::new).collect(),
                 looks: vec![],
+                asked: HashMap::new(),
                 gone: vec![],
                 session: None,
                 told: Dict::default(),
@@ -729,6 +742,7 @@ impl Torrents {
                     .or(s.playing.and_then(|p| p.1).filter(|_| s.j.status.0 == Status::Active).map(|n| ("Buffering", n))),
                 again: s.after.filter(|_| s.j.status.0 == Status::Queued).map(|t| t.saturating_duration_since(now).as_secs() + 1),
                 running: matches!(s.mode, Mode::Run | Mode::Share | Mode::Look),
+                alone: matches!(s.mode, Mode::Run | Mode::Look) && s.fed.elapsed() > ALONE && s.live.peers == 0 && s.live.known_peers <= 0 && s.live.known_seeds <= 0,
                 packed: s.has.is_some_and(|h| h.0),
                 film: s.has.is_some_and(|h| h.1),
             }).collect(),
@@ -973,7 +987,7 @@ impl Torrents {
 
     fn look_request(&self, id: u64, magnet: &str, set: &Settings) -> Dict {
         let parts = self.store.dir.join("parts").display().to_string();
-        let more = meta::trackers(&set.torrent_trackers);
+        let more = meta::for_all(set);
         Dict::default().with("id", id).with("magnet", magnet).with("dir", parts.as_str()).with("look", true).with("nopex", !set.torrent_pex).with("trackers", list(&more))
     }
 
@@ -1025,7 +1039,7 @@ impl Torrents {
         let parts = format!("{}{}", "../".repeat(40), self.store.dir.join("parts").display().to_string().trim_start_matches('/'));
         let mut more = j.trackers.clone();
         if !info.private {
-            more.extend(meta::trackers(&set.torrent_trackers));
+            more.extend(meta::for_all(set));
         }
         let names: Vec<Value> = j.names.iter().map(|(n, p)| Value::from(vec![Value::from(*n), Value::from(p.as_str())])).collect();
         let torrent = self.store.read(&format!("{id}.torrent")).ok_or("Its torrent file has gone. Add it again to continue")?;
@@ -1186,8 +1200,16 @@ impl Torrents {
             g.port = st.num("port") as u16;
         }
         let (mut down, mut up) = (0, 0);
+        g.asked.retain(|id, _| st.dicts("torrents").any(|t| t.num("id") as u64 == *id));
         for t in st.dicts("torrents") {
             let id = t.num("id") as u64;
+            let a = g.asked.entry(id).or_insert((Instant::now(), 0));
+            if AGAIN.get(a.1).is_some_and(|s| a.0.elapsed().as_secs() >= *s) {
+                a.1 += 1;
+                if let Some(ses) = ses.as_ref().filter(|_| set.torrent_dht && !t.on("finished") && t.num("known_peers") < PLENTY) {
+                    let _ = ses.tell("dht", id);
+                }
+            }
             let live = Live { peers: t.many("peers"), seeds: t.many("seeds"), known_peers: t.num("known_peers"), known_seeds: t.num("known_seeds"), copies: t.many("copies"), wasted: t.many("wasted") };
             if let Some(l) = g.looks.iter_mut().find(|l| l.id == id) {
                 l.live = live;

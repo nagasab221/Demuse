@@ -148,7 +148,7 @@ pub fn demo_files() -> crate::web::View {
 
 pub fn demo_unpacking() -> std::collections::HashMap<(crate::unpack::List, u64), crate::unpack::State> {
     use crate::unpack::{List::Files, Progress, State};
-    [((Files, 11), State::Running(Progress { done: 1200 << 20, size: 3400 << 20, speed: 212e6, at: (1, 1) })), ((Files, 12), State::Password), ((Files, 13), State::Failed("Not enough space to extract: needs 9.10 GB and 3.00 GB to spare, 8.42 GB free".into()))].into()
+    [((Files, 11), State::Running(Progress { done: 1200 << 20, size: 3400 << 20, speed: 21e6, at: (1, 1), files: (56, 1140), left: Some(131), still: false })), ((Files, 12), State::Password), ((Files, 13), State::Failed("Not enough space to extract: needs 9.10 GB and 3.00 GB to spare, 8.42 GB free".into()))].into()
 }
 
 pub fn demo_torrents() -> crate::torrent::View {
@@ -169,7 +169,7 @@ pub fn demo_torrents() -> crate::torrent::View {
         ("Extracted already", Status::Done, 420, 420, 0.0, 0.0, 0, 0, false, true),
     ];
     let rows = samples.into_iter().enumerate().map(|(i, s)| Row {
-        speed: s.4, up: s.5, again: None, running: s.1 == Status::Active || i == 7, film: s.8, packed: s.9,
+        speed: s.4, up: s.5, again: None, running: s.1 == Status::Active || i == 7, alone: false, film: s.8, packed: s.9,
         live: Live { peers: s.7, seeds: s.6, known_peers: 210, known_seeds: 95, copies: 41_200, wasted: 0 },
         task: (s.1 == Status::Checking).then_some(("Checking", 37)),
         j: Job {
