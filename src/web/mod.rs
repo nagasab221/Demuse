@@ -90,6 +90,9 @@ pub struct Job {
     /// The folder it came with: its number and name.
     #[serde(default)]
     pub set: Option<(u64, String)>,
+    /// It was an archive; `target` is the folder that came out of it.
+    #[serde(default)]
+    pub extracted: bool,
 }
 
 impl Job {
@@ -447,7 +450,7 @@ impl Files {
             }
             g.jobs.push(Slot::new(Job {
                 id, url: e.link.clone(), name, dest: dir, part, target: None, size: e.size().unwrap_or(0), done: 0, mark: e.source.as_ref().and_then(|s| s.mark.clone()),
-                login: e.login, status: Status::Queued, error: None, stale: false, note: None, high: false, set: set.clone(),
+                login: e.login, status: Status::Queued, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false,
             }));
             added += 1;
         }
@@ -564,6 +567,15 @@ impl Files {
     fn clear(&self, j: &Job) {
         let _ = fs::remove_file(&j.part);
         self.store.drop_progress(j.id);
+    }
+
+    /// These files were archives. They're gone, and `to` is what came out.
+    pub fn extracted(&self, gone: &[PathBuf], to: &Path, note: Option<String>) {
+        let mut g = self.lock();
+        for s in g.jobs.iter_mut().filter(|s| s.j.status == Status::Done && s.j.target.as_ref().is_some_and(|t| gone.contains(t))) {
+            (s.j.target, s.j.extracted, s.j.note) = (Some(to.into()), true, note.clone());
+        }
+        g.save = true;
     }
 
     pub fn clear_done(&self) {

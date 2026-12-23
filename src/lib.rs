@@ -15,5 +15,6 @@ pub mod single;
 #[cfg(feature = "gui")]
 pub mod ui;
 pub mod torrent;
+pub mod unpack;
 pub mod video;
 pub mod web;

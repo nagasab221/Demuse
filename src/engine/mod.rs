@@ -238,6 +238,8 @@ pub struct Row {
     pub high: bool,
     /// When it was last changed, in Unix time; 0 if unknown.
     pub time: u64,
+    /// It was an archive; `target` is the folder that came out of it.
+    pub extracted: bool,
 }
 
 /// A download: the files added from one link.
@@ -532,6 +534,7 @@ impl Engine {
                     error: None,
                     done: 0,
                     high: false,
+                    extracted: false,
                     time: Some(f.time),
                 },
                 run: None,
@@ -763,6 +766,15 @@ impl Engine {
 
     /// Takes finished downloads off the list. One with files still to come
     /// keeps them all, or it would look less far along than it is.
+    /// These files were archives. They're gone, and `to` is what came out.
+    pub fn extracted(&self, gone: &[PathBuf], to: &Path) {
+        let mut g = self.lock();
+        for i in g.items.iter_mut().filter(|i| i.e.status == Status::Done && gone.contains(&i.e.target)) {
+            (i.e.target, i.e.extracted) = (to.into(), true);
+        }
+        g.save_queue = true;
+    }
+
     pub fn clear_done(&self) {
         let mut g = self.lock();
         let open: HashSet<u64> = g.items.iter().filter(|i| i.e.status != Status::Done).map(|i| i.e.op).collect();
@@ -889,6 +901,7 @@ impl Engine {
                 name: i.e.name.clone(),
                 folder: i.e.part.parent().unwrap_or(Path::new("")).into(),
                 target: i.e.target.clone(),
+                extracted: i.e.extracted,
                 size: i.e.size,
                 done: match (&i.run, i.e.status) {
                     (Some(t), Status::Checking) => t.checked.load(Ordering::Relaxed),

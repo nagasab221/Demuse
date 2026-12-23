@@ -673,8 +673,8 @@ impl Torrents {
     }
 
     /// Its archives were extracted to `to`, and are gone.
-    pub fn extracted(&self, id: u64, to: &Path) {
-        self.with(&[id], |s, _| (s.j.extracted, s.j.sharing, s.j.note) = (Some(to.into()), false, None));
+    pub fn extracted(&self, id: u64, to: &Path, note: Option<String>) {
+        self.with(&[id], |s, _| (s.j.extracted, s.j.sharing, s.j.note) = (Some(to.into()), false, note.clone()));
     }
 
     fn with(&self, ids: &[u64], mut f: impl FnMut(&mut Slot, Option<&Session>)) {

@@ -257,6 +257,9 @@ pub struct Entry {
     /// if it hasn't been asked.
     #[serde(default)]
     pub time: Option<u64>,
+    /// It was an archive; `target` is the folder that came out of it.
+    #[serde(default)]
+    pub extracted: bool,
 }
 
 fn key_out<S: Serializer>(k: &FileKey, s: S) -> Result<S::Ok, S::Error> {
@@ -375,7 +378,7 @@ mod tests {
         let e = |id, share: Option<&str>, part: &str| Entry {
             id, op: 0, name: format!("{id}.bin"), size: 1, handle: id.to_string(), folder: share.map(String::from),
             key: FileKey::from_bytes(&[0; 32]).unwrap(), part: part.into(), target: "/x".into(), status: Status::Done,
-            error: None, done: 1, high: false, time: None,
+            error: None, done: 1, high: false, time: None, extracted: false,
         };
         let mut l = [e(1, Some("s"), "/d/One/Sub/1.part"), e(2, None, "/d/2.part"), e(3, Some("s"), "/d/One/Sub/3.part"), e(4, Some("t"), "/old/Two/a/4.part"), e(5, Some("t"), "/old/Two/b/5.part"), e(6, None, "/d/6.part")];
         let mut ops = vec![];
