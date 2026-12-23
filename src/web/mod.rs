@@ -103,6 +103,9 @@ pub struct Job {
     pub added: u64,
     #[serde(default)]
     pub finished: u64,
+    /// How long it was being downloaded, in milliseconds; 0 if unknown.
+    #[serde(default)]
+    pub took: u64,
 }
 
 impl Job {
@@ -527,7 +530,7 @@ impl Files {
             }
             g.jobs.push(Slot::new(Job {
                 id, url: e.link.clone(), name, dest: dir, part, target: None, size: e.inner.as_ref().map_or(e.size().unwrap_or(0), |m| m.packed), done: 0, mark: e.source.as_ref().and_then(|s| s.mark.clone()),
-                login: e.login, status: if later { Status::Paused } else { Status::Queued }, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false, inner: e.inner.clone(), added: crate::now(), finished: 0,
+                login: e.login, status: if later { Status::Paused } else { Status::Queued }, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false, inner: e.inner.clone(), added: crate::now(), finished: 0, took: 0,
             }));
             added += 1;
         }
@@ -574,7 +577,7 @@ impl Files {
                 let j = &mut g.jobs[i].j;
                 let _ = fs::remove_file(&j.part);
                 self.store.drop_progress(id);
-                (j.done, j.size, j.mark) = (0, 0, None);
+                (j.done, j.size, j.mark, j.took) = (0, 0, None, 0);
             }
         }
         drop(g);
@@ -762,6 +765,7 @@ impl Files {
             let b = r.received.load(Ordering::Relaxed);
             let new = b.saturating_sub(std::mem::replace(&mut s.sampled, b));
             g.received += new;
+            s.j.took += (secs * 1000.0) as u64;
             s.speed = s.speed * 0.7 + new as f64 / secs * 0.3;
         }
         g.samples.push_back((now, g.received));

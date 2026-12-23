@@ -237,7 +237,7 @@ impl Picker {
     /// How large its dialog is.
     pub fn size(&self) -> egui::Vec2 {
         match self.files.len() {
-            0 => vec2(460.0, 150.0),
+            0 => vec2(470.0, FITS),
             n => vec2(680.0, (n as f32 * PICK_ROW + 250.0).min(580.0)),
         }
     }
@@ -324,7 +324,7 @@ impl App {
                 ui.label(RichText::new(pk.error.as_deref().unwrap_or("Reading the list of files…")).color(p.sub));
             });
             ui.add_space(14.0);
-            close |= w::button(ui, "Back", Kind::Soft, true).clicked();
+            close |= ends(ui, |ui| w::button(ui, "Back", Kind::Soft, true).clicked());
         } else {
             close |= self.pick_files(ui, p, &mut pk);
         }
@@ -370,7 +370,7 @@ impl App {
         });
         ui.add_space(6.0);
         w::hairline(ui);
-        let tall = (ui.available_height() - 91.0).max(60.0);
+        let tall = (ui.available_height() - 85.0).max(60.0);
         let mut right = false;
         egui::ScrollArea::vertical().id_salt("pick").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show_rows(ui, PICK_ROW, lines.len(), |ui, range| {
             for l in &lines[range] {
@@ -409,7 +409,7 @@ impl App {
         let n = pk.picked.len();
         let info = if n == 0 { "Nothing selected".into() } else { format!("{}, {}", count(n), fmt::size(size)) };
         let idle = !egui::Popup::is_any_open(ui.ctx()) && !self.asking();
-        if foot(ui, p, (&info, p.sub), false, n > 0 && Path::new(pk.dest.trim()).is_absolute(), idle, |_| {}).is_none() {
+        if foot(ui, (&info, p.sub), false, n > 0 && Path::new(pk.dest.trim()).is_absolute(), idle, |_| {}).is_none() {
             return false;
         }
         let kins: Vec<_> = pk.kins.iter().filter(|(i, k)| pk.picked.contains(i) && !k.same).cloned().collect();

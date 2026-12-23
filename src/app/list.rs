@@ -45,7 +45,6 @@ pub struct Cols {
     speed: f32,
     time: f32,
     added: Option<f32>,
-    right: f32,
 }
 
 impl Cols {
@@ -56,7 +55,7 @@ impl Cols {
         let speed = time - 95.0;
         let bar = if rect.width() > 860.0 { 186.0 } else { 146.0 };
         let stat = (speed - 98.0 - bar, speed - 98.0);
-        Cols { left: rect.left() + 9.0, name: stat.0 - 90.0, size: stat.0 - 16.0, stat, speed, time, added, right: rect.right() }
+        Cols { left: rect.left() + 9.0, name: stat.0 - 90.0, size: stat.0 - 16.0, stat, speed, time, added }
     }
 }
 
@@ -79,9 +78,13 @@ impl App {
             self.tools_menu(&tools, p, v);
             let mut left = ui.new_child(egui::UiBuilder::new().id_salt("top-left").max_rect(Rect::from_min_max(pos2(bar.left() + 37.0, bar.top()), pos2(tools.rect.left() - 4.0, bar.bottom()))).layout(Layout::left_to_right(Align::Center)));
             left.spacing_mut().item_spacing.x = 0.0;
-            for (f, name) in [(Filter::All, "All"), (Filter::Active, "In progress"), (Filter::Waiting, "Waiting"), (Filter::Done, "Finished"), (Filter::Failed, "Failed")] {
-                let n = lines.iter().filter(|l| l.is_in(f)).count();
-                if w::tab(&mut left, name, Some(n).filter(|n| *n > 0), !on && self.list.filter == f).clicked() {
+            let tabs = [(Filter::All, "All"), (Filter::Active, "In progress"), (Filter::Waiting, "Waiting"), (Filter::Done, "Finished"), (Filter::Failed, "Failed")];
+            let tabs = tabs.map(|(f, name)| (f, name, Some(lines.iter().filter(|l| l.is_in(f)).count()).filter(|n| *n > 0)));
+            // In a narrow window only the current one keeps its number.
+            let fits = tabs.iter().map(|t| w::tab_width(&left, t.1, t.2)).sum::<f32>() <= left.available_width();
+            for (f, name, n) in tabs {
+                let now = !on && self.list.filter == f;
+                if w::tab(&mut left, name, n.filter(|_| fits || now), now).clicked() {
                     self.go_to(Page::List);
                     self.list.filter = f;
                 }
@@ -297,7 +300,7 @@ impl App {
         if flat(ui, Icon::Trash, "Remove", false, some).on_hover_text("Finished files stay on the disk").clicked() && some {
             self.act(ui.ctx(), all, &rows, Do::Remove);
         }
-        if flat(ui, Icon::Folder, "Open folder", false, true).clicked() {
+        if flat(ui, Icon::Folder, "Folder", false, true).on_hover_text("Opens the folder").clicked() {
             if some { self.act(ui.ctx(), all, &rows, Do::Folder) } else { open_path(&self.eng.with_settings(|s| s.file_dest.clone())) }
         }
         let left = ui.cursor().left();
@@ -402,12 +405,33 @@ impl App {
         self.list.blank_menu = at;
     }
 
-    fn empty(&self, ui: &Ui, p: &Palette, all: &[cards::Cards; 4], area: Rect, find: bool) {
+    /// The empty list: where links go.
+    fn invite(&mut self, ui: &mut Ui, p: &Palette, area: Rect) {
+        let rect = Rect::from_center_size(area.center(), vec2(400.0, 132.0).min(area.size() - vec2(24.0, 20.0)));
+        let r = ui.interact(rect, egui::Id::new("invite"), Sense::click());
+        let t = w::hover_t(ui, &r, true);
+        ui.painter().rect_filled(rect, 12, p.boxed().gamma_multiply(0.55 + 0.45 * t));
+        dashes(ui, rect, 12.0, mix(mix(p.track, p.faint, 0.35), p.accent, t));
+        let c = rect.center();
+        // In a low window, only the words.
+        let low = rect.height() < 110.0;
+        if !low {
+            ui.painter().circle_filled(c - vec2(0.0, 31.0), 17.0, mix(p.card, p.accent, 0.2));
+            icons::paint_large(ui.painter(), c - vec2(0.0, 31.0), Icon::Link, 1.1, p.accent);
+        }
+        let y = if low { c.y - 10.0 } else { c.y + 7.0 };
+        ui.painter().text(pos2(c.x, y), Align2::CENTER_CENTER, "Paste a link", theme::semibold(14.0), p.ink);
+        ui.painter().text(pos2(c.x, y + 21.0), Align2::CENTER_CENTER, "Ctrl+V works anywhere: files, torrents, videos, MEGA", theme::sans(12.5), p.sub);
+        if r.clicked() {
+            self.adding = Some(String::new());
+        }
+    }
+
+    fn empty(&mut self, ui: &mut Ui, p: &Palette, all: &[cards::Cards; 4], area: Rect, find: bool) {
         let c = area.center();
         let none = all.iter().all(|c| c.rows.is_empty());
         let text = match self.list.filter {
             _ if find => "Nothing matches",
-            _ if none => "No downloads yet",
             Filter::All => "None of this type",
             Filter::Active => "Nothing in progress",
             Filter::Waiting => "Nothing is waiting",
@@ -415,12 +439,21 @@ impl App {
             Filter::Failed => "Nothing has failed",
         };
         if none && !find && area.height() > 90.0 {
-            ui.painter().text(c - vec2(0.0, 11.0), Align2::CENTER_CENTER, text, theme::medium(13.5), p.ink);
-            ui.painter().text(c + vec2(0.0, 11.0), Align2::CENTER_CENTER, "Copy any link and press Ctrl+V: files, torrents, videos, MEGA", theme::sans(12.5), p.sub);
+            self.invite(ui, p, area);
         } else {
             ui.painter().text(c, Align2::CENTER_CENTER, text, theme::sans(12.5), p.sub);
         }
     }
+}
+
+/// A line of dashes along a box with round corners.
+fn dashes(ui: &Ui, rect: Rect, round: f32, color: Color32) {
+    let mut line: Vec<egui::Pos2> = vec![];
+    for (c, from) in [(rect.right_top() + vec2(-round, round), -90.0f32), (rect.right_bottom() - vec2(round, round), 0.0), (rect.left_bottom() + vec2(round, -round), 90.0), (rect.left_top() + vec2(round, round), 180.0)] {
+        line.extend((0..=8).map(|i| { let a = (from + i as f32 * 11.25).to_radians(); c + vec2(a.cos(), a.sin()) * round }));
+    }
+    line.push(line[0]);
+    ui.painter().extend(egui::Shape::dashed_line(&line, Stroke::new(1.2, color), 5.0, 4.0));
 }
 
 /// One line of a table.
@@ -428,16 +461,14 @@ impl App {
 pub fn row<K: Hash + Copy>(ui: &mut Ui, p: &Palette, c: &Cols, rect: Rect, key: K, l: &Look, selected: bool, indent: f32) -> Option<Hit<K>> {
     let resp = ui.interact(rect, egui::Id::new(("row", id_of(&key))), Sense::click());
     let over = resp.hovered() || resp.contains_pointer();
-    backdrop(ui, p, rect, over, selected);
+    backdrop(ui, p, rect.shrink2(vec2(4.0, 0.5)), over, selected);
     let mid = rect.center().y;
     let mut hit = None;
     if let Some(x) = c.added {
-        figure(ui, pos2(x, mid), l.added.clone(), p.sub);
+        figure(ui, pos2(x, mid), l.added.clone(), p.faint);
     }
     if l.extract {
-        let (x, clicked) = pill(ui, p, pos2(c.time, mid), "Extract", ("extract", id_of(&key)));
-        let _ = x;
-        if clicked {
+        if pill(ui, p, pos2(c.time, mid), "Extract", ("extract", id_of(&key))) {
             hit = Some(Hit::Extract(key));
         }
     } else {
@@ -446,17 +477,17 @@ pub fn row<K: Hash + Copy>(ui: &mut Ui, p: &Palette, c: &Cols, rect: Rect, key: 
     figure(ui, pos2(c.speed, mid), l.speed.0.clone(), l.speed.1);
     match &l.stat {
         Stat::Bar(part, color) => {
-            let bar = Rect::from_min_max(pos2(c.stat.0, mid - 3.0), pos2(c.stat.1 - 38.0, mid + 3.0));
+            let bar = Rect::from_min_max(pos2(c.stat.0, mid - 3.5), pos2(c.stat.1 - 40.0, mid + 3.5));
             progress_bar(ui, p, bar, *part, *color);
-            ui.painter().text(pos2(c.stat.1, mid), Align2::RIGHT_CENTER, whole_percent(*part), theme::sans(12.5), p.ink);
+            ui.painter().text(pos2(bar.right() + 8.0, mid), Align2::LEFT_CENTER, whole_percent(*part), theme::sans(12.5), p.ink);
         }
         Stat::Word(s, color) => _ = write(ui, pos2(c.stat.0, mid), c.stat.1, s, theme::sans(12.5), *color),
     }
-    figure(ui, pos2(c.size, mid), l.size.clone(), p.ink);
+    figure(ui, pos2(c.size, mid), l.size.clone(), p.sub);
 
     let mut x = c.left + indent;
-    icons::paint_large(ui.painter(), pos2(x + 6.0, mid), l.icon, if matches!(l.icon, Icon::Video | Icon::Magnet | Icon::Mega) { 0.75 } else { 0.95 }, p.sub);
-    x += 22.0;
+    icons::tile(ui.painter(), p, pos2(x + 9.0, mid), l.icon);
+    x += 26.0;
     if l.high {
         icons::paint(ui.painter(), pos2(x + 4.0, mid), Icon::High, p.accent);
         x += 14.0;
@@ -464,7 +495,7 @@ pub fn row<K: Hash + Copy>(ui: &mut Ui, p: &Palette, c: &Cols, rect: Rect, key: 
     let room = c.name - x;
     // The name goes first, but what's to be said has a place as well.
     let note = l.note.as_ref().map(|n| (ui.painter().layout_no_wrap(n.0.clone(), theme::sans(12.0), n.1).size().x + 10.0).min(room * 0.45));
-    let (mut cut, end) = write(ui, pos2(x, mid), c.name - note.unwrap_or(0.0), &l.name, theme::sans(13.0), p.ink);
+    let (mut cut, end) = write(ui, pos2(x, mid), c.name - note.unwrap_or(0.0), &l.name, theme::medium(13.0), p.ink);
     if let Some((s, color)) = &l.note {
         cut |= write(ui, pos2(end + 9.0, mid), c.name, s, theme::sans(12.0), *color).0;
     }
@@ -478,7 +509,6 @@ pub fn row<K: Hash + Copy>(ui: &mut Ui, p: &Palette, c: &Cols, rect: Rect, key: 
     if cut {
         resp.on_hover_text(l.note.as_ref().map_or(l.name.clone(), |n| format!("{}\n{}", l.name, n.0)));
     }
-    let _ = c.right;
     hit
 }
 
@@ -494,9 +524,11 @@ fn whole_percent(part: f64) -> String {
 }
 
 pub(super) fn progress_bar(ui: &Ui, p: &Palette, bar: Rect, part: f64, color: Color32) {
-    ui.painter().rect_filled(bar, 1, p.track);
+    let round = bar.height() / 2.0;
+    ui.painter().rect_filled(bar, round, p.track);
     if part > 0.0 {
-        ui.painter().rect_filled(bar.with_max_x(bar.left() + (bar.width() * part.min(1.0) as f32).max(2.0)), 1, color);
+        // Never narrower than its round ends.
+        ui.painter().rect_filled(bar.with_max_x(bar.left() + (bar.width() * part.min(1.0) as f32).max(bar.height())), round, color);
     }
 }
 
@@ -506,9 +538,9 @@ pub(super) fn flat(ui: &mut Ui, icon: Icon, text: &str, on: bool, enabled: bool)
     let g = ui.painter().layout_no_wrap(text.into(), theme::medium(12.5), Color32::PLACEHOLDER);
     let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 37.0, 26.0), Sense::click());
     let t = w::hover_t(ui, &r, enabled);
-    ui.painter().rect_filled(rect, 4, if on { p.pill } else { p.pill.gamma_multiply(t) });
-    let ink = if enabled { p.ink } else { p.faint.gamma_multiply(0.6) };
-    icons::paint_large(ui.painter(), pos2(rect.left() + 15.0, rect.center().y), icon, match icon { Icon::Gear => 0.78, Icon::Play => 0.8, _ => 0.9 }, ink);
+    ui.painter().rect_filled(rect, w::ROUND, if on { p.pill } else { p.pill.gamma_multiply(t) });
+    let ink = if enabled { p.ink } else { p.faint.gamma_multiply(0.45) };
+    icons::paint_large(ui.painter(), pos2(rect.left() + 15.0, rect.center().y), icon, match icon { Icon::Gear => 0.78, Icon::Play => 0.8, _ => 0.9 }, if enabled { mix(p.sub, p.ink, t) } else { ink });
     ui.painter().galley(pos2(rect.left() + 27.0, rect.center().y - g.size().y / 2.0), g, ink);
     r
 }
@@ -518,22 +550,21 @@ fn primary(ui: &mut Ui, icon: Icon, text: &str) -> egui::Response {
     let g = ui.painter().layout_no_wrap(text.into(), theme::medium(12.5), Color32::WHITE);
     let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 40.0, 26.0), Sense::click());
     let t = w::hover_t(ui, &r, true);
-    ui.painter().rect_filled(rect, 4, mix(p.accent, p.ink, t * 0.12));
+    ui.painter().rect_filled(rect, w::ROUND, mix(p.accent, p.ink, t * 0.12));
     icons::paint_large(ui.painter(), pos2(rect.left() + 17.0, rect.center().y), icon, 0.95, Color32::WHITE);
     ui.painter().galley(pos2(rect.left() + 29.0, rect.center().y - g.size().y / 2.0), g, Color32::WHITE);
     r
 }
 
-/// A small button in a row, ending at `at`; returns where it starts, and
-/// whether it was clicked.
-fn pill(ui: &Ui, p: &Palette, at: egui::Pos2, text: &str, id: impl Hash + std::fmt::Debug) -> (f32, bool) {
+/// A small button in a row, ending at `at`; whether it was clicked.
+fn pill(ui: &Ui, p: &Palette, at: egui::Pos2, text: &str, id: impl Hash + std::fmt::Debug) -> bool {
     let g = ui.painter().layout_no_wrap(text.into(), theme::medium(12.0), Color32::PLACEHOLDER);
     let rect = Rect::from_min_max(pos2(at.x - g.size().x - 16.0, at.y - 10.0), pos2(at.x, at.y + 10.0));
     let r = ui.interact(rect, egui::Id::new(id), Sense::click());
     let t = w::hover_t(ui, &r, true);
-    ui.painter().rect(rect, 3, mix(p.card, p.accent, t), Stroke::new(1.0, mix(p.track, p.accent, t)), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 5, mix(p.card, p.accent, t), Stroke::new(1.0, mix(p.track, p.accent, t)), egui::StrokeKind::Inside);
     ui.painter().galley(rect.center() - g.size() / 2.0, g, mix(p.ink, Color32::WHITE, t));
-    (rect.left(), r.clicked())
+    r.clicked()
 }
 
 /// The sorting part of a menu; returns the new order when it's changed.
@@ -560,9 +591,9 @@ pub(super) fn order_menu(ui: &mut Ui, now: Order, added: Option<&str>) -> Option
 /// What's behind a row.
 pub(super) fn backdrop(ui: &Ui, p: &Palette, rect: Rect, over: bool, selected: bool) {
     if selected {
-        ui.painter().rect_filled(rect, 0, if over { mix(p.pill, p.track, 0.35) } else { p.pill });
+        ui.painter().rect_filled(rect, 6, p.chosen(over));
     } else if over {
-        ui.painter().rect_filled(rect, 0, mix(p.card, p.pill, 0.45));
+        ui.painter().rect_filled(rect, 6, mix(p.card, p.pill, 0.5));
     }
 }
 

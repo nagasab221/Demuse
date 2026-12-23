@@ -132,11 +132,11 @@ impl DPicker {
     /// How large its dialog is.
     pub fn size(&self) -> egui::Vec2 {
         match self.picks.len() {
-            0 if self.left == 0 => vec2(480.0, 190.0),
-            0 => vec2(460.0, 138.0),
+            0 if self.left == 0 => vec2(480.0, FITS),
+            0 => vec2(470.0, FITS),
             1 if self.inside.as_ref().is_some_and(|x| x.on) => vec2(600.0, 460.0),
             1 if self.single() => vec2(540.0, self.tall),
-            n => vec2(640.0, (n as f32 * ROW + 230.0).min(560.0)),
+            n => vec2(640.0, (n as f32 * ROW + 192.0).min(560.0)),
         }
     }
 
@@ -336,7 +336,7 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(what).color(p.sub)).truncate());
             });
             ui.add_space(14.0);
-            close |= w::button(ui, "Cancel", Kind::Soft, true).clicked();
+            close |= ends(ui, |ui| w::button(ui, "Cancel", Kind::Soft, true).clicked());
         }
         // It may have been replaced by another link's.
         if !close && self.dpicker.is_none() {
@@ -365,8 +365,7 @@ impl App {
         ui.add_space(6.0);
         ui.add(egui::Label::new(RichText::new(&pk.links[0]).font(theme::sans(12.0)).color(p.faint)).truncate());
         ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+        ends(ui, |ui| {
             let yes = w::button(ui, if ask { "Use my login" } else { "Try again" }, Kind::Primary, true).clicked();
             if yes {
                 if ask {
@@ -376,7 +375,6 @@ impl App {
             }
             w::button(ui, "Back", Kind::Soft, true).clicked()
         })
-        .inner
     }
 
     /// Returns true once it's done with.
@@ -409,8 +407,8 @@ impl App {
             info += &format!("{}{}", if one { "" } else { ", " }, fmt::size(n));
         }
         let can = !on.is_empty() && std::path::Path::new(pk.dest.trim()).is_absolute() && on.iter().all(|k| !k.e.name.trim().is_empty());
-        let go = foot(ui, p, (&info, p.sub), true, can, idle, |_| {});
-        pk.tall = ui.cursor().top() - top + 12.0;
+        let go = foot(ui, (&info, p.sub), true, can, idle, |_| {});
+        pk.tall = ui.cursor().top() - top + EDGE;
         let Some(go) = go else { return false };
         let kins: Vec<(usize, Kin)> = pk.picks.iter().enumerate().filter(|(_, k)| k.on).filter_map(|(i, k)| Some((i, k.kin.clone()?))).collect();
         if kins.is_empty() || go == Go::Later {
@@ -494,7 +492,7 @@ impl App {
             info = format!("{closed} more can't be taken out alone");
         }
         let can = !all.is_empty() && std::path::Path::new(pk.dest.trim()).is_absolute();
-        let Some(go) = foot(ui, p, (&info, p.sub), true, can, idle, |_| {}) else { return false };
+        let Some(go) = foot(ui, (&info, p.sub), true, can, idle, |_| {}) else { return false };
         if go == Go::Now {
             self.wake(Side::Files);
         }
@@ -579,7 +577,7 @@ impl App {
         });
         ui.add_space(6.0);
         w::hairline(ui);
-        let tall = (ui.available_height() - 91.0).max(60.0);
+        let tall = (ui.available_height() - 75.0).max(50.0);
         egui::ScrollArea::vertical().id_salt("dpick").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show_rows(ui, ROW, lines.len(), |ui, range| {
             for l in &lines[range] {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());

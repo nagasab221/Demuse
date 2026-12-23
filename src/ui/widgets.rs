@@ -5,6 +5,8 @@ use super::theme::{self, mix, Palette};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 const FADE: f32 = 0.12;
+/// The corners of buttons and fields.
+pub const ROUND: u8 = 6;
 
 /// The palette in force, kept in egui's memory by the app.
 pub fn pal(ui: &Ui) -> Palette {
@@ -17,6 +19,11 @@ pub fn pal_ctx(ctx: &egui::Context) -> Palette {
 
 pub fn set_pal(ctx: &egui::Context, p: Palette) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("palette"), p));
+}
+
+/// A colour made for a dark page, for a light one.
+pub fn darker(c: Color32) -> Color32 {
+    mix(c, Color32::BLACK, 0.36)
 }
 
 /// How far a widget is into its hover (0..1).
@@ -65,7 +72,7 @@ pub fn button(ui: &mut Ui, text: &str, kind: Kind, enabled: bool) -> Response {
         Kind::Link => (Color32::TRANSPARENT, mix(p.accent, p.ink, t * 0.4)),
         Kind::Quiet => (Color32::TRANSPARENT, mix(p.sub, p.ink, t)),
     };
-    ui.painter().rect_filled(rect, 4, fill);
+    ui.painter().rect_filled(rect, ROUND, fill);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
     r
 }
@@ -78,7 +85,7 @@ pub fn segmented(ui: &mut Ui, id: &str, options: &[&str], at: usize, width: f32)
     let natural: f32 = texts.iter().map(|g| g.size().x + 22.0).sum();
     let extra = ((width - natural) / options.len() as f32).max(0.0);
     let (tray, _) = ui.allocate_exact_size(vec2(natural + extra * options.len() as f32, 26.0), Sense::hover());
-    ui.painter().rect_filled(tray, 4, p.field);
+    ui.painter().rect_filled(tray, ROUND, p.field);
     let (mut x, mut picked, id) = (tray.left(), None, ui.id().with(id));
     for (i, g) in texts.into_iter().enumerate() {
         let rect = Rect::from_min_size(pos2(x, tray.top()), vec2(g.size().x + 22.0 + extra, tray.height()));
@@ -86,15 +93,32 @@ pub fn segmented(ui: &mut Ui, id: &str, options: &[&str], at: usize, width: f32)
         let r = ui.interact(rect, id.with(i), Sense::click());
         let t = hover_t(ui, &r, i != at);
         if i == at {
-            ui.painter().rect_filled(rect, 4, p.pill);
+            ui.painter().rect_filled(rect.shrink(2.0), ROUND - 2, p.pill);
         }
         ui.painter().galley(rect.center() - g.size() / 2.0, g, if i == at { p.ink } else { mix(p.sub, p.ink, t) });
         if r.clicked() && i != at {
             picked = Some(i);
         }
     }
-    ui.painter().rect_stroke(tray, 4, Stroke::new(1.0, p.track), StrokeKind::Inside);
+    ui.painter().rect_stroke(tray, ROUND, Stroke::new(1.0, p.track), StrokeKind::Inside);
     picked
+}
+
+const TAB_EDGE: f32 = 10.0;
+
+fn count_text(ui: &Ui, n: usize) -> std::sync::Arc<egui::Galley> {
+    ui.painter().layout_no_wrap(if n < 1000 { n.to_string() } else { format!("{},{:03}", n / 1000, n % 1000) }, theme::medium(11.0), Color32::PLACEHOLDER)
+}
+
+/// A badge that's round for one figure, and longer for more.
+fn badge(g: &egui::Galley) -> f32 {
+    (g.size().x + 10.0).max(16.0)
+}
+
+/// How wide a tab gets, at most.
+pub fn tab_width(ui: &Ui, text: &str, count: Option<usize>) -> f32 {
+    let word = ui.painter().layout_no_wrap(text.into(), theme::medium(12.5), Color32::PLACEHOLDER).size().x;
+    word + count.map_or(0.0, |n| badge(&count_text(ui, n)) + 5.0) + 2.0 * TAB_EDGE
 }
 
 /// A word with an accent rule under it when it's the current one, and a number
@@ -102,19 +126,21 @@ pub fn segmented(ui: &mut Ui, id: &str, options: &[&str], at: usize, width: f32)
 pub fn tab(ui: &mut Ui, text: &str, count: Option<usize>, on: bool) -> Response {
     let p = pal(ui);
     let word = ui.painter().layout_no_wrap(text.into(), if on { theme::medium(12.5) } else { theme::sans(12.5) }, Color32::PLACEHOLDER);
-    let n = count.map(|n| ui.painter().layout_no_wrap(n.to_string(), theme::sans(11.5), Color32::PLACEHOLDER));
-    let wide = word.size().x + n.as_ref().map_or(0.0, |g| g.size().x + 4.0) + 20.0;
+    let n = count.map(|n| count_text(ui, n));
+    let wide = word.size().x + n.as_ref().map_or(0.0, |g| badge(g) + 5.0) + 2.0 * TAB_EDGE;
     let (rect, r) = ui.allocate_exact_size(vec2(wide, ui.max_rect().height()), Sense::click());
     let t = hover_t(ui, &r, !on);
     let ink = if on { p.ink } else { mix(p.sub, p.ink, t) };
-    let (x, y) = (rect.left() + 10.0, rect.center().y);
+    let (x, y) = (rect.left() + TAB_EDGE, rect.center().y);
     let end = x + word.size().x;
     ui.painter().galley(pos2(x, y - word.size().y / 2.0), word, ink);
     if let Some(g) = n {
-        ui.painter().galley(pos2(end + 4.0, y - g.size().y / 2.0 + 0.5), g, if on { p.sub } else { p.faint });
+        let b = Rect::from_center_size(pos2(end + 5.0 + badge(&g) / 2.0, y + 0.5), vec2(badge(&g), 16.0));
+        ui.painter().rect_filled(b, 8, if on { mix(p.bar, p.accent, 0.28) } else { p.pill });
+        ui.painter().galley(b.center() - g.size() / 2.0, g, if on { p.ink } else { p.sub });
     }
     if on {
-        ui.painter().rect_filled(Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.right_bottom()), 0, p.accent);
+        ui.painter().rect_filled(Rect::from_min_max(pos2(x, rect.bottom() - 2.5), pos2(rect.right() - TAB_EDGE, rect.bottom() - 0.5)), 1, p.accent);
     }
     r
 }
@@ -137,7 +163,7 @@ pub enum Mark<'a> {
 }
 
 pub fn menu_frame(p: &Palette) -> egui::Frame {
-    egui::Frame::NONE.fill(p.bar).stroke(Stroke::new(1.0, p.track)).corner_radius(5).inner_margin(egui::Margin::same(3))
+    egui::Frame::NONE.fill(p.bar).stroke(Stroke::new(1.0, p.track)).corner_radius(8).inner_margin(egui::Margin::same(4))
 }
 
 /// One line of a menu; true when it's clicked.
@@ -146,7 +172,7 @@ pub fn menu_item(ui: &mut Ui, text: &str, mark: Mark) -> bool {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::click());
     let t = hover_t(ui, &r, true);
     let paint = ui.painter();
-    paint.rect_filled(rect, 3, mix(p.bar, p.track, 0.8 * t));
+    paint.rect_filled(rect, 5, mix(p.bar, p.track, 0.8 * t));
     let mut job = egui::text::LayoutJob::simple_singleline(text.into(), theme::sans(12.5), p.ink);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - if mark == Mark::None { 18.0 } else { 32.0 });
     let g = paint.layout_job(job);
@@ -250,7 +276,7 @@ fn text_field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32,
     let id = egui::Id::new(id);
     let (rect, around) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
     let t = ui.ctx().animate_bool_with_time(id.with("focus"), ui.memory(|m| m.has_focus(id)), FADE);
-    ui.painter().rect(rect, 4, p.field, Stroke::new(1.0, p.track.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
+    ui.painter().rect(rect, ROUND, p.field, Stroke::new(1.0, p.track.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.with_max_x(rect.right() - room).shrink2(vec2(9.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let r = inner.add(
         egui::TextEdit::singleline(value)
@@ -292,7 +318,7 @@ pub fn check(ui: &mut Ui, checked: bool) -> Response {
     let hover = hover_t(ui, &r, true);
     let b = Rect::from_center_size(rect.center(), Vec2::splat(14.0));
     let off = mix(mix(p.track, p.faint, 0.5), p.sub, hover * 0.6);
-    ui.painter().rect(b, 3, Color32::TRANSPARENT.lerp_to_gamma(p.accent, t), Stroke::new(1.5, off.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
+    ui.painter().rect(b, 4, Color32::TRANSPARENT.lerp_to_gamma(p.accent, t), Stroke::new(1.5, off.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
     tick(ui.painter(), b.center(), Color32::WHITE.gamma_multiply(t));
     r
 }
@@ -324,7 +350,7 @@ pub fn drop_down(ui: &mut Ui, text: &str, width: f32) -> Response {
     let g = ui.painter().layout_job(job);
     let (rect, r) = ui.allocate_exact_size(vec2(if width > 0.0 { width } else { g.size().x + 34.0 }, 26.0), Sense::click());
     let t = hover_t(ui, &r, true);
-    ui.painter().rect(rect, 4, p.field, Stroke::new(1.0, mix(p.track, p.faint, t)), StrokeKind::Inside);
+    ui.painter().rect(rect, ROUND, p.field, Stroke::new(1.0, mix(p.track, p.faint, t)), StrokeKind::Inside);
     ui.painter().galley(pos2(rect.left() + 9.0, rect.center().y - g.size().y / 2.0), g, p.ink);
     super::icons::paint(ui.painter(), pos2(rect.right() - 13.0, rect.center().y), super::icons::Icon::Down, p.sub);
     r
@@ -334,5 +360,5 @@ pub fn drop_down(ui: &mut Ui, text: &str, width: f32) -> Response {
 pub fn modal(id: &str, ctx: &egui::Context) -> egui::Modal {
     let p = pal_ctx(ctx);
     egui::Modal::new(egui::Id::new(id))
-        .frame(egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(6).inner_margin(egui::Margin::same(16)))
+        .frame(egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(10).inner_margin(egui::Margin::same(16)))
 }

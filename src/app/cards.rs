@@ -35,6 +35,8 @@ pub struct Card {
     pub target: Option<PathBuf>,
     pub added: u64,
     pub finished: u64,
+    /// How long it was being downloaded, in milliseconds; 0 if unknown.
+    pub took: u64,
     /// When a file on MEGA was last changed, 0 if unknown.
     pub time: u64,
     pub conns: usize,
@@ -155,7 +157,7 @@ impl Cards {
                 let j = r.j;
                 Card {
                     side: Side::Videos, id: j.id, url: j.url.clone(), name: j.label(), status: Some(j.status), error: j.error.clone(), note: j.note.clone(), size: j.size, done: j.done, speed: r.speed, again: r.again,
-                    task: r.synced.map(|n| ("Fixing the sync", n)), high: j.high, set: j.set.clone(), dest: j.dest.clone(), target: j.target.clone(), added: j.added, finished: j.finished, video: Some(Box::new(j)), ..Default::default()
+                    task: r.synced.map(|n| ("Fixing the sync", n)), high: j.high, set: j.set.clone(), dest: j.dest.clone(), target: j.target.clone(), added: j.added, finished: j.finished, took: j.took, video: Some(Box::new(j)), ..Default::default()
                 }
             }).collect(),
         }
@@ -168,7 +170,7 @@ impl Cards {
                 let j = &r.j;
                 Card {
                     side: Side::Torrents, id: j.id, url: j.magnet.clone(), name: j.name.clone(), status: Some(j.status.0), error: j.error.clone(), note: j.note.clone(), size: j.size, done: j.done, speed: r.speed, again: r.again,
-                    task: r.task, high: j.high, dest: j.dest.clone(), target: j.extracted.clone(), packed: r.packed, extracted: j.extracted.is_some(), added: j.added, finished: j.finished, torrent: Some(Box::new(r.clone())), ..Default::default()
+                    task: r.task, high: j.high, dest: j.dest.clone(), target: j.extracted.clone(), packed: r.packed, extracted: j.extracted.is_some(), added: j.added, finished: j.finished, took: j.took, torrent: Some(Box::new(r.clone())), ..Default::default()
                 }.unpacking(busy.get(&(List::Torrents, r.j.id)))
             }).collect(),
         }
@@ -182,7 +184,7 @@ impl Cards {
                 let (packed, id) = (unpack::is_archive(&j.name), j.id);
                 Card {
                     side: Side::Files, id: j.id, url: j.url, name: j.name, status: Some(j.status), error: j.error, note: j.note, size: j.size, done: j.done, speed: r.speed, again: r.again,
-                    task: r.passing.map(|n| ("Catching up", n)), stale: j.stale, high: j.high, set: j.set, dest: j.dest, target: j.target, extracted: j.extracted, packed, added: j.added, finished: j.finished, ..Default::default()
+                    task: r.passing.map(|n| ("Catching up", n)), stale: j.stale, high: j.high, set: j.set, dest: j.dest, target: j.target, extracted: j.extracted, packed, added: j.added, finished: j.finished, took: j.took, ..Default::default()
                 }.unpacking(busy.get(&(List::Files, id)))
             }).collect(),
         }
@@ -206,7 +208,7 @@ impl Cards {
                 Card {
                     side: Side::Mega, id, packed: unpack::is_archive(&r.name), name: r.name, status: Some(if idle { Status::Queued } else { r.status }), error: r.error, size: r.size, done: r.done, speed: r.speed, high: r.high, set,
                     task: (r.status == Status::Checking && r.size > 0).then(|| ("Checking", (r.done * 100 / r.size) as u32)),
-                    dest: r.folder, target: Some(r.target), extracted: r.extracted, time: r.time, conns: r.conns, added: r.added, finished: r.finished, ..Default::default()
+                    dest: r.folder, target: Some(r.target), extracted: r.extracted, time: r.time, conns: r.conns, added: r.added, finished: r.finished, took: r.took, ..Default::default()
                 }.unpacking(busy.get(&(List::Mega, id)))
             }).collect(),
         }
@@ -252,7 +254,7 @@ pub(super) fn kind_of(name: &str) -> String {
     Path::new(name).extension().filter(|e| e.len() <= 5).map_or("File".into(), |e| format!("{} file", e.to_string_lossy().to_uppercase()))
 }
 
-fn icon_for(name: &str) -> Icon {
+pub(super) fn icon_for(name: &str) -> Icon {
     let e = name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase());
     match e.as_str() {
         "mp4" | "mkv" | "webm" | "avi" | "mov" => Icon::Video,
@@ -458,7 +460,7 @@ pub fn look(p: &Palette, all: &Cards, name: &str, rows: &[&Card]) -> Look {
             let up: f64 = rows.iter().filter_map(|r| r.torrent.as_ref()).map(|t| t.up).sum();
             let shares = rows.iter().any(|r| r.shares()) && !all.paused;
             let gone = count(&|r| r.gone);
-            l.stat = if gone == n { Stat::Word(if one { "File missing" } else { "Files missing" }.into(), p.warn) } else if shares { Stat::Word("Sharing".into(), p.ok) } else { Stat::Word(if rows.iter().all(|r| r.extracted) { "Extracted" } else { "Done" }.into(), p.sub) };
+            l.stat = if gone == n { Stat::Word(if one { "File missing" } else { "Files missing" }.into(), p.warn) } else if shares { Stat::Word("Sharing".into(), p.ok) } else { Stat::Word(if rows.iter().all(|r| r.extracted) { "Extracted" } else { "Done" }.into(), p.faint) };
             if shares && up > 512.0 {
                 l.speed = (format!("{} up", fmt::speed(up)), p.sub);
             }
@@ -468,7 +470,13 @@ pub fn look(p: &Palette, all: &Cards, name: &str, rows: &[&Card]) -> Look {
                 None => far.map(|f| (f, p.sub)),
             };
         } else {
-            l.stat = Stat::Word("Failed".into(), p.danger);
+            // How far it got, as with one that's paused.
+            if part > 0.0 {
+                l.stat = Stat::Bar(part, p.danger);
+                l.speed = ("Failed".into(), p.danger);
+            } else {
+                l.stat = Stat::Word("Failed".into(), p.danger);
+            }
             l.note = if one { r.error.clone().map(|e| (e, p.danger)) } else { Some((format!("{} of {} {} failed", thousands(failed), thousands(n), things(r.side)), p.danger)) };
         }
         return l;
@@ -477,7 +485,7 @@ pub fn look(p: &Palette, all: &Cards, name: &str, rows: &[&Card]) -> Look {
     let average = all.average_of(rows);
     let busy = rows.iter().any(|r| r.busy());
     if part > 0.0 || rows.iter().any(|r| r.done > 0) {
-        l.stat = Stat::Bar(part, if busy { p.accent } else { p.sub });
+        l.stat = Stat::Bar(part, if busy { p.accent } else { p.faint });
     }
     l.note = far.map(|f| (if failed > 0 { format!("{f}, {} failed", thousands(failed)) } else { f }, p.sub));
     let word = if busy {

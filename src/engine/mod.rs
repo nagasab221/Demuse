@@ -280,6 +280,8 @@ pub struct Row {
     /// When it was added and when it finished, in Unix time; 0 if unknown.
     pub added: u64,
     pub finished: u64,
+    /// How long it was being downloaded, in milliseconds; 0 if unknown.
+    pub took: u64,
 }
 
 /// A download: the files added from one link.
@@ -591,6 +593,7 @@ impl Engine {
                     extracted: false,
                     added: crate::now(),
                     finished: 0,
+                    took: 0,
                     time: Some(f.time),
                 },
                 run: None,
@@ -962,6 +965,7 @@ impl Engine {
                 extracted: i.e.extracted,
                 added: i.e.added,
                 finished: i.e.finished,
+                took: i.e.took,
                 size: i.e.size,
                 done: match (&i.run, i.e.status) {
                     (Some(t), Status::Checking) => t.checked.load(Ordering::Relaxed),
@@ -1406,6 +1410,7 @@ impl Engine {
                     let b = t.received.load(Ordering::Relaxed);
                     let now = b.saturating_sub(std::mem::replace(&mut it.sampled, b)) as f64 / secs;
                     it.speed = it.speed * 0.8 + now * 0.2;
+                    it.e.took += (secs * 1000.0) as u64;
                     it.e.done = t.blocks.lock().unwrap().shown_bytes(it.e.size);
                 }
                 _ => it.speed = 0.0,

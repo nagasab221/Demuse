@@ -163,18 +163,18 @@ impl App {
             let bar = ui.max_rect();
             ui.painter().vline(bar.right() - 0.5, bar.y_range(), Stroke::new(1.0, p.line));
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(8.0);
+            ui.add_space(7.0);
             for (i, name) in SECTIONS.iter().enumerate() {
                 let (rect, r) = ui.allocate_exact_size(vec2(bar.width() - 1.0, 28.0), Sense::click());
                 let on = self.section == i;
                 let t = w::hover_t(ui, &r, !on);
-                list::backdrop(ui, p, rect, r.hovered(), on);
-                ui.painter().text(pos2(rect.left() + 13.0, rect.center().y), Align2::LEFT_CENTER, name, if on { theme::medium(13.0) } else { theme::sans(13.0) }, if on { p.ink } else { mix(p.sub, p.ink, t) });
+                list::backdrop(ui, p, rect.shrink2(vec2(6.0, 0.5)), r.hovered(), on);
+                ui.painter().text(pos2(rect.left() + 16.0, rect.center().y), Align2::LEFT_CENTER, name, if on { theme::medium(13.0) } else { theme::sans(13.0) }, if on { p.ink } else { mix(p.sub, p.ink, t) });
                 if r.clicked() {
                     self.section = i;
                 }
             }
-            ui.painter().text(pos2(bar.left() + 13.0, bar.bottom() - 16.0), Align2::LEFT_CENTER, concat!("Demuse ", env!("CARGO_PKG_VERSION")), theme::sans(12.0), p.faint);
+            ui.painter().text(pos2(bar.left() + 16.0, bar.bottom() - 16.0), Align2::LEFT_CENTER, concat!("Demuse ", env!("CARGO_PKG_VERSION")), theme::sans(12.0), p.faint);
         });
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) && ui.memory(|m| m.focused()).is_none() && !self.covered() {
             self.go_to(Page::List);
@@ -229,8 +229,17 @@ impl App {
             _ => 1,
         };
         group(ui, p, "Proxies");
-        ui.add_space(4.0);
-        if let Some(i) = w::segmented(ui, "proxies", &["Off", "Smart", "Manual"], at, 0.0) {
+        let about = match at {
+            0 => "Everything uses your own connection. At MEGA's limit, its downloads wait until that resets.",
+            1 => "Demuse finds free proxies and tests them by itself. Smart only works for MEGA and torrents. Files and videos always use your own connection.",
+            _ => "One proxy of your own, for everything that Demuse downloads.",
+        };
+        let g = ui.painter().layout(about.into(), theme::sans(12.5), p.sub, ui.available_width() - 2.0 * IN);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 59.0 + g.size().y), Sense::hover());
+        in_box(ui, p, rect);
+        let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("proxies").max_rect(rect.shrink2(vec2(IN, 12.0))));
+        ui.painter().galley(rect.left_top() + vec2(IN, 47.0), g, p.sub);
+        if let Some(i) = w::segmented(&mut slot, "proxies", &["Off", "Smart", "Manual"], at, 0.0) {
             self.keep_proxy();
             self.eng.set(|s| {
                 if s.proxy_mode != ProxyMode::Off {
@@ -244,13 +253,6 @@ impl App {
                 }
             });
         }
-        ui.add_space(9.0);
-        ui.add(egui::Label::new(RichText::new(match at {
-            0 => "Everything uses your own connection. At MEGA's limit, its downloads wait until that resets.",
-            1 => "Demuse finds free proxies and tests them by itself. Smart only works for MEGA and torrents. Files and videos always use your own connection.",
-            _ => "One proxy of your own, for everything that Demuse downloads.",
-        }).font(theme::sans(12.5)).color(p.sub)).wrap());
-        ui.add_space(6.0);
         match at {
             1 => self.smart_proxies(ui, p, v),
             2 => self.manual_proxy(ui, p, v),
@@ -278,7 +280,11 @@ impl App {
         });
 
         let count = |s: State| v.proxies.iter().filter(|x| x.state == s).count();
+        ui.add_space(12.0);
+        new_box(ui);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+        in_box(ui, p, rect);
+        let rect = rect.shrink2(vec2(IN, 0.0));
         for (i, (n, label)) in [(count(State::Good), "Working"), (count(State::Ready), "To try"), (count(State::Limited), "At MEGA's limit")].into_iter().enumerate() {
             let x = rect.left() + i as f32 * (rect.width() / 4.5).min(130.0);
             w::on_baseline(ui.painter(), pos2(x - 1.0, rect.top() + 38.0), &n.to_string(), theme::semibold(25.0), if n > 0 { p.ink } else { p.faint });
@@ -297,18 +303,21 @@ impl App {
         } else if !can {
             r.on_hover_text("Proxies are tested with what's downloading, so MEGA or a torrent has to be on its way");
         }
-        w::hairline(ui);
         let rows: Vec<_> = v.proxies.iter().filter(|x| x.state != State::Down).collect();
         if rows.is_empty() {
-            ui.add_space(12.0);
-            ui.label(RichText::new("No proxies yet. Demuse looks for them when they're needed.").font(theme::sans(12.5)).color(p.sub));
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+            in_box(ui, p, rect);
+            ui.painter().text(rect.left_center() + vec2(IN, 0.0), Align2::LEFT_CENTER, "No proxies yet. Demuse looks for them when they're needed.", theme::sans(12.5), p.sub);
             return;
         }
-        for x in rows {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+        let last = rows.len() - 1;
+        for (i, x) in rows.into_iter().enumerate() {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if i == 0 || i == last { 28.0 } else { 24.0 }), Sense::hover());
+            in_box(ui, p, rect);
             if !ui.is_rect_visible(rect) {
                 continue;
             }
+            let rect = rect.shrink2(vec2(IN, 0.0));
             let r = ui.interact(rect, egui::Id::new(("proxy", x.addr)), Sense::click());
             egui::Popup::context_menu(&r).frame(w::menu_frame(p)).show(|ui| {
                 ui.set_width(150.0);
@@ -571,14 +580,38 @@ impl App {
 
 /// The name of a few settings that belong together.
 pub(super) fn group(ui: &mut Ui, p: &Palette, name: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    ui.painter().text(rect.left_bottom() - vec2(0.0, 7.0), Align2::LEFT_BOTTOM, name, theme::semibold(13.5), p.ink);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    ui.painter().text(rect.left_bottom() + vec2(2.0, -8.0), Align2::LEFT_BOTTOM, name, theme::semibold(13.5), p.ink);
+    new_box(ui);
+}
+
+/// How far from its edge what's in a box begins.
+const IN: f32 = 13.0;
+
+/// What comes next goes into a box of its own.
+fn new_box(ui: &Ui) {
+    ui.data_mut(|d| d.remove::<(egui::layers::ShapeIdx, Rect)>(egui::Id::new("box")));
+}
+
+/// Makes the box around the settings before go on around `rect`, or begins one
+/// there. Call it before drawing into `rect`.
+fn in_box(ui: &Ui, p: &Palette, rect: Rect) {
+    let id = egui::Id::new("box");
+    let before: Option<(egui::layers::ShapeIdx, Rect)> = ui.data(|d| d.get_temp(id));
+    // It's drawn first, though its size is only known in the end.
+    let (at, all) = before.map_or_else(|| (ui.painter().add(egui::Shape::Noop), rect), |(at, b)| (at, b.union(rect)));
+    ui.painter().set(at, egui::epaint::RectShape::filled(all, 9, p.boxed()));
+    if before.is_some() {
+        ui.painter().hline(rect.left() + IN..=rect.right() - IN, rect.top() + 0.5, Stroke::new(1.0, mix(p.boxed(), p.track, 0.4)));
+    }
+    ui.data_mut(|d| d.insert_temp(id, (at, all)));
 }
 
 /// One line of the settings page: a name, what it does, its control.
 pub(super) fn setting(ui: &mut Ui, p: &Palette, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if about.is_empty() { 40.0 } else { 47.0 }), Sense::hover());
-    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if about.is_empty() { 41.0 } else { 48.0 }), Sense::hover());
+    in_box(ui, p, rect);
+    let rect = rect.shrink2(vec2(IN, 0.0));
     let mut slot = ui.new_child(egui::UiBuilder::new().id_salt((name, rect.top() as i32)).max_rect(rect).layout(Layout::right_to_left(Align::Center)));
     control(&mut slot);
     let room = (slot.min_rect().left() - rect.left() - 16.0).max(60.0);
@@ -600,14 +633,14 @@ pub(super) fn setting(ui: &mut Ui, p: &Palette, name: &str, about: &str, control
 /// Minus, number, plus, in one sunken tray.
 pub(super) fn stepper(ui: &mut Ui, p: &Palette, n: usize, min: usize, max: usize, step: usize) -> Option<usize> {
     let (rect, _) = ui.allocate_exact_size(vec2(86.0, 26.0), Sense::hover());
-    ui.painter().rect(rect, 4, p.field, Stroke::new(1.0, p.track), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, w::ROUND, p.field, Stroke::new(1.0, p.track), egui::StrokeKind::Inside);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, n, theme::sans(12.5), p.ink);
     let mut out = None;
     for (plus, x, can) in [(false, rect.left() + 14.0, n > min), (true, rect.right() - 14.0, n < max)] {
         let b = Rect::from_center_size(pos2(x, rect.center().y), vec2(22.0, 20.0));
         let r = ui.interact(b, ui.id().with(plus), if can { Sense::click() } else { Sense::hover() });
         let t = w::hover_t(ui, &r, can);
-        ui.painter().rect_filled(b, 3, p.pill.gamma_multiply(t));
+        ui.painter().rect_filled(b, 4, p.pill.gamma_multiply(t));
         let s = Stroke::new(1.4, if can { mix(p.sub, p.ink, t) } else { p.track });
         ui.painter().hline(x - 4.0..=x + 4.0, b.center().y, s);
         if plus {

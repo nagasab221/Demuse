@@ -40,7 +40,9 @@ use std::time::Duration;
 
 const KB: u64 = 1024;
 /// The margins of a dialog.
-const EDGE: f32 = 14.0;
+const EDGE: f32 = 16.0;
+/// A dialog's height when it's up to what's in it.
+const FITS: f32 = 0.0;
 const INSTALL: &str = "sudo pacman -S --needed yt-dlp ffmpeg deno python-curl_cffi";
 /// How large everything can be, in percent.
 const SIZES: [u32; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
@@ -381,7 +383,7 @@ impl App {
             ] {
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
                 let t = w::hover_t(ui, &r, true);
-                ui.painter().rect_filled(rect, 3, mix(p.bar, p.track, 0.8 * t));
+                ui.painter().rect_filled(rect, 5, mix(p.bar, p.track, 0.8 * t));
                 icons::paint(ui.painter(), pos2(rect.left() + 18.0, rect.center().y), icon, p.sub);
                 list::write(ui, pos2(rect.left() + 36.0, rect.center().y - 8.0), rect.right(), name, theme::medium(12.5), p.ink);
                 list::write(ui, pos2(rect.left() + 36.0, rect.center().y + 9.0), rect.right(), &about, theme::sans(12.0), p.sub);
@@ -486,7 +488,7 @@ impl App {
         let g = ui.painter().layout_no_wrap(label, theme::sans(12.5), Color32::PLACEHOLDER);
         let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 30.0, 24.0), Sense::click());
         let t = w::hover_t(ui, &resp, true);
-        ui.painter().rect_filled(rect, 4, p.pill.gamma_multiply(t));
+        ui.painter().rect_filled(rect, w::ROUND, p.pill.gamma_multiply(t));
         ui.painter().galley(pos2(rect.left() + 7.0, rect.center().y - g.size().y / 2.0), g, if on { p.accent } else { p.ink });
         icons::paint_large(ui.painter(), pos2(rect.right() - 11.0, rect.center().y), Icon::Down, 0.85, p.sub);
         let open = w::menu(&resp, 146.0, true, |ui| {
@@ -517,7 +519,7 @@ impl App {
         let r = ui.add(
             egui::TextEdit::singleline(&mut text)
                 .id(egui::Id::new("custom-limit"))
-                .frame(egui::Frame::NONE.fill(p.field).stroke(Stroke::new(1.0, p.track)).corner_radius(4).inner_margin(egui::Margin::symmetric(5, 2)))
+                .frame(egui::Frame::NONE.fill(p.field).stroke(Stroke::new(1.0, p.track)).corner_radius(5).inner_margin(egui::Margin::symmetric(5, 2)))
                 .desired_width(34.0)
                 .horizontal_align(Align::Max)
                 .text_color(if on { p.accent } else { p.ink })
@@ -643,20 +645,27 @@ fn limit_name(n: u64) -> String {
 
 /// A dialog's first line: its title, a note in small type, a cross.
 fn header(ui: &mut Ui, p: &Palette, title: &str, note: &str) {
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    let bar = row.expand2(vec2(EDGE, 0.0));
-    ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, p.line));
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
     let mut end = ui.new_child(egui::UiBuilder::new().id_salt("dialog-end").max_rect(row.expand2(vec2(5.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
     if icons::button(&mut end, Icon::Close, "Close (Esc)").clicked() {
         ui.data_mut(|d| d.insert_temp(egui::Id::new("dialog-x"), true));
     }
     let y = row.center().y;
     let note = ui.painter().text(pos2(row.right() - 26.0, y), Align2::RIGHT_CENTER, note, theme::sans(12.0), p.sub);
-    let (cut, x) = list::write(ui, pos2(row.left(), y), note.left() - 16.0, title, theme::semibold(13.5), p.ink);
+    let (cut, x) = list::write(ui, pos2(row.left(), y), note.left() - 16.0, title, theme::semibold(14.0), p.ink);
     if cut {
         ui.interact(Rect::from_min_max(row.min, pos2(x, row.bottom())), egui::Id::new("dialog-title"), Sense::hover()).on_hover_text(title);
     }
-    ui.add_space(12.0);
+    ui.add_space(4.0);
+}
+
+/// The buttons at the end of a dialog, the main one first.
+fn ends<T>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> T) -> T {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        add(ui)
+    })
+    .inner
 }
 
 /// What the last line of a dialog was clicked for.
@@ -668,10 +677,8 @@ enum Go {
 
 /// A dialog's last line: what it comes to, and what can be done. More buttons
 /// come from `more`, left of the usual ones.
-fn foot(ui: &mut Ui, p: &Palette, info: (&str, Color32), later: bool, can: bool, idle: bool, more: impl FnOnce(&mut Ui)) -> Option<Go> {
-    let line = ui.cursor().top() + 0.5;
-    ui.painter().hline(ui.max_rect().expand(EDGE).x_range(), line, Stroke::new(1.0, p.line));
-    ui.add_space(11.0);
+fn foot(ui: &mut Ui, info: (&str, Color32), later: bool, can: bool, idle: bool, more: impl FnOnce(&mut Ui)) -> Option<Go> {
+    ui.add_space(6.0);
     // With nothing being typed or open, Enter is enough.
     let enter = idle && ui.ctx().memory(|m| m.focused()).is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter));
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
@@ -815,7 +822,7 @@ impl App {
                 Side::Mega => self.picker.as_ref().map(|k| k.size()),
                 Side::Torrents => self.tpicker.as_ref().map(|k| k.size()),
             };
-            let closed = self.dialog(ctx, p, "pick", size.unwrap_or(vec2(460.0, 150.0)), |me, ui| match side {
+            let closed = self.dialog(ctx, p, "pick", size.unwrap_or(vec2(470.0, FITS)), |me, ui| match side {
                 Side::Files => me.pick_download(ui, p),
                 Side::Videos => me.pick_video(ui, p),
                 Side::Mega => me.pick(ui, p),
@@ -829,7 +836,7 @@ impl App {
         if let Some(text) = self.adding.take() {
             let mut text = text;
             let mut keep = true;
-            let closed = self.dialog(ctx, p, "add", vec2(470.0, 152.0), |me, ui| keep = me.add_box(ui, p, &mut text));
+            let closed = self.dialog(ctx, p, "add", vec2(470.0, FITS), |me, ui| keep = me.add_box(ui, p, &mut text));
             if keep && !closed && self.picking() == [false; 4] {
                 self.adding = Some(text);
             }
@@ -837,11 +844,11 @@ impl App {
         }
         let Some(tool) = self.tool else { return };
         let size = match tool {
-            Tool::Convert => vec2(620.0, 400.0),
+            Tool::Convert => vec2(620.0, if self.converter.view().is_empty() { 210.0 } else { 400.0 }),
             Tool::Models => vec2(620.0, 460.0),
             // It has a page in the settings.
             Tool::Proxies => vec2(0.0, 0.0),
-            Tool::After => vec2(360.0, if v.power == Some(Power::Command) { 218.0 } else { 170.0 }),
+            Tool::After => vec2(380.0, FITS),
         };
         let mut done = false;
         let closed = self.dialog(ctx, p, "tool", size, |me, ui| match tool {
@@ -855,16 +862,25 @@ impl App {
         }
     }
 
-    /// A window inside the window, `size` large if there's room for it.
-    /// Returns whether its cross was clicked.
+    /// A window inside the window, `size` large if there's room for it. With
+    /// no height given, it's as high as what's in it. Returns whether its cross
+    /// was clicked.
     fn dialog(&mut self, ctx: &egui::Context, p: &Palette, id: &str, size: egui::Vec2, add: impl FnOnce(&mut App, &mut Ui)) -> bool {
-        let size = size.min(ctx.content_rect().size() - vec2(20.0, 20.0));
-        let frame = egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(6);
+        let tall = egui::Id::new((id, "tall"));
+        let known: Option<f32> = ctx.data(|d| d.get_temp(tall));
+        let fits = size.y == FITS;
+        let size = vec2(size.x, if fits { known.unwrap_or(150.0) } else { size.y }).min(ctx.content_rect().size() - vec2(20.0, 20.0));
+        let frame = egui::Frame::NONE.fill(p.card).stroke(Stroke::new(1.0, p.track)).corner_radius(10);
         egui::Modal::new(egui::Id::new(id)).frame(frame).show(ctx, |ui| {
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(rect.min + vec2(EDGE, 0.0), rect.max - vec2(EDGE, 12.0))));
             inner.spacing_mut().item_spacing.y = 0.0;
             add(self, &mut inner);
+            let used = (inner.cursor().top() - rect.top() + EDGE).ceil();
+            if fits && known != Some(used) {
+                ctx.data_mut(|d| d.insert_temp(tall, used));
+                ctx.request_repaint();
+            }
         });
         ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("dialog-x"))).is_some()
     }
@@ -916,7 +932,7 @@ impl App {
         let arrow = at.with_min_x(at.right() - 26.0);
         let r = ui.interact(arrow, egui::Id::new((id, "recent")), Sense::click());
         let t = w::hover_t(ui, &r, true);
-        ui.painter().rect_filled(arrow.shrink(1.0), 3, mix(p.field, p.pill, t));
+        ui.painter().rect_filled(arrow.shrink(2.0), 4, mix(p.field, p.pill, t));
         icons::paint(ui.painter(), arrow.center(), Icon::Down, mix(p.sub, p.ink, t));
         w::menu(&r.on_hover_text("Folders used lately"), at.width() - 6.0, false, |ui| {
             for d in self.recent_folders() {

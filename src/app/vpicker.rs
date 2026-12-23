@@ -158,9 +158,9 @@ impl VPicker {
     /// How large its dialog is.
     pub fn size(&self) -> egui::Vec2 {
         match self.picks.len() {
-            0 if self.left == 0 => vec2(520.0, 200.0),
-            0 => vec2(460.0, 138.0),
-            1 => vec2(600.0, self.tall),
+            0 if self.left == 0 => vec2(520.0, FITS),
+            0 => vec2(470.0, FITS),
+            1 => vec2(604.0, self.tall),
             n => vec2(680.0, (n as f32 * ROW + 340.0).min(590.0)),
         }
     }
@@ -336,7 +336,7 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(what).color(p.sub)).truncate());
             });
             ui.add_space(14.0);
-            close |= w::button(ui, "Cancel", Kind::Soft, true).clicked();
+            close |= ends(ui, |ui| w::button(ui, "Cancel", Kind::Soft, true).clicked());
         }
         // It may have been replaced by another link's.
         if !close && self.vpicker.is_none() {
@@ -365,8 +365,7 @@ impl App {
             ui.add(egui::Label::new(RichText::new(l).font(theme::sans(12.0)).color(p.faint)).truncate());
         }
         ui.add_space(16.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+        ends(ui, |ui| {
             let again = if ask {
                 let yes = w::button(ui, "Use my login", Kind::Primary, true).clicked();
                 if yes {
@@ -395,7 +394,6 @@ impl App {
             }
             w::button(ui, "Back", Kind::Soft, true).clicked()
         })
-        .inner
     }
 
     /// The page for a single video. Returns true once it's done with.
@@ -452,7 +450,7 @@ impl App {
         let part = pk.range().filter(|_| pk.parted());
         let info = size.map(|n| format!("About {}", fmt::size(crate::video::share(n, part, i.secs)))).unwrap_or_default();
         let end = self.go(ui, p, pk, &info, !i.live && (!pk.parted() || part.is_some()), menu);
-        pk.tall = ui.cursor().top() - top + 12.0;
+        pk.tall = ui.cursor().top() - top + EDGE;
         end
     }
 
@@ -678,7 +676,7 @@ impl App {
         });
         ui.add_space(6.0);
         w::hairline(ui);
-        let tall = (ui.available_height() - 193.0).max(ROW);
+        let tall = (ui.available_height() - 187.0).max(ROW);
         egui::ScrollArea::vertical().id_salt("vpick").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show_rows(ui, ROW, shown.len(), |ui, range| {
             for i in &shown[range] {
                 self.pick_row(ui, p, &mut pk.picks[*i]);
@@ -781,7 +779,7 @@ impl App {
     /// The last line, with the buttons that end it.
     fn go(&mut self, ui: &mut Ui, p: &Palette, pk: &mut VPicker, info: &str, can: bool, busy: bool) -> bool {
         let can = can && std::path::Path::new(pk.dest.trim()).is_absolute();
-        let Some(go) = foot(ui, p, (info, p.sub), true, can, !busy, |_| {}) else { return false };
+        let Some(go) = foot(ui, (info, p.sub), true, can, !busy, |_| {}) else { return false };
         let kins: Vec<(usize, Kin)> = pk.picks.iter().enumerate().filter(|(_, k)| k.on).filter_map(|(i, k)| Some((i, k.kin.clone()?))).collect();
         if !kins.is_empty() && go == Go::Now {
             self.ask = Some(Ask { side: Side::Videos, kins, then: true });

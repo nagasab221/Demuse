@@ -71,6 +71,8 @@ pub struct Job {
     pub files: Vec<u64>,
     pub added: u64,
     pub finished: u64,
+    /// How long it was being downloaded, in milliseconds; 0 if unknown.
+    pub took: u64,
     /// When all of it was last around, 0 if never.
     pub seen: u64,
     pub high: bool,
@@ -1299,6 +1301,9 @@ impl Torrents {
             }
             let smooth = |old: f64, new: u64| { let v = old * 0.7 + new as f64 / secs * 0.3; if v < 64.0 { 0.0 } else { v } };
             (s.speed, s.up, s.live) = (smooth(s.speed, a), smooth(s.up, b), live);
+            if s.j.status.0 == Status::Active {
+                s.j.took += (secs * 1000.0) as u64;
+            }
             (s.j.got, s.j.given) = (s.j.got.max(got), s.j.given.max(given));
             if t.many("seen") > 0 {
                 s.j.seen = t.many("seen");

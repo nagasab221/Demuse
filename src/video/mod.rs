@@ -93,6 +93,9 @@ pub struct Job {
     pub added: u64,
     #[serde(default)]
     pub finished: u64,
+    /// How long it was being downloaded, in milliseconds; 0 if unknown.
+    #[serde(default)]
+    pub took: u64,
 }
 
 impl Job {
@@ -374,6 +377,7 @@ impl Videos {
                     vod: i.vod,
                     added: crate::now(),
                     finished: 0,
+                    took: 0,
                     info: None,
                     key: i.key.clone(),
                 },
@@ -663,6 +667,7 @@ impl Videos {
             let b = r.meter.received.load(Ordering::Relaxed);
             let new = b.saturating_sub(std::mem::replace(&mut s.sampled, b));
             g.received += new;
+            s.j.took += (secs * 1000.0) as u64;
             s.speed = s.speed * 0.7 + new as f64 / secs * 0.3;
             // ffmpeg fetches those, and says nothing meanwhile.
             if s.j.extra.part.is_some() {

@@ -119,6 +119,19 @@ pub fn palette(accent_key: &str, dark: bool) -> Palette {
     }
 }
 
+impl Palette {
+    /// What's selected: a hint of the accent, so that text on it stays easy to
+    /// read.
+    pub fn chosen(&self, over: bool) -> Color32 {
+        mix(self.card, self.accent, if self.dark { 0.16 } else { 0.12 } + if over { 0.05 } else { 0.0 })
+    }
+
+    /// A box on the page, for things that belong together.
+    pub fn boxed(&self) -> Color32 {
+        mix(self.card, self.bar, if self.dark { 1.0 } else { 0.7 })
+    }
+}
+
 /// `a` blended toward `b` by `t` (0..1).
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -268,8 +281,8 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
         v.window_fill = p.bar;
         v.extreme_bg_color = p.sunken;
         v.window_stroke = Stroke::new(1.0, p.track);
-        v.window_corner_radius = CornerRadius::same(4);
-        v.menu_corner_radius = CornerRadius::same(4);
+        v.window_corner_radius = CornerRadius::same(8);
+        v.menu_corner_radius = CornerRadius::same(8);
         v.window_shadow = Shadow::NONE;
         v.popup_shadow = Shadow::NONE;
         v.override_text_color = Some(p.ink);
@@ -283,7 +296,7 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
             w.weak_bg_fill = p.pill;
             w.bg_stroke = Stroke::NONE;
             w.fg_stroke = Stroke::new(1.0, p.ink);
-            w.corner_radius = CornerRadius::same(4);
+            w.corner_radius = CornerRadius::same(6);
         }
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
     });

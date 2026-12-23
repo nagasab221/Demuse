@@ -70,7 +70,7 @@ pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
             p.add(Shape::line([(-3.6, 3.4), (-3.6, -3.0), (0.0, 0.8), (3.6, -3.0), (3.6, 3.4)].map(|(x, y)| c + vec2(x, y) * k).to_vec(), s));
         }
         Icon::Sound => {
-            p.circle_filled(c + vec2(-2.6, 3.8), 2.4, color);
+            p.circle_filled(c + vec2(-2.6, 3.8) * k, 2.4 * k, color);
             line(&[(-0.4, 3.8), (-0.4, -5.6), (4.4, -4.0), (4.4, -1.0)]);
         }
         Icon::Link => {
@@ -221,6 +221,34 @@ pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
     }
 }
 
+/// The colour that a kind of download goes by.
+pub fn hue(icon: Icon, dark: bool) -> Color32 {
+    let c = match icon {
+        Icon::Video => Color32::from_rgb(0xA9, 0x8B, 0xF5),
+        Icon::Sound => Color32::from_rgb(0xEE, 0x7F, 0xBB),
+        Icon::Extract => Color32::from_rgb(0xE3, 0xA8, 0x4E),
+        Icon::Magnet => Color32::from_rgb(0x4C, 0xC3, 0x9B),
+        Icon::Mega => Color32::from_rgb(0xF2, 0x79, 0x6E),
+        Icon::Folder => Color32::from_rgb(0x6E, 0xA8, 0xF7),
+        _ => Color32::from_rgb(0x9A, 0xAB, 0xBE),
+    };
+    if dark { c } else { w::darker(c) }
+}
+
+/// An icon of a kind of download, on a small tile in its colour.
+pub fn tile(p: &Painter, pal: &Palette, c: Pos2, icon: Icon) {
+    let color = hue(icon, pal.dark);
+    p.rect_filled(Rect::from_center_size(c, Vec2::splat(18.0)), 5, color.gamma_multiply(if pal.dark { 0.17 } else { 0.14 }));
+    match icon {
+        // The circle around it would be too much here.
+        Icon::Mega => _ = p.add(Shape::line([(-3.7, 3.4), (-3.7, -3.2), (0.0, 0.8), (3.7, -3.2), (3.7, 3.4)].map(|(x, y)| c + vec2(x, y)).to_vec(), Stroke::new(1.5, color))),
+        Icon::Video => _ = p.add(Shape::convex_polygon([(-2.8, -4.2), (4.2, 0.0), (-2.8, 4.2)].map(|(x, y)| c + vec2(x, y)).to_vec(), color, Stroke::NONE)),
+        Icon::Magnet => paint_large(p, c + vec2(0.0, 0.2), icon, 0.62, color),
+        Icon::Sound => paint_large(p, c + vec2(-0.2, 0.4), icon, 0.85, color),
+        _ => paint_large(p, c, icon, 0.82, color),
+    }
+}
+
 fn angle(a: f32) -> Vec2 {
     vec2(a.cos(), a.sin())
 }
@@ -235,7 +263,7 @@ pub fn toggle(ui: &mut Ui, icon: Icon, tip: &str, on: bool) -> Response {
     let p: Palette = w::pal(ui);
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
     let t = w::hover_t(ui, &resp, true);
-    ui.painter().rect_filled(rect, 4, p.track.gamma_multiply(t));
+    ui.painter().rect_filled(rect, 6, p.track.gamma_multiply(t));
     paint(ui.painter(), rect.center(), icon, if on { p.accent } else { p.sub.lerp_to_gamma(p.ink, t) });
     resp.on_hover_text(tip)
 }

@@ -315,7 +315,7 @@ impl App {
     }
 
     fn new_torrent(&mut self, ui: &mut Ui, p: &Palette, pk: &mut TPicker, busy: bool) -> Option<Choice> {
-        let bottom = 113.0;
+        let bottom = 110.0;
         let mut size = None;
         let mut film = false;
         let mut any = true;
@@ -397,7 +397,7 @@ impl App {
         let info = [size.map(fmt::size), free.map(|f| format!("{} free", fmt::size(f)))].into_iter().flatten().collect::<Vec<_>>().join(", ");
         let left = pk.queue.len();
         let (mut all, mut skip) = (false, false);
-        let go = foot(ui, p, (&info, if little { p.danger } else { p.sub }), true, ready, !busy, |ui| if left > 0 {
+        let go = foot(ui, (&info, if little { p.danger } else { p.sub }), true, ready, !busy, |ui| if left > 0 {
             all = w::button(ui, &format!("Download all {}", left + 1), Kind::Soft, ready).clicked();
             skip = w::button(ui, "Skip", Kind::Soft, true).clicked();
         });

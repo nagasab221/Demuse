@@ -109,7 +109,7 @@ pub fn demo_videos() -> crate::video::View {
         j: Job {
             id: i as u64 + 1, url: "https://x.y/z".into(), index: None, title: s.0.into(), by: s.1.into(), site: s.2.into(), secs: Some(37 << i.min(7)), thumb: None,
             quality: if i == 8 { Quality::Mp3 } else { Quality::Lines(1080) }, subs: None, extra: Default::default(), login: false, set: s.8, name: s.0.into(), dest: "/tmp".into(), work: "/tmp/x".into(),
-            status: s.3, error: s.7.map(String::from), done: s.4 * MB, size: s.5 * MB, lines: None, target: Some("/tmp/x".into()), high: i == 0, note: None, vod: i == 1, info: None, key: String::new(), added: crate::now() - 300 - i as u64 * 4100, finished: 0,
+            status: s.3, error: s.7.map(String::from), done: s.4 * MB, size: s.5 * MB, lines: None, target: Some("/tmp/x".into()), high: i == 0, note: None, vod: i == 1, info: None, key: String::new(), added: crate::now() - 300 - i as u64 * 4100, finished: 0, took: 0,
         },
     }).collect();
     View { rows, speed: 1_276_000.0, history: (0..120).map(|i| 1.1e6 + ((i as f32) * 0.21).sin() * 2.4e5).collect() }
@@ -140,7 +140,7 @@ pub fn demo_files() -> crate::web::View {
         speed: s.5, again: (i == 6).then_some(4), passing: (i == 2).then_some(37),
         j: Job {
             id: i as u64 + 1, url: s.1.into(), name: s.0.into(), dest: "/tmp".into(), part: "/tmp/x".into(), target: Some("/tmp/x".into()), size: s.4 * MB, done: s.3 * MB, mark: None, login: false,
-            status: s.2, error: s.6.map(String::from), stale: i == 5, note: None, high: i == 1, set: s.7, extracted: i == 13, inner: None, added: crate::now() - i as u64 * 1900, finished: 0,
+            status: s.2, error: s.6.map(String::from), stale: i == 5, note: None, high: i == 1, set: s.7, extracted: i == 13, inner: None, added: crate::now() - i as u64 * 1900, finished: 0, took: 0,
         },
     }).collect();
     View { rows, speed: 1_276_000.0, history: (0..120).map(|i| 1.1e6 + ((i as f32) * 0.17).sin() * 2.1e5).collect() }
@@ -192,14 +192,14 @@ pub fn demo(mut v: View) -> View {
     ];
     v.rows = sample.iter().enumerate().map(|(i, s)| Row {
         id: i as u64, op: 2, name: s.0.into(), folder: v.settings.dest.join("Ophthalmology").join(if i < 3 { "Lectures" } else { "Extras" }), high: i == 1, time: 1_700_000_000 + i as u64 * 4_000_000, target: "/tmp/x".into(), size: s.1 * MB, done: s.2 * MB, status: s.3,
-        speed: s.4 * 1024.0, error: s.5.map(String::from), conns: if s.3 == Status::Active { 6 } else { 0 }, extracted: false, added: crate::now() - 90_000, finished: 0,
+        speed: s.4 * 1024.0, error: s.5.map(String::from), conns: if s.3 == Status::Active { 6 } else { 0 }, extracted: false, added: crate::now() - 90_000, finished: 0, took: 0,
     }).collect();
     for i in 5..40u64 {
         let done = i < 12;
         v.rows.push(Row {
             id: 100 + i, op: 2, name: format!("Lecture {i:02} - Recording.mp4"), folder: v.settings.dest.join("Ophthalmology").join(if i < 20 { "Lectures" } else { "Revision" }),
             high: i == 30, time: 1_710_000_000 + (i * 7 % 11) * 3_000_000, target: "/tmp/x".into(), size: (600 + i * 13) * MB,
-            done: if done { (600 + i * 13) * MB } else { 0 }, speed: 0.0, status: if done { Status::Done } else { Status::Queued }, error: None, conns: 0, extracted: false, added: crate::now() - 90_000, finished: 0,
+            done: if done { (600 + i * 13) * MB } else { 0 }, speed: 0.0, status: if done { Status::Done } else { Status::Queued }, error: None, conns: 0, extracted: false, added: crate::now() - 90_000, finished: 0, took: 0,
         });
     }
     let first = Row { done: 0, status: Status::Queued, speed: 0.0, conns: 0, high: false, error: None, ..v.rows[0].clone() };

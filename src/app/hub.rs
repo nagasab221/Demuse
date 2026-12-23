@@ -239,7 +239,7 @@ impl App {
                 return false;
             }
         };
-        let foot_room = if a.gated { 122.0 } else { 91.0 };
+        let foot_room = if a.gated { 114.0 } else { 83.0 };
         let area = ui.available_rect_before_wrap();
         let area = area.with_max_y(area.bottom() - foot_room);
         let mut inner = ui.new_child(egui::UiBuilder::new().id_salt("hub-versions").max_rect(area));
@@ -302,7 +302,7 @@ impl App {
         let can = !files.is_empty() && std::path::Path::new(h.dest.trim()).is_absolute();
         let idle = !self.asking() && self.folder_choice.is_none() && !egui::Popup::is_any_open(ui.ctx());
         let mut choose = false;
-        let go = foot(ui, p, (&info, p.sub), true, can, idle, |ui| {
+        let go = foot(ui, (&info, p.sub), true, can, idle, |ui| {
             choose = a.files.len() > 1 && w::button(ui, "Choose files", Kind::Soft, true).clicked();
             back = w::button(ui, "Back", Kind::Soft, true).clicked();
         });

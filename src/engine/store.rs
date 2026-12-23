@@ -381,6 +381,9 @@ pub struct Entry {
     pub added: u64,
     #[serde(default)]
     pub finished: u64,
+    /// How long it was being downloaded, in milliseconds; 0 if unknown.
+    #[serde(default)]
+    pub took: u64,
 }
 
 fn key_out<S: Serializer>(k: &FileKey, s: S) -> Result<S::Ok, S::Error> {
@@ -528,7 +531,7 @@ mod tests {
         let e = |id, share: Option<&str>, part: &str| Entry {
             id, op: 0, name: format!("{id}.bin"), size: 1, handle: id.to_string(), folder: share.map(String::from),
             key: FileKey::from_bytes(&[0; 32]).unwrap(), part: part.into(), target: "/x".into(), status: Status::Done,
-            error: None, done: 1, high: false, time: None, extracted: false, added: 0, finished: 0,
+            error: None, done: 1, high: false, time: None, extracted: false, added: 0, finished: 0, took: 0,
         };
         let mut l = [e(1, Some("s"), "/d/One/Sub/1.part"), e(2, None, "/d/2.part"), e(3, Some("s"), "/d/One/Sub/3.part"), e(4, Some("t"), "/old/Two/a/4.part"), e(5, Some("t"), "/old/Two/b/5.part"), e(6, None, "/d/6.part")];
         let mut ops = vec![];

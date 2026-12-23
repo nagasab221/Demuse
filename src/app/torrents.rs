@@ -211,7 +211,7 @@ impl Tree {
                 let r = ui.interact(rect, egui::Id::new(("tree-row", id, matches!(n, Node::Dir { .. }), &key)), Sense::click());
                 backdrop(ui, p, rect, r.hovered() || r.contains_pointer(), false);
                 let mid = rect.center().y;
-                let mut x = rect.left() + 4.0 + depth as f32 * 18.0;
+                let mut x = rect.left() + 8.0 + depth as f32 * 18.0;
                 let wanted = files.iter().filter(|i| prio_of(prio, **i) > 0).count();
                 if !fixed {
                     let mut slot = ui.new_child(egui::UiBuilder::new().id_salt(("tick", &key)).max_rect(Rect::from_min_max(pos2(x, rect.top()), rect.max)).layout(Layout::left_to_right(Align::Center)));
@@ -225,11 +225,11 @@ impl Tree {
                     x += 25.0;
                 }
                 let size: u64 = files.iter().map(|i| info.files[*i].size).sum();
-                let mut end = figure(ui, pos2(rect.right() - 6.0, mid), fmt::size(size), p.sub).min(rect.right() - 66.0);
+                let mut end = figure(ui, pos2(rect.right() - 8.0, mid), fmt::size(size), p.sub).min(rect.right() - 68.0);
                 if let Some(d) = done.filter(|_| wanted > 0) {
                     let got: u64 = files.iter().map(|i| d.get(*i).copied().unwrap_or(0)).sum();
-                    let s = if got >= size { "Done".into() } else { percent(got, size) };
-                    end = figure(ui, pos2(end - 14.0, mid), s, if got >= size { p.ok } else { p.sub }).min(end - 52.0);
+                    end -= 116.0;
+                    if got >= size { write(ui, pos2(end, mid), end + 100.0, "Done", theme::sans(12.5), p.faint); } else { bar(ui, p, pos2(end, mid), got as f64 / size as f64) }
                 }
                 let level = files.first().map(|i| prio_of(prio, *i)).filter(|a| files.iter().all(|i| prio_of(prio, *i) == *a));
                 let word = match level {
@@ -245,6 +245,10 @@ impl Tree {
                 if let Node::Dir { open, .. } = n {
                     icons::paint(ui.painter(), pos2(x + 5.0, mid), if *open { Icon::Down } else { Icon::Right }, p.sub);
                     x += 17.0;
+                } else {
+                    let icon = if crate::unpack::is_archive(name) { Icon::Extract } else { super::cards::icon_for(name) };
+                    icons::tile(ui.painter(), p, pos2(x + 9.0, mid), icon);
+                    x += 25.0;
                 }
                 let font = if matches!(n, Node::Dir { .. }) { theme::medium(12.5) } else { theme::sans(12.5) };
                 let shown = if find.is_empty() { name } else { &key };
@@ -356,11 +360,11 @@ impl App {
                 _ => nothing(ui, p, body, "The file list isn't here yet"),
             },
             Part::Peers if d.peers.is_empty() => nothing(ui, p, body, if r.running { "Nobody is connected yet" } else { "Peers show up here while it runs" }),
-            Part::Peers => table(ui, p, body, ("peers", id), &[(0.0, "Address"), (0.30, "Program"), (0.62, "Has"), (0.80, "Down"), (1.0, "Up")], d.peers.len(), |i| {
+            Part::Peers => table(ui, p, body, ("peers", id), &[(0.0, "Address"), (0.30, "Program"), (0.70, "Has"), (0.85, "Down"), (1.0, "Up")], d.peers.len(), |i| {
                 let x = &d.peers[i];
                 let s = |n: u64| if n > 512 { fmt::speed(n as f64) } else { String::new() };
                 let name = if x.web { "Web server".into() } else if x.connecting { "Connecting".into() } else { x.client.clone() };
-                (vec![x.ip.clone(), name, if x.web { String::new() } else { format!("{}%", x.progress / 10_000) }, s(x.down), s(x.up)], x.connecting, None)
+                Cells { words: vec![x.ip.clone(), name, String::new(), s(x.down), s(x.up)], dim: x.connecting, cross: None, bar: (!x.web && !x.connecting).then_some(x.progress as f64 / 1e6) }
             }).map_or((), |_| ()),
             Part::Trackers if d.trackers.is_empty() => {
                 let s = if r.running { "It has no trackers. Peers are found in other ways" } else { "Trackers show up here while it runs" };
@@ -379,7 +383,7 @@ impl App {
                         "error" => t.error.clone(),
                         _ => "Not asked yet".into(),
                     };
-                    (vec![t.url.clone(), state, n(t.seeds), n(t.peers)], t.state == "error", Some("Remove this tracker"))
+                    Cells { words: vec![t.url.clone(), state, n(t.seeds), n(t.peers)], dim: t.state == "error", cross: Some("Remove this tracker"), bar: None }
                 });
                 if let Some(t) = gone.and_then(|i| d.trackers.get(i)) {
                     self.torrents.untrack(id, &t.url);
@@ -432,7 +436,7 @@ impl App {
             ui.add(egui::Label::new(RichText::new(theme::in_order(&q.name)).color(p.sub)).truncate());
             ui.add_space(8.0);
             let field = if many {
-                let f = egui::Frame::NONE.fill(p.field).stroke(Stroke::new(1.0, p.track)).corner_radius(4).inner_margin(9.0).show(ui, |ui| {
+                let f = egui::Frame::NONE.fill(p.field).stroke(Stroke::new(1.0, p.track)).corner_radius(w::ROUND).inner_margin(9.0).show(ui, |ui| {
                     egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(&mut q.text).id(egui::Id::new("prompt-text")).frame(egui::Frame::NONE).font(theme::sans(12.5)).desired_rows(6).desired_width(f32::INFINITY)
                             .hint_text(RichText::new("One on each line, such as udp://tracker.example.org:1337/announce").font(theme::sans(12.5)).color(p.faint)))
@@ -543,6 +547,7 @@ impl App {
                 self.eng.set(|s| s.max_torrents = n);
             }
         });
+        group(ui, p, "Sharing");
         let ways = [("Stop sharing", Share::Never, 0), ("Share up to ratio 1", Share::Ratio, 100), ("Share up to ratio 2", Share::Ratio, 200), ("Keep sharing", Share::Forever, 0)];
         pick(ui, p, "When one is finished", "Sharing gives others what you got from them", &ways.map(|w| w.0), ways.iter().position(|w| w.1 == s.share && (w.1 != Share::Ratio || w.2 == s.share_ratio)), &mut |i| self.eng.set(|s| {
             s.share = ways[i].1;
@@ -553,6 +558,7 @@ impl App {
         let limits: [u64; 8] = [0, 50 * KB, 100 * KB, 250 * KB, 500 * KB, 1024 * KB, 2048 * KB, 5120 * KB];
         let names = limits.map(|n| if n == 0 { "No limit".to_string() } else { limit_name(n) });
         pick(ui, p, "Upload limit", "While downloading as well as after", &names.each_ref().map(|s| s.as_str()), limits.iter().position(|n| *n == s.upload_limit), &mut |i| self.eng.set(|s| s.upload_limit = limits[i]));
+        group(ui, p, "Torrent files");
         let watched = s.watch_folder.as_ref().map(|f| f.display().to_string());
         setting(ui, p, "Watch a folder", watched.as_deref().unwrap_or("Torrent files that appear in it open by themselves"), |ui| {
             if w::button(ui, if watched.is_some() { "Change" } else { "Choose" }, Kind::Soft, self.folder_choice.is_none()).clicked() {
@@ -573,6 +579,7 @@ impl App {
             turn(ui, "Start those without asking", "They download whole, to the usual folder", s.watch_quiet, |s| &mut s.watch_quiet);
         }
         turn(ui, "Delete torrent files", "Once what they're for has been downloaded", s.torrent_tidy, |s| &mut s.torrent_tidy);
+        group(ui, p, "Connection");
         setting(ui, p, "Port", if s.torrent_port == 0 { "Chosen when the first torrent starts" } else { "Others connect to you through it" }, |ui| {
             let mut t = self.panel.port.take().unwrap_or(s.torrent_port.to_string());
             let r = w::field(ui, "torrent-port", &mut t, "", 76.0);
@@ -592,10 +599,11 @@ impl App {
         });
         let enc = [("Off", Encrypt::Off), ("Preferred", Encrypt::Prefer), ("Required", Encrypt::Require)];
         pick(ui, p, "Encryption", "Hides from the provider what's transferred. Required finds fewer peers", &enc.map(|e| e.0), enc.iter().position(|e| e.1 == s.encrypt), &mut |i| self.eng.set(|s| s.encrypt = enc[i].1));
+        turn(ui, "Give way to other traffic", "uTP, which slows down when the line is busy", s.torrent_utp, |s| &mut s.torrent_utp);
+        group(ui, p, "Finding peers");
         turn(ui, "Find peers without trackers", "DHT, a directory kept by everyone together", s.torrent_dht, |s| &mut s.torrent_dht);
         turn(ui, "Ask peers for more peers", "PeX", s.torrent_pex, |s| &mut s.torrent_pex);
         turn(ui, "Find peers in this network", "LPD, for other computers at home", s.torrent_lan, |s| &mut s.torrent_lan);
-        turn(ui, "Give way to other traffic", "uTP, which slows down when the line is busy", s.torrent_utp, |s| &mut s.torrent_utp);
         turn(ui, "Ask public trackers", "Finds peers sooner, and for torrents without trackers. Never for private ones", s.torrent_public, |s| &mut s.torrent_public);
         let n = crate::torrent::meta::trackers(&s.torrent_trackers).len();
         setting(ui, p, "Extra trackers", &if n == 0 { "For every torrent that isn't private".into() } else { format!("{n} for every torrent that isn't private") }, |ui| {
@@ -624,33 +632,52 @@ fn nothing(ui: &Ui, p: &Palette, body: Rect, text: &str) {
     ui.painter().text(body.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, text, theme::sans(12.5), p.sub);
 }
 
+/// A small bar from `at` on, with how much that is next to it.
+fn bar(ui: &Ui, p: &Palette, at: egui::Pos2, part: f64) {
+    list::progress_bar(ui, p, Rect::from_min_max(at - vec2(0.0, 2.5), at + vec2(60.0, 2.5)), part, p.accent);
+    ui.painter().text(at + vec2(67.0, 0.0), Align2::LEFT_CENTER, format!("{}%", (part.clamp(0.0, 1.0) * 100.0 + 1e-9).floor()), theme::sans(12.0), p.sub);
+}
+
+/// One line of a table.
+struct Cells {
+    words: Vec<String>,
+    dim: bool,
+    /// Can be taken off, which this says.
+    cross: Option<&'static str>,
+    /// The third column shows how much that is.
+    bar: Option<f64>,
+}
+
 /// Lines with a cell for each column, from a part of the width on; the last
 /// ones at most end there. Returns the line whose cross was clicked.
-fn table(ui: &mut Ui, p: &Palette, body: Rect, id: (&str, u64), cols: &[(f32, &str)], n: usize, row: impl Fn(usize) -> (Vec<String>, bool, Option<&'static str>)) -> Option<usize> {
-    let room = body.width() - 34.0;
+fn table(ui: &mut Ui, p: &Palette, body: Rect, id: (&str, u64), cols: &[(f32, &str)], n: usize, row: impl Fn(usize) -> Cells) -> Option<usize> {
+    const HEAD: f32 = 21.0;
+    const LINE: f32 = 23.0;
+    // The cross needs some at the end.
+    let room = body.width() - if cols.len() == 5 { 30.0 } else { 46.0 };
     // The first two are words, the others figures that end at their place.
-    let place = |i: usize| body.left() + 2.0 + cols[i].0 * room;
-    let words = |cells: &[String], y: f32, color: Color32| {
-        let mut cut = false;
-        for (i, c) in cells.iter().enumerate() {
-            if i < 2 {
-                let end = if i == 0 { place(1) - 12.0 } else { place(2) - 56.0 };
-                cut |= write(ui, pos2(place(i), y), end, c, theme::sans(12.0), color).0;
-            } else {
-                figure(ui, pos2(place(i), y), c.clone(), color);
-            }
-        }
-        cut
-    };
-    words(&cols.iter().map(|c| c.1.to_string()).collect::<Vec<_>>(), body.top() + 8.0, p.faint);
-    let mut inner = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(body.with_min_y(body.top() + 18.0)));
+    let place = |i: usize| body.left() + 9.0 + cols[i].0 * room;
+    // Where the bars begin, if there are any.
+    let bars = (cols.len() == 5).then(|| place(2) - 98.0);
+    let second = bars.unwrap_or(place(2) - 42.0) - 14.0;
+    let y = body.top() + HEAD / 2.0 - 2.0;
+    for (i, c) in cols.iter().enumerate() {
+        let (at, a) = match i {
+            0 | 1 => (place(i), Align2::LEFT_CENTER),
+            2 if bars.is_some() => (place(2) - 98.0, Align2::LEFT_CENTER),
+            _ => (place(i), Align2::RIGHT_CENTER),
+        };
+        ui.painter().text(pos2(at, y), a, c.1, theme::medium(12.0), p.sub);
+    }
+    ui.painter().hline(body.left() + 9.0..=body.right() - 9.0, body.top() + HEAD - 2.5, Stroke::new(1.0, p.line));
+    let mut inner = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(body.with_min_y(body.top() + HEAD)));
     inner.spacing_mut().item_spacing.y = 0.0;
     let mut hit = None;
-    let clip = body.with_min_y(body.top() + 18.0);
-    egui::ScrollArea::vertical().id_salt(id).auto_shrink(false).max_height(clip.height()).min_scrolled_height(clip.height()).show_rows(&mut inner, 21.0, n, |ui, range| {
+    let clip = body.with_min_y(body.top() + HEAD);
+    egui::ScrollArea::vertical().id_salt(id).auto_shrink(false).max_height(clip.height()).min_scrolled_height(clip.height()).show_rows(&mut inner, LINE, n, |ui, range| {
         for i in range {
-            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 10.0, 21.0), Sense::hover());
-            let (cells, dim, cross) = row(i);
+            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 10.0, LINE), Sense::hover());
+            let Cells { words: cells, dim, cross, bar: part } = row(i);
             let over = r.contains_pointer();
             backdrop(ui, p, rect, over, false);
             let y = rect.center().y;
@@ -658,11 +685,14 @@ fn table(ui: &mut Ui, p: &Palette, body: Rect, id: (&str, u64), cols: &[(f32, &s
             for (k, c) in cells.iter().enumerate() {
                 let color = if k == 0 && !dim { p.ink } else { p.sub };
                 if k < 2 {
-                    let end = if k == 0 { place(1) - 12.0 } else { place(2) - 56.0 };
-                    cut |= write(ui, pos2(place(k), y), end, c, theme::sans(12.0), color).0;
+                    let end = if k == 0 { place(1) - 12.0 } else { second };
+                    cut |= write(ui, pos2(place(k), y), end, c, theme::sans(12.5), color).0;
                 } else {
                     figure(ui, pos2(place(k), y), c.clone(), color);
                 }
+            }
+            if let (Some(n), Some(x)) = (part, bars) {
+                bar(ui, p, pos2(x, y), n);
             }
             if let Some(tip) = cross.filter(|_| over) {
                 let at = Rect::from_center_size(pos2(rect.right() - 11.0, y), vec2(20.0, 20.0));

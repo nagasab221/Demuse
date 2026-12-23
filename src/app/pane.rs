@@ -56,6 +56,8 @@ struct About {
     /// Whether there are figures to show at all.
     live: bool,
     trouble: Option<(String, Color32)>,
+    /// The large figures of what has finished.
+    big: Vec<(String, &'static str)>,
     facts: Vec<(&'static str, String)>,
 }
 
@@ -175,7 +177,7 @@ impl App {
                     let about = self.about(p, v, all, lines, &picked);
                     self.general(ui, p, all, &picked, about, body);
                 }
-                (x, Some(r), _) => self.torrent_part(ui, &mut end, p, r, x, body.with_min_y(body.top() + 6.0)),
+                (x, Some(r), _) => self.torrent_part(ui, &mut end, p, r, x, body.with_min_y(body.top() + 6.0).expand2(vec2(if x == Part::Pieces { 0.0 } else { 9.0 }, 0.0))),
                 (_, None, [l]) => self.set_files(ui, &mut end, p, v, all, l, rect.with_min_y(head.bottom())),
                 _ => {}
             }
@@ -226,12 +228,14 @@ impl App {
                 a.title = "Everything".into();
                 a.history = together(all);
                 a.facts.push(("Saves to", short_path(&v.settings.file_dest)));
+                if done > 0 {
+                    a.big = vec![(thousands(done), "Finished"), (sizes(&these.iter().copied().filter(|l| l.finished()).collect::<Vec<_>>()), "Size")];
+                }
                 // The graph stays, so that the end of it can be seen.
                 a.live |= a.history.iter().any(|s| *s > 512.0);
             } else {
                 a.title = format!("{} selected", picked.len());
-                let size: u64 = these.iter().flat_map(|l| &l.rows).map(|r| r.size).sum();
-                a.facts.push(("Size", fmt::size(size)));
+                if a.live { a.facts.push(("Size", sizes(&these))) } else { a.big.push((sizes(&these), "Size")) }
                 let each: Vec<Vec<f32>> = picked.iter().map(|l| self.past(l, all)).collect();
                 a.history = add_up(&each.iter().map(|h| &h[..]).collect::<Vec<_>>());
             }
@@ -242,7 +246,15 @@ impl App {
         let r = one.rows[0];
         let single = one.rows.len() == 1;
         if one.finished() {
-            a.facts.push(("Size", one.size().map(fmt::size).unwrap_or_default()));
+            a.big.extend(one.size().map(|n| (fmt::size(n), "Size")));
+            // Of what was downloaded before this was noted, it isn't known.
+            if single && r.took >= 1000 {
+                a.big.push((fmt::time(r.took / 1000), "Took"));
+                let got = r.torrent.as_ref().map(|t| t.j.got).filter(|n| *n > 0).unwrap_or(r.size);
+                a.big.push((fmt::speed(got as f64 * 1000.0 / r.took as f64), "Average speed"));
+            } else if !single {
+                a.big.push((thousands(one.rows.len()), if r.side == Side::Videos { "Videos" } else { "Files" }));
+            }
         }
         if single {
             a.trouble = match (&r.error, &r.note) {
@@ -278,7 +290,7 @@ impl App {
         if !single {
             let done = one.rows.iter().filter(|r| r.is(Status::Done)).count();
             let failed = one.rows.iter().filter(|r| r.is(Status::Failed)).count();
-            a.facts.push((if r.side == Side::Videos { "Videos" } else { "Files" }, if done == one.rows.len() || done == 0 { thousands(one.rows.len()) } else { format!("{} of {}", thousands(done), thousands(one.rows.len())) }));
+            if !one.finished() { a.facts.push((if r.side == Side::Videos { "Videos" } else { "Files" }, if done == one.rows.len() || done == 0 { thousands(one.rows.len()) } else { format!("{} of {}", thousands(done), thousands(one.rows.len())) })) }
             a.facts.push(("Failed", if failed > 0 { thousands(failed) } else { String::new() }));
         }
         let finished = one.rows.iter().map(|r| r.finished).max().unwrap_or(0);
@@ -307,7 +319,8 @@ impl App {
                     a.facts.push(("From", crate::web::site(&r.url)));
                 }
             }
-            a.facts.push(("Added", fmt::day(one.added())));
+            // The list says so already.
+            a.facts.push(("Added", if one.finished() { String::new() } else { fmt::day(one.added()) }));
             a.facts.push(("Finished", if one.finished() { fmt::day(finished) } else { String::new() }));
             if single && !r.url.is_empty() {
                 a.facts.push(("Link", r.url.clone()));
@@ -329,7 +342,7 @@ impl App {
         let row0 = body.top() + 20.0;
         let end = match a.part {
             Some(x) => painter.text(pos2(body.right(), row0), Align2::RIGHT_CENTER, percent((x * 1e6) as u64, 1_000_000), theme::semibold(13.0), p.ink).left() - 14.0,
-            None => body.right(),
+            None => self.do_next(ui, all, picked, body, row0),
         };
         let (cut, x) = write(ui, pos2(body.left(), row0), (end - 90.0).max(body.left() + body.width() * 0.6), &a.title, theme::semibold(13.5), p.ink);
         if cut {
@@ -381,6 +394,13 @@ impl App {
                 left = pic.right() + 18.0;
             }
         }
+        if !a.live && !a.big.is_empty() {
+            let mut x = left;
+            for (text, name) in &a.big {
+                x = number(ui, p, pos2(x, y + 25.0), &split(text), name, true, 100.0);
+            }
+            y += 51.0;
+        }
         if let Some((text, color)) = &a.trouble {
             y += if a.live { 8.0 } else { 0.0 };
             let g = painter.layout(text.clone(), theme::sans(12.5), *color, body.right() - left);
@@ -423,6 +443,32 @@ impl App {
                 ui.interact(Rect::from_min_max(low - vec2(0.0, 9.0), pos2(right, low.y + 9.0)), egui::Id::new(("fact", *name)), Sense::hover()).on_hover_text(text);
             }
         }
+    }
+
+    /// What's usually done with something that has finished, at the right end
+    /// of its title. Returns where that starts.
+    fn do_next(&mut self, ui: &mut Ui, all: &[Cards; 4], picked: &[Line], body: Rect, y: f32) -> f32 {
+        let [l] = picked else { return body.right() };
+        if !l.finished() {
+            return body.right();
+        }
+        let r = l.rows[0];
+        let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("do-next").max_rect(Rect::from_min_max(pos2(body.left(), y - 12.0), pos2(body.right(), y + 12.0))).layout(Layout::right_to_left(Align::Center)));
+        slot.spacing_mut().item_spacing.x = 6.0;
+        let mut act = None;
+        for (can, icon, name, what) in [
+            (l.rows.iter().any(|r| r.can_extract()), Icon::Extract, "Extract", Do::Extract),
+            (!l.rows.iter().all(|r| r.gone), Icon::Folder, "Folder", Do::Folder),
+            (l.rows.len() == 1 && !r.gone && !r.extracted && r.extracting().is_none(), if r.side == Side::Videos { Icon::Play } else { Icon::File }, if r.side == Side::Videos { "Play" } else { "Open" }, Do::Open),
+        ] {
+            if can && list::flat(&mut slot, icon, name, true, true).clicked() {
+                act = Some(what);
+            }
+        }
+        if let Some(a) = act {
+            self.act(ui.ctx(), all, &l.rows, a);
+        }
+        slot.min_rect().left() - 14.0
     }
 
     /// What came together, one by one.
@@ -569,26 +615,39 @@ impl App {
     }
 }
 
+/// "3 h 20 min" as its words, and which of them are figures.
+fn split(text: &str) -> Vec<(String, bool)> {
+    text.split(' ').map(|s| (s.to_string(), s.starts_with(|c: char| c.is_ascii_digit()))).collect()
+}
+
+/// How large all of these are together.
+fn sizes(lines: &[&Line]) -> String {
+    fmt::size(lines.iter().flat_map(|l| &l.rows).map(|r| r.size).sum())
+}
+
+/// A large figure standing on `at.y`, with its name below. Returns where the
+/// next one goes, at least `least` further.
+fn number(ui: &Ui, p: &Palette, at: egui::Pos2, parts: &[(String, bool)], name: &str, on: bool, least: f32) -> f32 {
+    let painter = ui.painter();
+    let mut x = at.x;
+    for (i, (s, number)) in parts.iter().enumerate() {
+        x += if i == 0 { 0.0 } else if *number { 6.0 } else { 3.5 };
+        let (font, color) = if *number { (theme::semibold(25.0), if on { p.ink } else { p.faint }) } else { (theme::sans(13.0), p.sub) };
+        x = w::on_baseline(painter, pos2(x, at.y), s, font, color);
+    }
+    let end = w::on_baseline(painter, at + vec2(0.5, 18.0), name, theme::sans(12.0), p.sub);
+    (x.max(end) + 28.0).max(at.x + least)
+}
+
 /// Speed, time left, upload, and the last minute as a graph.
 fn figures(ui: &Ui, p: &Palette, a: &About, rect: Rect) {
     let painter = ui.painter();
-    let (base, cap) = (rect.top() + 40.0, rect.top() + 58.0);
-    let live = |on: bool| if on { p.ink } else { p.faint };
-    let big = || theme::semibold(25.0);
     let mut x = rect.left();
-    let mut put = |parts: Vec<(String, bool)>, name: &str, on: bool, least: f32| {
-        let mut at = x;
-        for (i, (s, number)) in parts.iter().enumerate() {
-            at += if i == 0 { 0.0 } else if *number { 6.0 } else { 3.5 };
-            at = w::on_baseline(painter, pos2(at, base), s, if *number { big() } else { theme::sans(13.0) }, if *number { live(on) } else { p.sub });
-        }
-        w::on_baseline(painter, pos2(x + 0.5, cap), name, theme::sans(12.0), p.sub);
-        x = (at + 28.0).max(x + least);
-    };
-    let speed = |n: f64| { let (v, u) = fmt::speed_parts(n); vec![(v, true), (u.to_string(), false)] };
+    let mut put = |parts: Vec<(String, bool)>, name: &str, on: bool, least: f32| x = number(ui, p, pos2(x, rect.top() + 40.0), &parts, name, on, least);
+    let speed = |n: f64| split(&fmt::speed(n));
     put(speed(a.speed), "Speed", a.speed >= 1024.0, 118.0);
     let time = match a.left {
-        Some(s) => fmt::time(s).split(' ').map(|s| (s.to_string(), s.starts_with(|c: char| c.is_ascii_digit()))).collect(),
+        Some(s) => split(&fmt::time(s)),
         None => vec![("–".to_string(), true)],
     };
     put(time, "Time left", a.left.is_some(), 88.0);

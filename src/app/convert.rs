@@ -52,7 +52,7 @@ impl App {
         let new: Vec<_> = all.iter().filter(|i| i.state == State::Chosen).collect();
         let kinds: Vec<What> = What::ALL.into_iter().filter(|k| new.iter().any(|i| i.kind == *k)).collect();
         let area = ui.available_rect_before_wrap();
-        let foot = 50.0 + kinds.len() as f32 * 32.0;
+        let foot = 42.0 + kinds.len() as f32 * 32.0;
         let area = area.with_max_y(area.bottom() - foot);
         let mut gone = None;
         if all.is_empty() {
@@ -72,7 +72,7 @@ impl App {
                         What::Sound => Icon::Sound,
                         What::Picture => Icon::File,
                     };
-                    icons::paint(ui.painter(), pos2(rect.left() + 12.0, mid), icon, p.sub);
+                    icons::tile(ui.painter(), p, pos2(rect.left() + 15.0, mid), icon);
                     let x = ui.interact(Rect::from_center_size(pos2(rect.right() - 12.0, mid), vec2(20.0, 20.0)), egui::Id::new(("convert-x", i.id)), Sense::click());
                     if over || x.contains_pointer() {
                         let t = w::hover_t(ui, &x, true);
@@ -108,7 +108,7 @@ impl App {
                         }
                     };
                     let name = i.from.file_name().unwrap_or_default().to_string_lossy();
-                    let (cut, _) = list::write(ui, pos2(rect.left() + 28.0, mid), left - 14.0, &name, theme::sans(13.0), p.ink);
+                    let (cut, _) = list::write(ui, pos2(rect.left() + 32.0, mid), left - 14.0, &name, theme::sans(13.0), p.ink);
                     if let Some(h) = hint.or_else(|| cut.then(|| name.to_string())) {
                         r.on_hover_text(h);
                     }
