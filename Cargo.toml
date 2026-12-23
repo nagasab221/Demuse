@@ -30,6 +30,8 @@ aes = "0.8"
 ctr = "0.9"
 md-5 = "0.10"
 sha2 = "0.10"
+# For single files out of a ZIP.
+flate2 = "1"
 # TLS for the hand-written HTTP client: it needs per-read timeouts, cancelling
 # and raw proxy tunnels, which general HTTP crates don't expose.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

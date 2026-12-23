@@ -433,3 +433,88 @@ fn waits_for_the_internet() {
     b.done();
     assert!(b.read("a.bin") == f);
 }
+
+/// A ZIP with something of everything, made by Python and 7z.
+fn a_zip(dir: &std::path::Path) -> Vec<u8> {
+    let make = r#"
+import sys, zipfile, random, os
+r = random.Random(1); d = sys.argv[1]; z = os.path.join(d, 'z.zip')
+with zipfile.ZipFile(z, 'w', zipfile.ZIP_DEFLATED) as f:
+    f.writestr('big/noise.bin', r.randbytes(6_000_000))
+    f.mkdir('empty') if hasattr(f, 'mkdir') else None
+    f.writestr('docs/größe/lies mich.txt', 'hello ' * 200_000)
+    f.writestr('docs/../../sly.txt', 'out')
+    f.writestr(zipfile.ZipInfo('stored.dat'), bytes(range(256)) * 12_000)
+    f.writestr('nothing', '')
+    with f.open('large.txt', 'w', force_zip64=True) as x: x.write(b'x' * 3_000_000)
+    f.comment = b'PK\x05\x06 a comment that looks like the end'
+open(os.path.join(d, 'secret.txt'), 'w').write('psst')
+"#;
+    std::fs::create_dir_all(dir).unwrap();
+    assert!(std::process::Command::new("python3").args(["-I", "-c", make]).arg(dir).status().unwrap().success());
+    std::fs::read(dir.join("z.zip")).unwrap()
+}
+
+#[test]
+fn takes_single_files_out_of_a_zip() {
+    use demuse::web::zip;
+    let b = Bench::new("zip", |_| {});
+    let whole = a_zip(&b.dir.join("make"));
+    let mut behind = data(5000, 9);
+    behind.extend(&whole);
+    let mut broken = whole.clone();
+    broken[1_000_000] ^= 1;
+    let s = Server::start(&[("all.zip", whole.clone()), ("setup.zip", behind), ("broken.zip", broken), ("cut.zip", whole[..whole.len() - 9000].to_vec()), ("other.zip", data(90_000, 3))]);
+    let no = AtomicBool::new(false);
+    let p = demuse::net::Patience { cancel: &no, connect: Duration::from_secs(5), stall: Duration::from_secs(5) };
+    let see = |e: &Entry| zip::list(e.source.as_ref().unwrap(), p);
+
+    let e = b.look(&s.link("all.zip"));
+    let l = see(&e).unwrap();
+    let names: Vec<&str> = l.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(names, ["big/noise.bin", "docs/größe/lies mich.txt", "docs/sly.txt", "stored.dat", "nothing", "large.txt"]);
+    assert_eq!((l.closed, l.files[1].size, l.files[5].size), (0, 1_200_000, 3_000_000));
+    assert!(s.served.load(SeqCst) < 200_000);
+
+    let take = |e: &Entry, l: &zip::Contents, want: &[&str]| -> Vec<Entry> {
+        l.files.iter().filter(|f| want.contains(&f.path.as_str())).map(|f| {
+            let mut path: Vec<String> = f.path.split('/').map(String::from).collect();
+            Entry { name: path.pop().unwrap(), path, inner: Some(f.clone()), ..e.clone() }
+        }).collect()
+    };
+    let some = take(&e, &l, &names[1..]);
+    assert_eq!(b.files.add(&some, &b.out(), Some("all")), 5);
+    assert_eq!(b.files.add(&[e.clone()], &b.out(), None), 1, "the whole one is something else");
+    b.files.pause(&[b.files.view().rows.last().unwrap().j.id]);
+    b.wait("files", |v| v.rows.iter().filter(|r| r.j.status == Status::Done).count() == 5);
+    let text = "hello ".repeat(200_000).into_bytes();
+    assert!(b.read("all/docs/größe/lies mich.txt") == text && b.read("all/large.txt") == vec![b'x'; 3_000_000]);
+    assert!(b.read("all/stored.dat") == (0..3_072_000).map(|i| i as u8).collect::<Vec<_>>() && b.read("all/nothing").is_empty());
+    assert_eq!(b.read("all/docs/sly.txt"), b"out");
+    assert!(!std::fs::read_dir(b.out().join("all")).unwrap().flatten().any(|f| f.file_name().to_string_lossy().contains(".demuse")));
+    b.files.remove(&b.files.view().rows.iter().map(|r| r.j.id).collect::<Vec<_>>());
+
+    // Goes on where it was, with something in front of it, over several
+    // connections, and with another link.
+    let e = b.look(&s.link("setup.zip?key=7&rate=600000"));
+    let l = see(&e).unwrap();
+    let id = { b.files.add(&take(&e, &l, &["big/noise.bin"]), &b.out(), None); b.files.view().rows.last().unwrap().j.id };
+    b.past(id, 2_000_000);
+    s.expired.lock().unwrap().insert("7".into());
+    let had = b.failed(id).j.done;
+    assert!(b.files.relink(id, &s.link("other.zip"), &no).is_err());
+    let before = s.served.load(SeqCst);
+    b.files.relink(id, &s.link("all.zip"), &no).unwrap();
+    b.done();
+    assert!(b.read("noise.bin").len() == 6_000_000 && s.served.load(SeqCst) - before < 6_000_000 - had + 1_200_000);
+
+    // What's damaged is said to be.
+    let e = b.look(&s.link("broken.zip"));
+    let l = see(&e).unwrap();
+    b.files.add(&take(&e, &l, &["big/noise.bin"]), &b.out(), None);
+    let id = b.files.view().rows.last().unwrap().j.id;
+    assert!(b.failed(id).j.error.unwrap().contains("damaged"));
+    for (n, why) in [("cut.zip", "whole ZIP"), ("other.zip", "whole ZIP"), ("all.zip?noranges", "whole ZIP")] {
+        assert!(see(&b.look(&s.link(n))).unwrap_err().to_string().contains(why), "{n}");
+    }
+}

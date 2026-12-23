@@ -453,12 +453,12 @@ pub fn look(p: &Palette, all: &Cards, name: &str, rows: &[&Card]) -> Look {
             let up: f64 = rows.iter().filter_map(|r| r.torrent.as_ref()).map(|t| t.up).sum();
             let shares = rows.iter().any(|r| r.shares()) && !all.paused;
             let gone = count(&|r| r.gone);
-            l.stat = if gone == n { Stat::Word(if one { "File missing" } else { "Files missing" }.into(), p.sub) } else if shares { Stat::Word("Sharing".into(), p.ok) } else { Stat::Word(if rows.iter().all(|r| r.extracted) { "Extracted" } else { "Done" }.into(), p.sub) };
+            l.stat = if gone == n { Stat::Word(if one { "File missing" } else { "Files missing" }.into(), p.warn) } else if shares { Stat::Word("Sharing".into(), p.ok) } else { Stat::Word(if rows.iter().all(|r| r.extracted) { "Extracted" } else { "Done" }.into(), p.sub) };
             if shares && up > 512.0 {
                 l.speed = (format!("{} up", fmt::speed(up)), p.sub);
             }
             l.note = match rows.iter().find_map(|r| r.note.clone()) {
-                _ if gone > 0 && !one && gone < n => Some((format!("{} of {} {} missing", thousands(gone), thousands(n), things(r.side)), p.sub)),
+                _ if gone > 0 && !one && gone < n => Some((format!("{} of {} {} missing", thousands(gone), thousands(n), things(r.side)), p.warn)),
                 Some(s) => Some((s, p.warn)),
                 None => far.map(|f| (f, p.sub)),
             };
@@ -584,6 +584,8 @@ pub enum Do {
     Remove,
     Extract,
     StopExtracting,
+    /// Into another format.
+    Convert,
     /// For torrents only.
     Play,
     Share(bool),
@@ -697,6 +699,10 @@ impl App {
                 [r] if r.unpack == Some(State::Password) => self.prompt = Some(torrents::Prompt::password(r.list(), r.id, &r.name)),
                 _ => rows.iter().filter(|r| r.can_extract()).for_each(|r| self.unpacker.add(r.list(), r.id, None)),
             },
+            Do::Convert => {
+                let files: Vec<PathBuf> = rows.iter().filter_map(|r| self.where_it_is(r)).collect();
+                self.convert(&files);
+            }
             Do::StopExtracting => rows.iter().for_each(|r| self.unpacker.cancel(r.list(), r.id)),
             Do::Play => if let Err(e) = self.torrents.play(first.id, None) {
                 self.eng.notify(e);
@@ -790,6 +796,7 @@ pub(super) fn doable(all: &[Cards; 4], rows: &[&Card]) -> Vec<(&'static str, Do,
     [
         (some(&|r| r.extracting().is_some()), "Stop extracting", Do::StopExtracting, Mark::None),
         (some(&|r| r.can_extract()), "Extract", Do::Extract, Mark::None),
+        (all_done && !gone && whole && every(&|r| r.side == Side::Videos && r.video.as_ref().is_some_and(|v| v.quality != video::ytdlp::Quality::Subs) || super::convert::converts(&r.name)), "Convert…", Do::Convert, Mark::None),
         (one && torrent && whole && !gone && all_t(&|t| t.film), if all_done { "Play" } else { "Play while it downloads" }, Do::Play, Mark::None),
         (one && all_done && !gone, if video { "Play" } else { "Open" }, Do::Open, Mark::None),
         (true, "Open folder", Do::Folder, Mark::None),

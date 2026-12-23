@@ -4,6 +4,8 @@
 use super::cards::kind_of;
 use super::relink::Ask;
 use super::*;
+use crate::torrent::meta::{self, wants, Info};
+use crate::web::zip;
 use crate::web::{self, get::Source, Entry, Files, Found, Kin, Trouble};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Where the fields start, right of their names.
 const LABEL: f32 = 72.0;
 const ROW: f32 = 25.0;
+/// What can be had of a ZIP.
+const HOW: [&str; 2] = ["Whole ZIP", "Choose files"];
 /// Of a folder with more files than this, not every size is looked up.
 const LOOKED_UP: usize = 300;
 
@@ -23,7 +27,18 @@ struct Pick {
     kin: Option<Kin>,
 }
 
+/// What a ZIP holds, while single files are chosen from it.
+struct Inside {
+    /// Whether that's wanted, or all of it after all.
+    on: bool,
+    all: Option<Result<(Info, zip::Contents), String>>,
+    prio: String,
+    tree: torrents::Tree,
+}
+
 enum News {
+    /// About a ZIP.
+    Inside(Result<zip::Contents, Trouble>),
     Found(usize, Box<Result<Found, Trouble>>, Option<Kin>),
     /// About one file of a folder.
     Detail(usize, Box<Option<Source>>, Option<Kin>),
@@ -46,6 +61,7 @@ pub struct DPicker {
     /// The shared folder's name, if it's one.
     folder: Option<String>,
     search: String,
+    inside: Option<Inside>,
     /// How high its dialog has to be.
     tall: f32,
     dest: String,
@@ -97,6 +113,7 @@ impl DPicker {
             pages: vec![],
             folder: None,
             search: String::new(),
+            inside: None,
             tall: 200.0,
             dest: eng.with_settings(|s| s.file_dest.display().to_string()),
             ready: false,
@@ -117,6 +134,7 @@ impl DPicker {
         match self.picks.len() {
             0 if self.left == 0 => vec2(480.0, 210.0),
             0 => vec2(460.0, 138.0),
+            1 if self.inside.as_ref().is_some_and(|x| x.on) => vec2(600.0, 460.0),
             1 if self.single() => vec2(540.0, self.tall),
             n => vec2(640.0, (n as f32 * ROW + 230.0).min(560.0)),
         }
@@ -126,6 +144,9 @@ impl DPicker {
     fn poll(&mut self, files: &Arc<Files>, window: &Arc<Mutex<Option<egui::Context>>>) -> bool {
         while let Ok(n) = self.rx.try_recv() {
             match n {
+                News::Inside(r) => if let Some(x) = &mut self.inside {
+                    x.all = Some(r.map(|c| (listed(&c), c)).map_err(|t| t.to_string()));
+                },
                 News::Found(i, r, kin) => {
                     self.left -= 1;
                     match *r {
@@ -190,6 +211,31 @@ impl DPicker {
         true
     }
 
+    /// Whether files can be taken out of it one by one.
+    fn opens(&self) -> bool {
+        self.single() && self.picks[0].e.source.as_ref().is_some_and(|s| s.ranges && s.size.is_some_and(|n| n > 22) && (zip::is_zip(&s.name) || zip::is_zip(&self.picks[0].e.name)))
+    }
+
+    /// Begins to look into it.
+    fn look_inside(&mut self, window: &Arc<Mutex<Option<egui::Context>>>) {
+        let Some(s) = self.picks[0].e.source.clone() else { return };
+        self.inside = Some(Inside { on: true, all: None, prio: String::new(), tree: torrents::Tree::plain() });
+        let (t, c) = (self.tx.clone(), self.cancel.clone());
+        each(1, window.clone(), move |_| {
+            let p = crate::net::Patience { cancel: &c, connect: Duration::from_secs(12), stall: Duration::from_secs(20) };
+            t.send(News::Inside(zip::list(&s, p))).is_ok()
+        });
+    }
+
+    /// The chosen files out of a ZIP, as downloads of their own.
+    fn taken(&self) -> Vec<Entry> {
+        let Some(Inside { on: true, all: Some(Ok((i, c))), prio, .. }) = &self.inside else { return vec![] };
+        c.files.iter().enumerate().filter(|(i, _)| wants(prio, *i)).map(|(_, m)| {
+            let mut path: Vec<String> = m.path.split('/').skip(i.folder as usize).map(String::from).collect();
+            Entry { name: path.pop().unwrap_or_default(), path, inner: Some(m.clone()), ..self.picks[0].e.clone() }
+        }).collect()
+    }
+
     /// Unticks files that are in the chosen folder already.
     fn recheck(&mut self) {
         let (dest, one) = (PathBuf::from(self.dest.trim()), self.single());
@@ -215,6 +261,13 @@ impl DPicker {
         }
         dirs.into_iter().flat_map(|(path, all)| (!path.is_empty()).then(|| Err(path.join(" / "))).into_iter().chain(all.into_iter().map(Ok))).collect()
     }
+}
+
+/// The files of a ZIP the way the tree of files wants them.
+fn listed(c: &zip::Contents) -> Info {
+    // One folder around everything says nothing new.
+    let top = c.files.first().and_then(|f| f.path.split_once('/')).map(|x| format!("{}/", x.0)).filter(|t| c.files.iter().all(|f| f.path.starts_with(t)));
+    Info { folder: top.is_some(), files: c.files.iter().map(|m| meta::File { path: m.path.clone(), size: m.size, first: 0, pad: false }).collect(), ..Default::default() }
 }
 
 impl App {
@@ -330,6 +383,9 @@ impl App {
     fn choose_files(&mut self, ui: &mut Ui, p: &Palette, pk: &mut DPicker, idle: bool) -> bool {
         let top = ui.cursor().top();
         let one = pk.single();
+        if pk.inside.as_ref().is_some_and(|x| x.on) {
+            return self.choose_inside(ui, p, pk, idle);
+        }
         if one {
             header(ui, p, "Download file", "");
             self.one_file(ui, p, pk);
@@ -365,7 +421,95 @@ impl App {
         false
     }
 
+    /// Returns true once it's done with.
+    fn choose_inside(&mut self, ui: &mut Ui, p: &Palette, pk: &mut DPicker, idle: bool) -> bool {
+        let Some(mut x) = pk.inside.take() else { return false };
+        let k = &pk.picks[0];
+        let whole = k.e.source.as_ref().and_then(|s| s.size).unwrap_or(0);
+        let count = match &x.all {
+            Some(Ok((i, _))) if !i.files.is_empty() => format!(" · {} {}", list::thousands(i.files.len()), if i.files.len() == 1 { "file" } else { "files" }),
+            _ => String::new(),
+        };
+        header(ui, p, &k.e.name, &format!("{} · {}{count}", web::site(&k.e.link), fmt::size(whole)));
+        let ready = matches!(&x.all, Some(Ok((i, _))) if !i.files.is_empty());
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
+            if let (Some(Ok((info, _))), true) = (&x.all, ready) {
+                let find = x.tree.search.trim().to_lowercase();
+                let shown: Vec<usize> = (0..info.files.len()).filter(|i| find.is_empty() || info.files[*i].path.to_lowercase().contains(&find)).collect();
+                let on = !shown.is_empty() && shown.iter().all(|i| wants(&x.prio, *i));
+                ui.add_space(4.0);
+                let label = |ui: &mut Ui| ui.add(egui::Label::new(RichText::new(if find.is_empty() { "All files" } else { "All that match" }).color(p.sub)).selectable(false).sense(Sense::click()));
+                if w::check(ui, on).clicked() | label(ui).clicked() {
+                    x.prio = torrents::with_prio(info, &x.prio, &shown, if on { 0 } else { 4 });
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if w::segmented(ui, "zip-how", &HOW, 1, 0.0) == Some(0) {
+                    x.on = false;
+                }
+                if ready {
+                    w::field(ui, "zip-search", &mut x.tree.search, "Filter by name", 170.0);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        w::hairline(ui);
+        let area = ui.available_rect_before_wrap();
+        let area = area.with_max_y(area.bottom() - 84.0);
+        let mut closed = 0;
+        let say = |ui: &Ui, text: &str| {
+            ui.painter().text(area.center(), Align2::CENTER_CENTER, text, theme::sans(12.5), p.sub);
+        };
+        match &x.all {
+            None => {
+                say(ui, "Looking inside");
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+            Some(Err(e)) => say(ui, &format!("Can't look inside: {}", e.trim_end_matches('.'))),
+            Some(Ok((i, c))) if i.files.is_empty() => say(ui, if c.closed > 0 { "Its files need a password, so only the whole ZIP can be downloaded" } else { "It's empty" }),
+            Some(Ok((i, c))) => {
+                closed = c.closed;
+                if x.prio.is_empty() {
+                    x.prio = "0".repeat(i.files.len());
+                }
+                if let Some(torrents::Did::Prio(f, to)) = x.tree.show(ui, p, u64::MAX, i, &x.prio, None, false, area) {
+                    x.prio = torrents::with_prio(i, &x.prio, &f, to);
+                }
+            }
+        }
+        ui.allocate_rect(area, Sense::hover());
+        w::hairline(ui);
+        ui.add_space(8.0);
+        self.save_row(ui, "dpick-dest", &mut pk.dest, Folder::FilePicker, 0.0);
+        ui.add_space(12.0);
+        pk.inside = Some(x);
+        let all = pk.taken();
+        let mut info = match all.len() {
+            0 if ready => "Nothing selected".into(),
+            0 => String::new(),
+            n => format!("{} {}, {} to download", list::thousands(n), if n == 1 { "file" } else { "files" }, fmt::size(all.iter().filter_map(|e| e.inner.as_ref()).map(|m| m.packed).sum())),
+        };
+        if closed > 0 && all.is_empty() {
+            info = format!("{closed} more can't be taken out alone");
+        }
+        let can = !all.is_empty() && std::path::Path::new(pk.dest.trim()).is_absolute();
+        let Some(go) = foot(ui, p, (&info, p.sub), true, can, idle, |_| {}) else { return false };
+        if go == Go::Now {
+            self.wake(Side::Files);
+        }
+        let dest = std::path::Path::new(pk.dest.trim());
+        self.used(dest);
+        // Several belong together, in a folder like the ZIP's.
+        let folder = pk.picks[0].e.name.trim().rsplit_once('.').map_or("ZIP", |n| n.0).to_string();
+        self.files.put(&all, dest, (all.len() > 1).then_some(folder.as_str()), go == Go::Later);
+        self.show_new();
+        true
+    }
+
     fn one_file(&mut self, ui: &mut Ui, p: &Palette, pk: &mut DPicker) {
+        let opens = pk.opens();
+        let mut look = false;
         let k = &mut pk.picks[0];
         let resumes = k.e.source.as_ref().is_none_or(|s| s.ranges || s.size.is_some_and(|n| n < 8 << 20));
         let line = |ui: &mut Ui, name: &str| {
@@ -380,6 +524,12 @@ impl App {
         let rect = line(ui, "From");
         let about = format!("{}, {}", web::site(&k.e.link), kind_of(&k.e.name));
         list::write(ui, rect.left_center(), rect.right(), &about, theme::sans(12.5), p.ink);
+        if opens {
+            ui.add_space(5.0);
+            let rect = line(ui, "Take");
+            let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("dpick-take").max_rect(rect).layout(Layout::left_to_right(Align::Center)));
+            look = w::segmented(&mut slot, "zip-how", &HOW, 0, 0.0) == Some(1);
+        }
         let notes = [
             (k.have, "Already in the folder. This one gets another name.", p.warn),
             (!resumes, "This site can only send the file from its start. After a break, Demuse fetches that part again, but nothing you have is lost.", p.sub),
@@ -392,6 +542,12 @@ impl App {
             ui.add_space(4.0);
         }
         ui.add_space(5.0);
+        if look {
+            match &mut pk.inside {
+                Some(x) if !matches!(x.all, Some(Err(_))) => x.on = true,
+                _ => pk.look_inside(&self.window),
+            }
+        }
     }
 
     fn many_files(&mut self, ui: &mut Ui, p: &Palette, pk: &mut DPicker) {

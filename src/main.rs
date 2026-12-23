@@ -44,6 +44,7 @@ fn window(link: &str, hidden: bool) -> Result<(), String> {
     let files = demuse::web::Files::start(Store::open(Store::default_dir().join("files")).map_err(|e| e.to_string())?, eng.clone()).map_err(|e| format!("can't get ready for downloads: {e}"))?;
     let torrents = demuse::torrent::Torrents::start(Store::open(Store::default_dir().join("torrents")).map_err(|e| e.to_string())?, eng.clone()).map_err(|e| format!("can't get ready for torrents: {e}"))?;
     let unpacker = demuse::unpack::Unpacker::start(Store::open(Store::default_dir()).map_err(|e| e.to_string())?, eng.clone(), files.clone(), torrents.clone());
+    let converter = demuse::convert::Converter::start(vids.tools().clone(), eng.clone());
     let link = Some(link.to_string()).filter(|l| !l.is_empty());
-    demuse::app::tray::run(demuse::app::Parts { eng, vids, files, torrents, unpacker }, link, inbox, hidden)
+    demuse::app::tray::run(demuse::app::Parts { eng, vids, files, torrents, unpacker, converter }, link, inbox, hidden)
 }

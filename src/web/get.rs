@@ -24,6 +24,10 @@ pub struct Source {
     pub at: Address,
     pub name: String,
     pub size: Option<u64>,
+    /// Where it begins, and how much there is around it, if it's only a piece
+    /// of what's at the link.
+    pub from: u64,
+    pub whole: Option<u64>,
     /// Any part of it can be asked for.
     pub ranges: bool,
     /// Changes whenever the file does.
@@ -35,6 +39,13 @@ pub struct Source {
     /// It's HTML, but meant as a file.
     pub html: bool,
     pub session: Arc<Session>,
+}
+
+impl Source {
+    /// Asks for a part of it.
+    pub fn ask(&self, conn: &mut Option<crate::net::Conn>, from: u64, to: u64, p: Patience) -> Result<crate::net::Head, NetError> {
+        self.session.part(conn, &self.at, self.from + from, self.from + to, p)
+    }
 }
 
 /// Finds out what's at a link.
@@ -79,6 +90,8 @@ pub fn resolve(s: &Arc<Session>, link: &str, p: Patience) -> Result<Source, Trou
             None if h.status == 206 => None,
             None => h.length,
         },
+        from: 0,
+        whole: None,
         ranges: part.is_some_and(|p| p.2.is_some()),
         mark: h.get("etag").filter(|e| !e.starts_with("W/")).or(h.get("last-modified")).map(String::from),
         sum: sum(|k| h.get(k), h.status == 206),
@@ -229,7 +242,7 @@ pub fn compare(part: &Part, src: &Source, p: Patience) -> Result<Same, Trouble> 
         let (mut mine, mut theirs) = (vec![0; len], vec![0; len]);
         part.file.read_exact_at(&mut mine, from).map_err(|e| Trouble::Final(format!("Can't read the unfinished file: {e}")))?;
         let head = if src.ranges {
-            let h = src.session.part(&mut conn, &src.at, from, from + len as u64 - 1, p).map_err(http::unreachable)?;
+            let h = src.ask(&mut conn, from, from + len as u64 - 1, p).map_err(http::unreachable)?;
             if h.status != 206 {
                 return Ok(Same::Unclear);
             }
@@ -280,6 +293,7 @@ impl Go<'_> {
         }
         if self.src.ranges && self.part.size > 0 {
             match self.watched(|stop| self.side_by_side(stop)) {
+                Err(Trouble::Final(w)) if w == WHOLE && self.src.whole.is_some() => return Err(Trouble::Final("The site only hands out the whole ZIP now".into())),
                 Err(Trouble::Final(w)) if w == WHOLE => {}
                 end => return end,
             }
@@ -314,7 +328,7 @@ impl Go<'_> {
             r
         });
         match r {
-            Err(Trouble::Cancelled) if gone.load(Ordering::Relaxed) && !self.cancel.load(Ordering::Relaxed) => Err(Trouble::Passing("No internet connection".into(), None)),
+            Err(Trouble::Cancelled) if gone.load(Ordering::Relaxed) && !self.cancel.load(Ordering::Relaxed) => Err(Trouble::Passing(crate::net::offline().into(), None)),
             r => r,
         }
     }
@@ -410,16 +424,18 @@ impl Go<'_> {
     fn fetch(&self, c: &crate::engine::blocks::Claim, conn: &mut Option<crate::net::Conn>, stop: &AtomicBool, works: &AtomicBool, others: &AtomicUsize, got: &mut u64) -> Result<(), Trouble> {
         let p = Patience { cancel: stop, connect: Duration::from_secs(10), stall: Duration::from_secs(25) };
         let size = self.part.size;
+        // What the server calls its size.
+        let all = self.src.whole.unwrap_or(size);
         let (from, to) = (c.start as u64 * BLOCK, (c.end as u64 * BLOCK).min(size));
-        let head = self.src.session.part(conn, &self.src.at, from, to - 1, p).map_err(|e| { *conn = None; http::unreachable(e) })?;
+        let head = self.src.ask(conn, from, to - 1, p).map_err(|e| { *conn = None; http::unreachable(e) })?;
         let end = (|| {
             if self.is_page(&head) {
                 return Err(why(&self.src.at, conn.as_mut().expect("open"), &head, p));
             }
             match head.status {
                 206 => match http::content_range(&head) {
-                    Some((a, _, all)) if a == from && all.is_none_or(|n| n == size) => {}
-                    Some((_, _, Some(n))) if n != size => return Err(changed(n, size)),
+                    Some((a, _, n)) if a == self.src.from + from && n.is_none_or(|n| n == all) => {}
+                    Some((_, _, Some(n))) if n != all => return Err(changed(n, all)),
                     _ => return Err(Trouble::Final(WHOLE.into())),
                 },
                 200 => return Err(Trouble::Final(WHOLE.into())),

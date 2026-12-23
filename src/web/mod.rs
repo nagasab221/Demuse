@@ -5,6 +5,7 @@
 pub mod drive;
 pub mod get;
 pub mod http;
+pub mod zip;
 
 use crate::engine::blocks::{Blocks, BLOCK};
 use crate::engine::store::{safe_name, Status, Store};
@@ -93,6 +94,9 @@ pub struct Job {
     /// It was an archive; `target` is the folder that came out of it.
     #[serde(default)]
     pub extracted: bool,
+    /// It's only this file out of the ZIP at the link.
+    #[serde(default)]
+    pub inner: Option<zip::Member>,
     /// When it was added and when it finished, in Unix time; 0 if unknown.
     #[serde(default)]
     pub added: u64,
@@ -122,12 +126,17 @@ pub struct Entry {
     /// The folders it's in, for one out of a shared folder.
     pub path: Vec<String>,
     pub login: bool,
+    /// Only this file out of the ZIP that the link leads to.
+    pub inner: Option<zip::Member>,
     /// Once its server was asked.
     pub source: Option<Source>,
 }
 
 impl Entry {
     pub fn size(&self) -> Option<u64> {
+        if let Some(m) = &self.inner {
+            return Some(m.size);
+        }
         self.source.as_ref()?.size
     }
 }
@@ -314,7 +323,7 @@ impl Files {
         let (r, login) = self.resolve(link, false, cancel);
         let s = r.map_err(offline)?;
         let page = s.page;
-        let e = Entry { link: drive::place(link).map_or_else(|| link.into(), |p| p.link()), name: s.name.clone(), path: vec![], login, source: Some(s) };
+        let e = Entry { link: drive::place(link).map_or_else(|| link.into(), |p| p.link()), name: s.name.clone(), path: vec![], login, inner: None, source: Some(s) };
         Ok(if page { Found::Page(e) } else { Found::File(e) })
     }
 
@@ -342,13 +351,16 @@ impl Files {
     /// The unfinished download that this would continue, if there's one: the
     /// same link, or a file of the same size with the same contents.
     pub fn kin(&self, e: &Entry, cancel: &AtomicBool) -> Option<Kin> {
+        if e.inner.is_some() {
+            return None;
+        }
         let src = e.source.as_ref();
         let size = e.size().unwrap_or(0);
         let base = safe_name(&e.name).to_lowercase();
         let found = |s: &Slot, same: bool| Kin { id: s.j.id, name: s.j.name.clone(), done: s.done(), size: s.j.size.max(size), same, going: matches!(s.j.status, Status::Active | Status::Queued | Status::Checking) && !self.eng.with_settings(|x| x.downloads_paused) };
         let (same, mut maybe): (Option<Kin>, Vec<(bool, Kin)>) = {
             let g = self.lock();
-            let left = || g.jobs.iter().filter(|s| s.j.status != Status::Done);
+            let left = || g.jobs.iter().filter(|s| s.j.status != Status::Done && s.j.inner.is_none());
             let alike = |s: &Slot| {
                 let named = s.j.name.to_lowercase() == base;
                 let fits = if s.j.size > 0 && size > 0 { s.j.size == size } else { named };
@@ -396,7 +408,11 @@ impl Files {
         (s.j.url, s.j.login) = (e.link.clone(), e.login || s.j.login && s.j.url == e.link);
         if let Some(src) = &e.source {
             s.j.mark = src.mark.clone();
-            s.j.size = src.size.unwrap_or(s.j.size);
+            if e.inner.is_some() {
+                s.j.inner = e.inner.clone();
+            } else {
+                s.j.size = src.size.unwrap_or(s.j.size);
+            }
             g.fresh.insert(id, (Instant::now(), src.clone()));
         }
         if s.run.is_none() {
@@ -410,13 +426,21 @@ impl Files {
     /// file. Takes a while.
     pub fn relink(&self, id: u64, text: &str, cancel: &AtomicBool) -> Result<(), String> {
         let link = crate::video::link::find_all(text).pop().ok_or("That isn't a link")?;
-        let e = match self.look(&link, cancel) {
+        let mut e = match self.look(&link, cancel) {
             Ok(Found::File(e)) => e,
             Ok(Found::Page(_)) => return Err("That's a web page, not the file itself".into()),
             Ok(Found::Folder(..)) => return Err("That's a folder, not a file".into()),
             Err(t) => return Err(t.to_string()),
         };
         let j = self.lock().jobs.iter().find(|s| s.j.id == id).map(|s| s.j.clone()).ok_or("It isn't on the list any more")?;
+        if let (Some(m), Some(s)) = (&j.inner, &e.source) {
+            // It may be packed again, but has to be the same inside.
+            let all = zip::list(s, patience(cancel)).map_err(|t| t.to_string())?;
+            let same = all.files.into_iter().find(|x| x.crc == m.crc && x.size == m.size && (x.packed == m.packed || j.done == 0) && x.path.rsplit('/').next() == m.path.rsplit('/').next());
+            e.inner = Some(same.ok_or("This file isn't in the ZIP at that link")?);
+            self.adopt(id, &e);
+            return Ok(());
+        }
         if let (Some(a), true) = (e.size(), j.size > 0) {
             if a != j.size {
                 return Err(format!("That's a different file: {} instead of {}", crate::fmt::size(a), crate::fmt::size(j.size)));
@@ -451,7 +475,7 @@ impl Files {
         });
         let mut added = 0;
         for e in items {
-            if g.jobs.iter().any(|s| open(s.j.status) && s.j.url == e.link) {
+            if g.jobs.iter().any(|s| open(s.j.status) && s.j.url == e.link && s.j.inner == e.inner) {
                 continue;
             }
             let mut dir = dest.to_path_buf();
@@ -475,8 +499,8 @@ impl Files {
                 g.fresh.insert(id, (Instant::now(), s.clone()));
             }
             g.jobs.push(Slot::new(Job {
-                id, url: e.link.clone(), name, dest: dir, part, target: None, size: e.size().unwrap_or(0), done: 0, mark: e.source.as_ref().and_then(|s| s.mark.clone()),
-                login: e.login, status: if later { Status::Paused } else { Status::Queued }, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false, added: crate::now(), finished: 0,
+                id, url: e.link.clone(), name, dest: dir, part, target: None, size: e.inner.as_ref().map_or(e.size().unwrap_or(0), |m| m.packed), done: 0, mark: e.source.as_ref().and_then(|s| s.mark.clone()),
+                login: e.login, status: if later { Status::Paused } else { Status::Queued }, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false, inner: e.inner.clone(), added: crate::now(), finished: 0,
             }));
             added += 1;
         }
@@ -592,6 +616,9 @@ impl Files {
 
     fn clear(&self, j: &Job) {
         let _ = fs::remove_file(&j.part);
+        if j.inner.is_some() {
+            let _ = fs::remove_file(out(&j.part));
+        }
         self.store.drop_progress(j.id);
     }
 
@@ -790,8 +817,14 @@ impl Files {
         }
         let mut placed = None;
         if let Ok(note) = &end {
-            match place(&j.part, &j.dest.join(&j.name)) {
-                Ok(t) => placed = Some((t, note.clone())),
+            let from = if j.inner.is_some() { out(&j.part) } else { j.part.clone() };
+            match place(&from, &j.dest.join(&j.name)) {
+                Ok(t) => {
+                    if from != j.part {
+                        let _ = fs::remove_file(&j.part);
+                    }
+                    placed = Some((t, note.clone()));
+                }
                 Err(e) => end = Err(Trouble::Final(disk_error(&e, &j.dest))),
             }
         }
@@ -864,6 +897,11 @@ impl Files {
         if src.page && !j.name.to_lowercase().ends_with(".html") {
             return Err(Trouble::Stale("There's only a web page at this link now".into()));
         }
+        let src = match &j.inner {
+            Some(m) if !src.ranges => return Err(Trouble::Final(format!("The site only hands out the whole ZIP now, not {} alone", m.path))),
+            Some(m) => zip::only(&src, m, patience(cancel))?,
+            None => src,
+        };
         let disk = |e: io::Error| Trouble::Final(disk_error(&e, &j.dest));
         fs::create_dir_all(&j.dest).map_err(disk)?;
         let there = fs::metadata(&j.part).map_or(0, |m| m.len());
@@ -892,7 +930,7 @@ impl Files {
         if part.done() > 0 && (j.mark.is_none() || j.mark != src.mark) && get::compare(&part, &src, patience(cancel))? == Same::No {
             return Err(Trouble::Changed("The file at this link is a different one now".into()));
         }
-        let need = size.saturating_sub(part.done());
+        let need = size.saturating_sub(part.done()) + j.inner.as_ref().map_or(0, |m| m.size);
         if let Some(free) = free_space(&j.dest).filter(|f| *f < need) {
             return Err(Trouble::Final(format!("Not enough space: needs {}, {} free", crate::fmt::size(need), crate::fmt::size(free))));
         }
@@ -903,9 +941,18 @@ impl Files {
         self.update(run, |x| (x.size, x.mark, x.login) = (size, src.mark.clone(), j.login));
         self.keep(j.id, run, &part);
         let conns = self.eng.with_settings(|s| s.conns_per_download);
-        Go { part: &part, src: &src, conns, limiter: self.eng.limiter(), cancel, received: &run.received, again: &run.again, save: &|| self.keep(j.id, run, &part) }.run()?;
+        if j.inner.is_none() || size > 0 {
+            Go { part: &part, src: &src, conns, limiter: self.eng.limiter(), cancel, received: &run.received, again: &run.again, save: &|| self.keep(j.id, run, &part) }.run()?;
+        }
         self.update(run, |x| x.status = Status::Checking);
         part.file.sync_all().map_err(disk)?;
+        if let Some(m) = &j.inner {
+            return match zip::unpack(&j.part, &out(&j.part), m, cancel).map_err(disk)? {
+                Some(true) => Ok(None),
+                Some(false) => Err(Trouble::Changed("It didn't come out whole: the ZIP is damaged, or has changed".into())),
+                None => Err(Trouble::Cancelled),
+            };
+        }
         let mut note = None;
         if let Some(sum) = &src.sum {
             match get::matches(&part.file, sum, cancel).map_err(disk)? {
@@ -916,6 +963,13 @@ impl Files {
         }
         Ok(note)
     }
+}
+
+/// Where a file out of a ZIP is unpacked to.
+fn out(part: &Path) -> PathBuf {
+    let mut p = part.as_os_str().to_owned();
+    p.push("-out");
+    p.into()
 }
 
 /// Stops what a download has running. It stays busy until that ends.

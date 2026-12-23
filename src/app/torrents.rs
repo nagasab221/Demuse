@@ -110,6 +110,8 @@ pub struct Tree {
     turned: HashSet<String>,
     menu: Option<egui::Pos2>,
     menu_for: Vec<usize>,
+    /// Files are only taken or left, without priorities.
+    plain: bool,
 }
 
 /// What was done in a tree.
@@ -163,11 +165,15 @@ pub fn with_prio(info: &Info, prio: &str, files: &[usize], to: u8) -> String {
 }
 
 impl Tree {
+    pub fn plain() -> Tree {
+        Tree { plain: true, ..Tree::default() }
+    }
+
     /// Draws the files into `area`. `done` tells how much of each is there.
     #[allow(clippy::too_many_arguments)]
     pub fn show(&mut self, ui: &mut Ui, p: &Palette, id: u64, info: &Info, prio: &str, done: Option<&[u64]>, fixed: bool, area: Rect) -> Option<Did> {
         if self.of != id {
-            *self = Tree { of: id, ..Tree::default() };
+            *self = Tree { of: id, plain: self.plain, ..Tree::default() };
         }
         let find = self.search.trim().to_lowercase();
         let mut nodes = vec![];
@@ -227,6 +233,7 @@ impl Tree {
                 }
                 let level = files.first().map(|i| prio_of(prio, *i)).filter(|a| files.iter().all(|i| prio_of(prio, *i) == *a));
                 let word = match level {
+                    _ if self.plain => "",
                     Some(4) => "",
                     Some(l) => PRIOS.iter().find(|x| x.0 == l).map_or("", |x| x.1),
                     None => "Mixed",
@@ -241,7 +248,7 @@ impl Tree {
                 }
                 let font = if matches!(n, Node::Dir { .. }) { theme::medium(12.5) } else { theme::sans(12.5) };
                 let shown = if find.is_empty() { name } else { &key };
-                let (cut, _) = write(ui, pos2(x, mid), end - 14.0, shown, font, if wanted > 0 { p.ink } else { p.faint });
+                let (cut, _) = write(ui, pos2(x, mid), end - 14.0, shown, font, if wanted > 0 || self.plain { p.ink } else { p.faint });
                 match n {
                     Node::Dir { path, .. } if r.clicked() => if !self.turned.remove(path) {
                         self.turned.insert(path.clone());
@@ -250,7 +257,7 @@ impl Tree {
                     Node::File { i, .. } if r.clicked() && done.is_none() && !fixed => did = Some(Did::Prio(vec![*i], if wanted > 0 { 0 } else { 4 })),
                     _ => {}
                 }
-                if r.secondary_clicked() {
+                if r.secondary_clicked() && !self.plain {
                     (self.menu, self.menu_for, new) = (r.interact_pointer_pos(), files, true);
                 }
                 if cut {

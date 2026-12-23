@@ -140,7 +140,7 @@ pub fn demo_files() -> crate::web::View {
         speed: s.5, again: (i == 6).then_some(4), passing: (i == 2).then_some(37),
         j: Job {
             id: i as u64 + 1, url: s.1.into(), name: s.0.into(), dest: "/tmp".into(), part: "/tmp/x".into(), target: Some("/tmp/x".into()), size: s.4 * MB, done: s.3 * MB, mark: None, login: false,
-            status: s.2, error: s.6.map(String::from), stale: i == 5, note: None, high: i == 1, set: s.7, extracted: i == 13, added: crate::now() - i as u64 * 1900, finished: 0,
+            status: s.2, error: s.6.map(String::from), stale: i == 5, note: None, high: i == 1, set: s.7, extracted: i == 13, inner: None, added: crate::now() - i as u64 * 1900, finished: 0,
         },
     }).collect();
     View { rows, speed: 1_276_000.0, history: (0..120).map(|i| 1.1e6 + ((i as f32) * 0.17).sin() * 2.1e5).collect() }

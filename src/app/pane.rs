@@ -248,7 +248,7 @@ impl App {
             a.trouble = match (&r.error, &r.note) {
                 (Some(e), _) if r.is(Status::Failed) => Some((e.clone(), p.danger)),
                 (Some(e), _) if r.open() => Some((e.clone(), p.warn)),
-                _ if r.gone => Some(("It isn't here any more: moved, renamed or deleted".into(), p.sub)),
+                _ if r.gone => Some(("It isn't here any more: moved, renamed or deleted".into(), p.warn)),
                 (_, Some(n)) if r.is(Status::Done) => Some((n.clone(), p.warn)),
                 _ => None,
             };

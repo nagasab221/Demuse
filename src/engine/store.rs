@@ -1,6 +1,7 @@
 //! What's kept on disk between sessions: settings, the queue, each file's
 //! progress, and proxies that worked.
 
+use crate::convert::{Format, Kind};
 use crate::mega::crypto::{b64, to_b64, FileKey};
 use crate::order::{Order, Sort, SortBy};
 use crate::video::extra::{Sponsors, Voice};
@@ -120,8 +121,36 @@ pub struct Settings {
     /// except for these.
     pub tidy_days: u32,
     pub kept: BTreeSet<String>,
+    /// What was last chosen for each kind of file.
+    pub convert: Formats,
     /// How large everything in the window is, in percent.
     pub zoom: u32,
+}
+
+/// The formats that files are converted into.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Formats {
+    pub video: Format,
+    pub sound: Format,
+    pub picture: Format,
+}
+
+impl Formats {
+    pub fn of(&self, k: Kind) -> Format {
+        match k {
+            Kind::Video => self.video,
+            Kind::Sound => self.sound,
+            Kind::Picture => self.picture,
+        }
+    }
+
+    pub fn set(&mut self, k: Kind, to: Format) {
+        *match k {
+            Kind::Video => &mut self.video,
+            Kind::Sound => &mut self.sound,
+            Kind::Picture => &mut self.picture,
+        } = to;
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -235,6 +264,7 @@ impl Default for Settings {
             after_command: String::new(),
             tidy_days: 0,
             kept: BTreeSet::new(),
+            convert: Formats { video: Format::Mp4, sound: Format::Mp3, picture: Format::Jpg },
             zoom: 100,
         }
     }

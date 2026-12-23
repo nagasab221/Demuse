@@ -34,6 +34,7 @@ link anywhere in the window and it asks what matters for that kind.
 **Downloads**:
 
 - Up to eight connections per file, fewer when a server doesn't want that.
+- Looks inside a ZIP before it's downloaded, and takes only the files you tick.
 - Google Drive files and whole shared folders. Google's own documents arrive as
   Office files. When a file's daily limit is used up, it's tried again later.
 - Checked against the size and, when the server names one, the checksum.

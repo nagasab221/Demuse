@@ -3,6 +3,7 @@
 
 mod cards;
 mod chrome;
+mod convert;
 mod dpicker;
 mod list;
 mod pane;
@@ -26,6 +27,7 @@ use crate::ui::theme::{self, mix, Palette, ThemeChoice};
 use crate::ui::widgets::{self as w, Kind, Mark};
 use crate::fmt;
 use crate::torrent::Torrents;
+use crate::convert::Converter;
 use crate::unpack::Unpacker;
 use crate::video::{self, Videos};
 use crate::web::Files;
@@ -56,6 +58,7 @@ enum Page {
 /// What the tools menu opens.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
+    Convert,
     Proxies,
     After,
 }
@@ -115,6 +118,7 @@ pub struct Parts {
     pub files: Arc<Files>,
     pub torrents: Arc<Torrents>,
     pub unpacker: Arc<Unpacker>,
+    pub converter: Arc<Converter>,
 }
 
 impl Parts {
@@ -134,6 +138,9 @@ pub struct App {
     files: Arc<Files>,
     torrents: Arc<Torrents>,
     unpacker: Arc<Unpacker>,
+    converter: Arc<Converter>,
+    /// Files being chosen for it.
+    media: Option<Receiver<Option<Vec<std::path::PathBuf>>>>,
     dpicker: Option<dpicker::DPicker>,
     tpicker: Option<tpicker::TPicker>,
     /// The details below the list.
@@ -186,7 +193,7 @@ pub struct App {
 
 impl App {
     fn new(parts: Parts, link: Option<String>, inbox: Receiver<tray::Msg>, window: Arc<Mutex<Option<egui::Context>>>, tray_shown: Arc<AtomicBool>) -> App {
-        let Parts { eng, vids, files, torrents, unpacker } = parts;
+        let Parts { eng, vids, files, torrents, unpacker, converter } = parts;
         let mut app = App {
             page: Page::List,
             section: 0,
@@ -199,6 +206,8 @@ impl App {
             files,
             torrents,
             unpacker,
+            converter,
+            media: None,
             dpicker: None,
             tpicker: None,
             panel: torrents::Panel::new(),
@@ -348,6 +357,7 @@ impl App {
         };
         w::menu(r, 220.0, false, |ui| {
             for (tool, icon, name, about) in [
+                (Tool::Convert, Icon::Swap, "Convert", "Videos, sound and pictures".into()),
                 (Tool::Proxies, Icon::Relay, "MEGA proxies", if good > 0 { format!("{good} working") } else { "None working right now".into() }),
                 (Tool::After, Icon::Power, "When everything has finished", after.into()),
             ] {
@@ -358,6 +368,9 @@ impl App {
                 list::write(ui, pos2(rect.left() + 36.0, rect.center().y - 8.0), rect.right(), name, theme::medium(12.5), p.ink);
                 list::write(ui, pos2(rect.left() + 36.0, rect.center().y + 9.0), rect.right(), &about, theme::sans(12.0), p.sub);
                 if r.clicked() {
+                    if tool == Tool::Convert {
+                        self.convert(&[]);
+                    }
                     self.tool = Some(tool);
                 }
             }
@@ -396,16 +409,17 @@ impl App {
                 list::open_path(dest);
             }
             let mut right = rect.left() - 16.0;
-            if let Some(x) = v.power {
-                let g = ui.painter().layout_no_wrap(format!("Then: {}", x.name().to_lowercase()), theme::sans(12.5), p.ink);
+            for (tool, text) in [(Tool::After, v.power.map(|x| format!("Then: {}", x.name().to_lowercase()))), (Tool::Convert, self.converting())] {
+                let Some(text) = text else { continue };
+                let g = ui.painter().layout_no_wrap(text, theme::sans(12.5), p.ink);
                 let rect = Rect::from_min_max(pos2(right - g.size().x, bar.top()), pos2(right, bar.bottom()));
                 ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, p.ink);
-                let r = ui.interact(rect, egui::Id::new("then"), Sense::click());
+                let r = ui.interact(rect, egui::Id::new(("then", tool as usize)), Sense::click());
                 if w::hover_t(ui, &r, true) > 0.0 {
                     ui.painter().hline(rect.x_range(), rect.center().y + 8.0, Stroke::new(1.0, p.sub));
                 }
                 if r.clicked() {
-                    self.tool = Some(Tool::After);
+                    self.tool = Some(tool);
                 }
                 right = rect.left() - 16.0;
             }
@@ -702,7 +716,9 @@ impl App {
         }
         // Files dropped onto the window, where the system passes them on.
         let dropped: Vec<String> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.as_ref()).map(|p| p.display().to_string()).collect());
-        if !dropped.is_empty() && !self.asking() {
+        if !dropped.is_empty() && self.tool == Some(Tool::Convert) {
+            self.converter.add(&dropped.iter().map(Into::into).collect::<Vec<_>>());
+        } else if !dropped.is_empty() && !self.asking() {
             self.open_link(&dropped.join("\n"));
         }
         self.poll_folder();
@@ -788,10 +804,12 @@ impl App {
         }
         let Some(tool) = self.tool else { return };
         let size = match tool {
+            Tool::Convert => vec2(620.0, 400.0),
             Tool::Proxies => vec2(640.0, 460.0),
             Tool::After => vec2(360.0, if v.power == Some(Power::Command) { 218.0 } else { 170.0 }),
         };
         let closed = self.dialog(ctx, p, "tool", size, |me, ui| match tool {
+            Tool::Convert => me.converter(ui, p, v),
             Tool::Proxies => me.proxies(ui, p, v),
             Tool::After => me.after(ui, p, v),
         });

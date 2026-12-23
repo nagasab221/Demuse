@@ -250,6 +250,7 @@ pub fn run(parts: Parts, link: Option<String>, inbox: single::Inbox, hidden: boo
     // Side by side, as each may take a moment.
     std::thread::scope(|s| {
         s.spawn(|| parts.unpacker.shutdown());
+        s.spawn(|| parts.converter.shutdown());
         s.spawn(|| parts.vids.shutdown());
         s.spawn(|| parts.files.shutdown());
         s.spawn(|| parts.torrents.shutdown());
