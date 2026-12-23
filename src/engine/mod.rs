@@ -28,7 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::os::unix::fs::FileExt;
+use crate::sys::FileExt;
 use std::time::{Duration, Instant};
 use store::{safe_name, Entry, Op, ProxyMode, Settings, Status, Store};
 
@@ -443,7 +443,7 @@ impl Engine {
         sources: Vec<String>,
         tweak: impl FnOnce(&mut Settings),
     ) -> io::Result<Arc<Engine>> {
-        scan::raise_file_limit();
+        crate::sys::dial::raise_limit();
         let mut settings: Settings = store.settings();
         tweak(&mut settings);
         // Before anything connects.
@@ -1178,7 +1178,10 @@ impl Engine {
             .create(true)
             .truncate(false)
             .open(&e.part)
-            .and_then(|f| f.set_len(e.size).map(|_| f))
+            .and_then(|f| {
+                crate::sys::loose(&f);
+                f.set_len(e.size).map(|_| f)
+            })
             .map_err(|x| disk_error(&x, dir))?;
         Ok(Transfer {
             id: e.id,
@@ -1572,7 +1575,7 @@ pub(crate) fn place(part: &Path, target: &Path) -> io::Result<PathBuf> {
         to = target.with_file_name(numbered(&name, n));
         n += 1;
     }
-    fs::rename(part, &to)?;
+    crate::sys::rename(part, &to)?;
     Ok(to)
 }
 
@@ -1586,12 +1589,7 @@ pub(crate) fn disk_error(e: &io::Error, at: &Path) -> String {
     }
 }
 
-pub(crate) fn free_space(dir: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
-}
+pub(crate) use crate::sys::free_space;
 
 /// How a piece of work ended, for the parts of the engine that keep score.
 #[derive(Debug)]

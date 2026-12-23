@@ -267,7 +267,7 @@ pub fn make(t: &Tools, file: &Path, plan: &Plan, m: &Make, dir: &Path, cancel: &
         }
         if !matches!(status, Ok(Some(s)) if s.success()) {
             if err.contains("No space left") {
-                return Err(Hitch::Disk(io::Error::from_raw_os_error(libc::ENOSPC)));
+                return Err(Hitch::Disk(io::ErrorKind::StorageFull.into()));
             }
             return odd(err.lines().last().unwrap_or("ffmpeg stopped without saying why"));
         }

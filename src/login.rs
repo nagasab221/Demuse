@@ -1,6 +1,7 @@
 //! Logins from the browser that's already logged in, for sites that want one.
 //! yt-dlp knows how each browser keeps them; Demuse only says which to ask.
 
+use crate::sys;
 use crate::web::http::Jar;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,10 +14,26 @@ struct Kind {
     name: &'static str,
     /// What yt-dlp calls its like.
     like: &'static str,
-    /// Its folders, below the home folder; the last part of its app's name.
+    /// Its folders, below the home folder, or on Windows its AppData.
     roots: &'static [&'static str],
 }
 
+/// Windows keeps them in one of two folders.
+#[cfg(windows)]
+const KINDS: [Kind; 11] = [
+    Kind { key: "firefox", name: "Firefox", like: "firefox", roots: &["Roaming/Mozilla/Firefox"] },
+    Kind { key: "librewolf", name: "LibreWolf", like: "firefox", roots: &["Roaming/librewolf"] },
+    Kind { key: "zen", name: "Zen", like: "firefox", roots: &["Roaming/zen"] },
+    Kind { key: "waterfox", name: "Waterfox", like: "firefox", roots: &["Roaming/Waterfox"] },
+    Kind { key: "floorp", name: "Floorp", like: "firefox", roots: &["Roaming/Floorp"] },
+    Kind { key: "chrome", name: "Chrome", like: "chrome", roots: &["Local/Google/Chrome/User Data"] },
+    Kind { key: "brave", name: "Brave", like: "brave", roots: &["Local/BraveSoftware/Brave-Browser/User Data"] },
+    Kind { key: "chromium", name: "Chromium", like: "chromium", roots: &["Local/Chromium/User Data"] },
+    Kind { key: "edge", name: "Edge", like: "edge", roots: &["Local/Microsoft/Edge/User Data"] },
+    Kind { key: "vivaldi", name: "Vivaldi", like: "vivaldi", roots: &["Local/Vivaldi/User Data"] },
+    Kind { key: "opera", name: "Opera", like: "opera", roots: &["Roaming/Opera Software/Opera Stable"] },
+];
+#[cfg(not(windows))]
 const KINDS: [Kind; 13] = [
     Kind { key: "firefox", name: "Firefox", like: "firefox", roots: &[".config/mozilla/firefox", ".mozilla/firefox", ".var/app/org.mozilla.firefox/config/mozilla/firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox", "snap/firefox/common/.mozilla/firefox"] },
     Kind { key: "chrome", name: "Chrome", like: "chrome", roots: &[".config/google-chrome", ".var/app/com.google.Chrome/config/google-chrome"] },
@@ -45,10 +62,8 @@ pub struct Browser {
 
 /// The browsers that have been used here, the usual one first.
 pub fn browsers() -> Vec<Browser> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return vec![] };
-    let usual = fs::read_to_string(home.join(".config/mimeapps.list")).unwrap_or_default();
-    let usual = usual.lines().find_map(|l| l.strip_prefix("x-scheme-handler/https=")).unwrap_or("").to_lowercase();
-    find(&home, &usual)
+    let base = if cfg!(windows) { sys::data().parent().map(PathBuf::from) } else { sys::home() };
+    base.map(|b| find(&b, &sys::usual_browser())).unwrap_or_default()
 }
 
 fn find(home: &Path, usual: &str) -> Vec<Browser> {
@@ -67,7 +82,10 @@ fn find(home: &Path, usual: &str) -> Vec<Browser> {
         let (used, at) = at.max_by_key(|(t, _)| *t)?;
         Some(Browser { key: k.key, name: k.name, source: format!("{}:{}", k.like, at.display()), used })
     }).collect();
-    all.sort_by_key(|b| (!usual.contains(b.key), std::cmp::Reverse(b.used)));
+    // On Windows the others lock theirs up, so that only Firefox and its like
+    // can be asked.
+    let shut = |b: &Browser| cfg!(windows) && !b.source.starts_with("firefox");
+    all.sort_by_key(|b| (shut(b), !usual.contains(b.key), std::cmp::Reverse(b.used)));
     all
 }
 
@@ -122,11 +140,10 @@ pub fn cookies(ytdlp: &Path, source: &str, cancel: &AtomicBool) -> Option<Jar> {
 
 fn export(ytdlp: &Path, source: &str, cancel: &AtomicBool) -> Option<Jar> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     // This folder is in memory and nobody else's.
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(crate::engine::store::Store::default_dir);
+    let dir = sys::private_dir().unwrap_or_else(crate::engine::store::Store::default_dir);
     let file = dir.join(format!("demuse-{:016x}", fastrand::u64(..)));
-    fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).and_then(|mut f| f.write_all(b"# Netscape HTTP Cookie File\n")).ok()?;
+    sys::private(fs::OpenOptions::new().write(true).create_new(true)).open(&file).and_then(|mut f| f.write_all(b"# Netscape HTTP Cookie File\n")).ok()?;
     let mut c = std::process::Command::new(ytdlp);
     // Without a link it writes them down and then complains.
     c.args(["--ignore-config", "--cookies-from-browser", source, "--cookies"]).arg(&file);
@@ -136,7 +153,7 @@ fn export(ytdlp: &Path, source: &str, cancel: &AtomicBool) -> Option<Jar> {
     Some(Jar::read(&text.ok()?))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 

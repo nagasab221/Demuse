@@ -645,6 +645,7 @@ dependencies = [
  "sha2",
  "unicode-bidi",
  "webpki-roots",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

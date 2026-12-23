@@ -43,7 +43,7 @@ const KB: u64 = 1024;
 const EDGE: f32 = 16.0;
 /// A dialog's height when it's up to what's in it.
 const FITS: f32 = 0.0;
-const INSTALL: &str = "sudo pacman -S --needed yt-dlp ffmpeg deno python-curl_cffi";
+use crate::sys::INSTALL;
 /// How large everything can be, in percent.
 const SIZES: [u32; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
 
@@ -179,6 +179,8 @@ pub struct App {
     /// For so many frames, what comes from the clipboard was asked for by the
     /// box itself.
     offer: u8,
+    /// When the window was last the one in use.
+    was_front: Option<std::time::Instant>,
     tool: Option<Tool>,
     /// The custom limit while it's being typed.
     custom: Option<String>,
@@ -209,6 +211,7 @@ impl App {
             front: Side::Files,
             adding: None,
             offer: 0,
+            was_front: None,
             tool: None,
             thumbs: thumbs::Thumbs::new(vids.clone(), window.clone()),
             eng,
@@ -1034,7 +1037,7 @@ fn only_links(text: &str) -> Option<String> {
         return None;
     }
     // A torrent file, whose path may have spaces in it.
-    if !text.contains('\n') && (text.starts_with('/') || text.starts_with("file://")) {
+    if !text.contains('\n') && (crate::sys::is_path(text) || text.starts_with("file://")) {
         return has_link(text).then(|| text.into());
     }
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -1048,12 +1051,7 @@ fn torrents_only(rest: &str, torrents: bool) -> bool {
 
 /// A path as people write it, with ~ for home.
 fn short_path(p: &std::path::Path) -> String {
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    match home.and_then(|h| p.strip_prefix(h).ok().map(|r| r.display().to_string())) {
-        Some(r) if r.is_empty() => "~".into(),
-        Some(r) => format!("~/{r}"),
-        None => p.display().to_string(),
-    }
+    crate::sys::shown(p)
 }
 
 /// Rounded down, so it only says 100% when that's true.
@@ -1068,7 +1066,7 @@ mod tests {
     #[test]
     fn only_links_are_offered() {
         let magnet = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&dn=x";
-        for good in ["https://example.org/a.zip", "https://youtu.be/dQw4w9WgXcQ", magnet, "/home/me/My files/a b.torrent"] {
+        for good in ["https://example.org/a.zip", "https://youtu.be/dQw4w9WgXcQ", magnet, if cfg!(windows) { "C:\\My files\\a b.torrent" } else { "/home/me/My files/a b.torrent" }] {
             assert_eq!(only_links(&format!(" {good}\n")).as_deref(), Some(good));
         }
         assert_eq!(only_links("https://a.org/1\n\nhttps://a.org/2").as_deref(), Some("https://a.org/1 https://a.org/2"));

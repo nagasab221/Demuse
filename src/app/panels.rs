@@ -68,7 +68,7 @@ impl App {
                 }
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    let yes = w::button(ui, if trash { "Move to trash" } else if gone.anew { "Start over" } else if gone.files == Some(true) { "Delete" } else { "Remove" }, Kind::Danger, true).clicked();
+                    let yes = w::button(ui, if trash { crate::sys::TO_TRASH } else if gone.anew { "Start over" } else if gone.files == Some(true) { "Delete" } else { "Remove" }, Kind::Danger, true).clicked();
                     if yes && trash {
                         self.trash(gone.trash.clone());
                     } else if yes {

@@ -165,9 +165,8 @@ pub fn strangers(info: &Info, names: &[(usize, String)], dest: &Path, found: &[u
 /// Whether a file has a size but nothing in it yet.
 fn hollow(p: &Path) -> bool {
     use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
     let Ok(m) = std::fs::metadata(p) else { return true };
-    if m.blocks() == 0 {
+    if crate::sys::unwritten(p) {
         return true;
     }
     // Written out as zeros by a program that reserves space. A look at its
@@ -175,7 +174,7 @@ fn hollow(p: &Path) -> bool {
     let Ok(f) = std::fs::File::open(p) else { return false };
     let mut buf = [0u8; 65536];
     [0, m.len() / 2, m.len().saturating_sub(65536)].iter().all(|at| {
-        use std::os::unix::fs::FileExt;
+        use crate::sys::FileExt;
         f.read_at(&mut buf, *at).is_ok_and(|n| buf[..n].iter().all(|b| *b == 0))
     }) && m.len() > 1 << 20 && {
         let mut f = std::io::BufReader::with_capacity(1 << 20, &f);
@@ -212,7 +211,7 @@ pub fn relocate(all: &[(PathBuf, PathBuf)], tick: &mut dyn FnMut(u64) -> bool) -
         if to.exists() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "There's a file with that name already"));
         }
-        if std::fs::rename(from, to).is_ok() {
+        if crate::sys::rename(from.as_ref(), to.as_ref()).is_ok() {
             continue;
         }
         // Another drive: a whole copy first, then the old one goes.
@@ -231,7 +230,7 @@ pub fn relocate(all: &[(PathBuf, PathBuf)], tick: &mut dyn FnMut(u64) -> bool) -
                 }
             }
             b.sync_all()?;
-            std::fs::rename(&part, to)
+            crate::sys::rename(part.as_ref(), to.as_ref())
         };
         if let Err(e) = copy() {
             let _ = std::fs::remove_file(&part);

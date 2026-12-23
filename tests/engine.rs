@@ -611,11 +611,11 @@ fn sleeps_once_when_everything_has_finished() {
     e.dismiss_notice();
     e.clear_done();
     std::fs::remove_dir_all(b.out()).unwrap();
-    e.set(|s| s.after_command = format!("echo ran > '{}/ran'; exit 3", b.dir.display()));
+    e.set(|s| s.after_command = if cfg!(windows) { format!("echo ran> \"{}\\ran\"& exit 3", b.dir.display()) } else { format!("echo ran > '{}/ran'; exit 3", b.dir.display()) });
     e.add(&l, &l.files[..1], &b.out());
     e.set_power(Some(Power::Command));
     let v = wait(&e, 15, "the command", |v| off(v) && v.notice.is_some());
-    assert!(v.notice.unwrap().contains("error 3") && std::fs::read_to_string(b.dir.join("ran")).unwrap() == "ran\n");
+    assert!(v.notice.unwrap().contains("error 3") && std::fs::read_to_string(b.dir.join("ran")).unwrap().trim() == "ran");
     e.shutdown();
 }
 

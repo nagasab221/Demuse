@@ -475,7 +475,7 @@ with zipfile.ZipFile(z, 'w', zipfile.ZIP_DEFLATED) as f:
 open(os.path.join(d, 'secret.txt'), 'w').write('psst')
 "#;
     std::fs::create_dir_all(dir).unwrap();
-    assert!(std::process::Command::new("python3").args(["-I", "-c", make]).arg(dir).status().unwrap().success());
+    assert!(std::process::Command::new(if cfg!(windows) { "python" } else { "python3" }).args(["-I", "-c", make]).arg(dir).status().unwrap().success());
     std::fs::read(dir.join("z.zip")).unwrap()
 }
 

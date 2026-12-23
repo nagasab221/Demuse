@@ -117,8 +117,7 @@ fn whatever_goes_wrong_the_archive_stays() {
 
 /// Free bytes where `d` is.
 fn free(d: &Path) -> u64 {
-    let o = Command::new("df").args(["-B1", "--output=avail"]).arg(d).output().unwrap();
-    String::from_utf8_lossy(&o.stdout).lines().last().unwrap().trim().parse().unwrap()
+    demuse::sys::free_space(d).unwrap()
 }
 
 /// tar itself calls these fine. They're packed so weakly that a wrong byte
@@ -200,7 +199,7 @@ fn nothing_gets_out_of_its_folder() {
     std::fs::create_dir(d.join("box")).unwrap();
     std::fs::write(d.join("x"), "evil").unwrap();
     std::fs::write(d.join("precious"), "mine").unwrap();
-    pack(&d, &["tar", "-cf", "box/evil.tar", "--transform=s,^x$,../precious,", "-P", "x"]);
+    pack(&d, &["tar", "-cf", "box/evil.tar", if cfg!(windows) { "-s,^x$,../precious," } else { "--transform=s,^x$,../precious," }, "-P", "x"]);
     let r = go(&d.join("box/evil.tar"), "");
     assert_eq!(std::fs::read_to_string(d.join("precious")).unwrap(), "mine", "{r:?}");
     assert!(r.is_err() && names(&d.join("box")) == ["evil.tar"], "{r:?}");

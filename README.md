@@ -1,6 +1,6 @@
 # Demuse
 
-A small, fast download manager for Linux: ordinary links and Google Drive,
+A small, fast download manager for Linux and Windows: ordinary links and Google Drive,
 torrents, videos and MEGA, all on one list. Written in Rust with egui. Paste a
 link anywhere in the window and it asks what matters for that kind.
 
@@ -100,7 +100,21 @@ Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
 
 The type is IBM Plex (OFL).
 
-## Install
+## Install on Windows
+
+Run `Demuse-Setup-x.y.z.exe` from the [releases](../../releases). It needs Windows
+10 or 11 (64-bit) and no administrator, and brings all it needs: yt-dlp (which keeps
+itself up to date), FFmpeg, Deno and 7-Zip. Running a newer one updates Demuse and
+keeps the list and the settings.
+
+- The installer isn't signed, so Windows may say that it protected your PC: "More
+  info", then "Run anyway".
+- With the first torrent, Windows asks whether Demuse may be reached from the
+  network. Torrents also work without, but with fewer peers.
+- "Default torrent app" opens Windows' own settings, where Demuse can be picked.
+- Logins only come from Firefox and its relatives there; Chrome and Edge lock theirs.
+
+## Install on Linux
 
     ./scripts/torrent-engine.sh          # once: builds libtorrent, takes a few minutes
     cargo build --release
@@ -119,13 +133,24 @@ Building needs a C++ compiler, CMake and OpenSSL's headers. Extracting uses `7z`
     demuse get <link> --to <folder>      download without the window
     demuse verify <link> <folder>        check files you already have
 
+## Building for Windows
+
+    rustup target add x86_64-pc-windows-gnullvm
+    ./scripts/windows.sh                 # target/windows/Demuse-Setup-x.y.z.exe
+
+This works on Linux and installs nothing: a compiler, OpenSSL and all else go into
+`~/.cache/demuse-build/windows`. It needs CMake, `7z`, and either `makensis` or Wine
+for the installer. The workflow "Windows" on GitHub does the same, then installs
+the result on a real Windows and runs all tests there. A tag such as `v0.2.0` also
+makes a release of it.
+
 ## Development
 
 `src/web` downloads ordinary links and Google Drive, `src/torrent` looks after
 torrents (`native/torrent.cpp` is its way to libtorrent), `src/unpack.rs` extracts
 archives, `src/video` runs yt-dlp, `src/engine` downloads from MEGA, `src/mega` speaks its
 API and crypto, `src/net.rs` is the HTTP and proxy client, `src/app` is the
-window. `cargo test` runs everything against local servers: a fake MEGA with fake
+window. What differs between Linux and Windows is in `src/sys`. `cargo test` runs everything against local servers: a fake MEGA with fake
 proxies, a web server that misbehaves in many ways, a stand-in for yt-dlp, and pairs of
 Demuses that share torrents with each other. Debug builds take scripted input
 for off-screen UI checks; see `src/app/testing.rs`.

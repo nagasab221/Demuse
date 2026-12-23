@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -330,19 +329,28 @@ fn about(t: &Tools, file: &Path, cancel: &AtomicBool) -> Option<About> {
 /// Whether the graphics card can do the hard part.
 fn fast(t: &Tools) -> bool {
     static CAN: OnceLock<bool> = OnceLock::new();
-    *CAN.get_or_init(|| {
-        let mut c = Command::new(&t.ffmpeg);
-        c.args(["-v", "quiet", "-f", "lavfi", "-i", "color=s=320x240:d=0.2", "-c:v", "h264_nvenc", "-f", "null", "-"]);
-        let no = AtomicBool::new(false);
-        ytdlp::launch(&mut c).is_ok_and(|mut child| {
-            drop((child.stdout.take(), child.stderr.take()));
-            matches!(ytdlp::wait(&mut child, &no, Some(Duration::from_secs(10))), Ok(Some(s)) if s.success())
-        })
+    *CAN.get_or_init(|| tries(t, "h264_nvenc"))
+}
+
+fn tries(t: &Tools, encoder: &str) -> bool {
+    let mut c = Command::new(&t.ffmpeg);
+    c.args(["-v", "quiet", "-f", "lavfi", "-i", "color=s=320x240:d=0.2", "-c:v", encoder, "-f", "null", "-"]);
+    let no = AtomicBool::new(false);
+    ytdlp::launch(&mut c).is_ok_and(|mut child| {
+        drop((child.stdout.take(), child.stderr.take()));
+        matches!(ytdlp::wait(&mut child, &no, Some(Duration::from_secs(10))), Ok(Some(s)) if s.success())
     })
 }
 
+/// Whether the quick way to make AV1 is there. Smaller builds of ffmpeg only
+/// have the slow one.
+fn quick_av1(t: &Tools) -> bool {
+    static CAN: OnceLock<bool> = OnceLock::new();
+    *CAN.get_or_init(|| tries(t, "libsvtav1"))
+}
+
 /// What ffmpeg is told about one file.
-fn arguments(a: &About, to: Format, card: bool) -> Result<Vec<String>, String> {
+fn arguments(a: &About, to: Format, card: bool, quick: bool) -> Result<Vec<String>, String> {
     use Format::*;
     let mut v: Vec<String> = vec![];
     let mut add = |x: &[&str]| v.extend(x.iter().map(|s| s.to_string()));
@@ -387,7 +395,8 @@ fn arguments(a: &About, to: Format, card: bool) -> Result<Vec<String>, String> {
             // Half a pixel can't be stored.
             add(&["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"]);
             add(match to {
-                Webm => &["-c:v", "libsvtav1", "-preset", "8", "-crf", "28"],
+                Webm if quick => &["-c:v", "libsvtav1", "-preset", "8", "-crf", "28"],
+                Webm => &["-c:v", "libaom-av1", "-cpu-used", "8", "-row-mt", "1", "-tiles", "2x2", "-crf", "28", "-b:v", "0"],
                 _ if card => &["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0"],
                 _ => &["-c:v", "libx264", "-preset", "medium", "-crf", "19"],
             });
@@ -451,15 +460,10 @@ fn make(t: &Tools, from: &Path, to: Format, work: &Path, cancel: &AtomicBool, te
     let mut out = work.join(format!("new.{}", to.ending()));
     let mut c = Command::new(&t.ffmpeg);
     c.args(["-hide_banner", "-nostats", "-v", "error", "-progress", "pipe:1", "-protocol_whitelist", "file,pipe", "-i"]).arg(name(from));
-    c.args(arguments(&a, to, hard && fast(t))?).args(["-max_muxing_queue_size", "4096"]).arg(name(&out));
-    // Whatever else is running goes first.
-    unsafe {
-        c.pre_exec(|| {
-            libc::nice(10);
-            Ok(())
-        });
-    }
+    c.args(arguments(&a, to, hard && fast(t), to != Format::Webm || quick_av1(t))?).args(["-max_muxing_queue_size", "4096"]).arg(name(&out));
     let mut child = ytdlp::launch(&mut c).map_err(|_| "ffmpeg isn't installed")?;
+    // Whatever else is running goes first.
+    child.humble();
     let (said, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
     let err = std::thread::spawn(move || {
         let mut b = vec![];
@@ -525,6 +529,7 @@ mod tests {
     #[test]
     fn makes_every_format() {
         let d = std::env::temp_dir().join(format!("demuse-convert-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         let (t, no) = (Tools::default(), AtomicBool::new(false));
         let go = |f: &Path, to: Format| convert(&t, f, to, &no, &|_| {});

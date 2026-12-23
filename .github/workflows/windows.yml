@@ -1,0 +1,80 @@
+# Builds the installer for Windows and tries everything on a real Windows.
+# Runs when asked to (Actions, Windows, Run workflow) and for a new version tag,
+# which also puts the installer into a release.
+name: Windows
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq nsis libboost-dev 7zip cmake
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnullvm
+          rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/demuse-build/windows
+            ~/.cargo/registry
+          key: windows-${{ hashFiles('scripts/windows-deps.sh') }}
+      - run: ./scripts/windows-deps.sh
+      - name: Installer
+        run: ./scripts/windows.sh
+      - name: Tests
+        run: |
+          ./scripts/windows.sh test
+          PATH="$HOME/.cache/demuse-build/windows/llvm/bin:$PATH" llvm-strip -o target/windows/tests/window.exe target/x86_64-pc-windows-gnullvm/debug/demuse.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: target/windows/Demuse-Setup-*.exe
+          compression-level: 0
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tests
+          path: |
+            target/windows/tests
+            scripts/windows-try.ps1
+          retention-days: 3
+
+  try:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v8
+      - name: Install, run and test
+        shell: pwsh
+        run: ./tests/scripts/windows-try.ps1 (Get-Item installer/*.exe) tests/target/windows/tests
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: what-happened
+          path: out
+          retention-days: 7
+
+  release:
+    needs: try
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: installer
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Demuse ${GITHUB_REF_NAME#v}" --generate-notes Demuse-Setup-*.exe

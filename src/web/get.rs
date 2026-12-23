@@ -8,7 +8,7 @@ use crate::engine::limiter::Limiter;
 use crate::net::{NetError, Patience};
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use crate::sys::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

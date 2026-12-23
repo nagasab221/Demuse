@@ -114,7 +114,7 @@ fn downloads_chooses_shares_and_carries_on() {
     let files: [(&str, &[u8]); 3] = [("a.bin", &a), ("sub/b?.bin", &b), ("c.txt", &c)];
     let tor = make("Set", &files, &[]);
     let (s, d) = (Demuse::new("seed1"), Demuse::new("get1"));
-    for (n, x) in &files { s.put(&format!("Set/{n}"), x) }
+    for (n, x) in &files { s.put(&format!("Set/{}", if cfg!(windows) { n.replace('?', "_") } else { n.to_string() }), x) }
     let sid = s.share(&tor);
     assert!(s.row(sid).j.found, "it was there before");
 

@@ -6,7 +6,7 @@ use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyIn
 use aes::Aes128;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::io;
-use std::os::unix::fs::FileExt;
+use crate::sys::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 

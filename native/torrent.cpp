@@ -42,6 +42,8 @@ struct Session {
     /// Held while news is read: fetching some frees what was fetched before.
     std::mutex reading;
     std::map<std::int64_t, lt::torrent_handle> all;
+    /// Complete ones that were asked to write everything out, and whether they have.
+    std::map<std::int64_t, bool> flushed;
     explicit Session(lt::session_params p) : ses(std::move(p)) {}
 };
 
@@ -49,6 +51,18 @@ string_view str(bdecode_node const& d, char const* k) { return d.dict_find_strin
 std::int64_t num(bdecode_node const& d, char const* k, std::int64_t or_else = 0) { return d.dict_find_int_value(k, or_else); }
 bool has(bdecode_node const& d, char const* k) { return bool(d.dict_find(k)); }
 span<char const> bytes(string_view s) { return {s.data(), int(s.size())}; }
+
+/// Folders are told apart by / in Demuse, on Windows too.
+std::string slashes(std::string p, char from, char to) {
+#ifdef _WIN32
+    for (auto& c : p) if (c == from) c = to;
+#else
+    (void)from, (void)to;
+#endif
+    return p;
+}
+std::string path_out(std::string p) { return slashes(std::move(p), '\\', '/'); }
+std::string path_in(string_view p) { return slashes(std::string(p), '/', '\\'); }
 
 std::string hex(char const* p, std::size_t n) {
     static char const* const d = "0123456789abcdef";
@@ -83,11 +97,11 @@ Dict about(lt::add_torrent_params const& p) {
     out["pieces"] = ti.num_pieces();
     // Whether everything is in a folder of the torrent's name.
     auto const& fs = ti.layout();
-    out["folder"] = (fs.num_files() > 1 || fs.file_path(lt::file_index_t{0}).find('/') != std::string::npos) ? 1 : 0;
+    out["folder"] = (fs.num_files() > 1 || path_out(fs.file_path(lt::file_index_t{0})).find('/') != std::string::npos) ? 1 : 0;
     List files;
     for (auto const i : fs.file_range()) {
         Dict f;
-        f["path"] = fs.file_path(i);
+        f["path"] = path_out(fs.file_path(i));
         f["size"] = fs.file_size(i);
         f["first"] = std::int64_t(fs.file_offset(i));
         if (fs.pad_file_at(i)) f["pad"] = 1;
@@ -171,8 +185,8 @@ Dict add(Session& s, bdecode_node const& d) {
         auto const m = lt::parse_magnet_uri(str(d, "magnet"), ec);
         if (!ec) p.peers.insert(p.peers.end(), m.peers.begin(), m.peers.end());
     }
-    p.save_path = std::string(str(d, "dir"));
-    p.part_file_dir = std::string(str(d, "parts"));
+    p.save_path = path_in(str(d, "dir"));
+    p.part_file_dir = path_in(str(d, "parts"));
     p.storage_mode = lt::storage_mode_sparse;
     if (has(d, "prio")) {
         p.file_priorities = priorities(str(d, "prio"));
@@ -181,7 +195,7 @@ Dict add(Session& s, bdecode_node const& d) {
     if (auto const names = d.dict_find_list("names"))
         for (int i = 0; i < names.list_size(); ++i) {
             auto const n = names.list_at(i);
-            p.renamed_files[lt::file_index_t(int(n.list_int_value_at(0)))] = std::string(n.list_string_value_at(1));
+            p.renamed_files[lt::file_index_t(int(n.list_int_value_at(0)))] = path_in(n.list_string_value_at(1));
         }
     if (auto const more = d.dict_find_list("trackers")) {
         std::set<std::string> have(p.trackers.begin(), p.trackers.end());
@@ -216,6 +230,7 @@ Dict add(Session& s, bdecode_node const& d) {
     {
         std::lock_guard<std::mutex> g(s.lock);
         s.all[num(d, "id")] = h;
+        s.flushed.erase(num(d, "id"));
     }
     Dict out;
     hashes(out, h.info_hashes());
@@ -224,11 +239,23 @@ Dict add(Session& s, bdecode_node const& d) {
 
 /// Whether a piece, or every complete one, is really in its files. libtorrent
 /// calls a piece its own as soon as the sum is right, which is a little earlier.
+/// Of a torrent that has everything it no longer tells: see `flushed`.
 bool written(lt::torrent_handle const& h, int piece) {
     for (auto const& p : h.get_download_queue()) {
         if (piece >= 0 ? static_cast<int>(p.piece_index) == piece : p.finished + p.writing >= p.blocks_in_piece) return false;
     }
     return true;
+}
+
+/// Whether all of a complete torrent is in its files. Asks for it the first time.
+bool flushed(Session& s, std::int64_t id, lt::torrent_handle const& h) {
+    {
+        std::lock_guard<std::mutex> g(s.lock);
+        auto const at = s.flushed.emplace(id, false);
+        if (!at.second) return at.first->second;
+    }
+    h.flush_cache();
+    return false;
 }
 
 Dict status(Session& s) {
@@ -258,7 +285,11 @@ Dict status(Session& s) {
         o["known_seeds"] = std::max(t.list_seeds, t.num_complete);
         o["copies"] = std::int64_t(t.distributed_full_copies) * 1000 + t.distributed_fraction;
         o["seen"] = std::int64_t(t.last_seen_complete);
-        o["finished"] = t.is_finished && written(t.handle, -1) ? 1 : 0;
+        o["finished"] = t.is_finished ? 1 : 0;
+        if (!t.is_finished) {
+            std::lock_guard<std::mutex> g(s.lock);
+            s.flushed.erase(id);
+        } else if (!(t.flags & tf::upload_mode)) o["written"] = flushed(s, id, t.handle) && written(t.handle, -1) ? 1 : 0;
         o["meta"] = t.has_metadata ? 1 : 0;
         o["unsaved"] = t.need_save_resume_data ? 1 : 0;
         o["shared_for"] = std::int64_t(lt::total_seconds(t.seeding_duration));
@@ -377,6 +408,11 @@ List news(Session& s) {
             put("badmeta", x->handle);
         } else if (auto const* x = lt::alert_cast<lt::torrent_finished_alert>(a)) {
             put("finished", x->handle);
+        } else if (auto const* x = lt::alert_cast<lt::cache_flushed_alert>(a)) {
+            auto const id = id_of(s, x->handle);
+            std::lock_guard<std::mutex> g(s.lock);
+            auto const at = s.flushed.find(id);
+            if (at != s.flushed.end()) at->second = true;
         } else if (auto const* x = lt::alert_cast<lt::torrent_checked_alert>(a)) {
             put("checked", x->handle);
         } else if (auto const* x = lt::alert_cast<lt::file_error_alert>(a)) {
@@ -480,7 +516,7 @@ entry call(Session* s, bdecode_node const& d) {
     } else if (what == "have") {
         Dict o;
         int const p = int(num(d, "piece"));
-        o["have"] = h.have_piece(lt::piece_index_t(p)) && written(h, p) ? 1 : 0;
+        o["have"] = h.have_piece(lt::piece_index_t(p)) && written(h, p) && (!h.status({}).is_seeding || flushed(*s, num(d, "id"), h)) ? 1 : 0;
         return o;
     } else if (what == "track") {
         std::set<std::string> have;
@@ -505,6 +541,7 @@ entry call(Session* s, bdecode_node const& d) {
         s->ses.remove_torrent(h, lt::session::delete_partfile);
         std::lock_guard<std::mutex> g(s->lock);
         s->all.erase(num(d, "id"));
+        s->flushed.erase(num(d, "id"));
     } else if (what == "save") h.save_resume_data(lt::torrent_handle::save_info_dict | lt::torrent_handle::flush_disk_cache);
     else if (what == "detail") {
         Dict o;

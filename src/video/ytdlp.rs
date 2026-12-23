@@ -1,13 +1,13 @@
 //! Talking to yt-dlp: what it's asked, and what its answers mean.
 
 use super::extra::{self, Extra, Sponsors, Voice};
+use crate::sys::{self, Proc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -243,7 +243,9 @@ pub struct Tools {
 
 impl Default for Tools {
     fn default() -> Self {
-        Tools { ytdlp: "yt-dlp".into(), ffprobe: "ffprobe".into(), ffmpeg: "ffmpeg".into(), profile: None, browser: Arc::default() }
+        // Those that came with Demuse, or else whatever the system finds.
+        let own = |n: &str| sys::own_tools().map(|d| d.join(format!("{n}{}", std::env::consts::EXE_SUFFIX))).filter(|p| p.is_file()).unwrap_or(n.into());
+        Tools { ytdlp: own("yt-dlp"), ffprobe: own("ffprobe"), ffmpeg: own("ffmpeg"), profile: None, browser: Arc::default() }
     }
 }
 
@@ -251,7 +253,7 @@ fn exists(program: &Path) -> bool {
     if program.components().count() > 1 {
         return program.is_file();
     }
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+    sys::program(&[&program.to_string_lossy()]).is_some()
 }
 
 impl Tools {
@@ -265,6 +267,15 @@ impl Tools {
         let mut c = Command::new(&self.ytdlp);
         // The user's own yt-dlp settings are for the terminal.
         c.args(["--ignore-config", "--color", "never", "--no-playlist", "--socket-timeout", "25"]);
+        if let Some(d) = sys::own_tools() {
+            // Windows' own way of writing would garble what isn't English.
+            c.args(["--encoding", "utf-8", "--ffmpeg-location"]).arg(&d);
+            // YouTube takes deno to understand, which is in there too.
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            if let Ok(p) = std::env::join_paths(std::iter::once(d).chain(std::env::split_paths(&path))) {
+                c.env("PATH", p);
+            }
+        }
         // Downloads have the relay, which goes that way as well.
         if let Some(o) = crate::net::own() {
             for k in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
@@ -283,44 +294,57 @@ impl Tools {
     }
 }
 
+/// Has the yt-dlp that came with Demuse update itself once a day: sites change,
+/// and an old one soon stops working. One that the system looks after is left
+/// alone.
+pub fn keep_fresh(t: Tools, data: PathBuf) {
+    if sys::own_tools().is_none_or(|d| !t.ytdlp.starts_with(d)) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let note = data.join("yt-dlp-checked");
+        std::thread::sleep(Duration::from_secs(8));
+        loop {
+            let last = std::fs::metadata(&note).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
+            if last.is_none_or(|t| t > Duration::from_secs(20 * 3600)) {
+                let mut c = t.command(false);
+                c.arg("--update");
+                // Without the internet it's tried again in an hour.
+                if ask(&mut c, &AtomicBool::new(false)).is_some_and(|s| s.contains("up to date") || s.contains("Updated")) {
+                    let _ = std::fs::write(&note, "");
+                }
+            }
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    });
+}
+
 /// Starts a program that ends with Demuse, together with what it starts.
-pub fn launch(c: &mut Command) -> std::io::Result<Child> {
+pub fn launch(c: &mut Command) -> std::io::Result<Proc> {
     start(c.stdin(Stdio::null()))
 }
 
 /// The same, with whatever input it was given.
-pub fn start(c: &mut Command) -> std::io::Result<Child> {
-    c.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
-    unsafe {
-        c.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
-        });
-    }
-    c.spawn()
-}
-
-/// Sends a signal to a program and everything it started.
-pub fn signal(c: &Child, sig: i32) {
-    unsafe { libc::kill(-(c.id() as i32), sig) };
+pub fn start(c: &mut Command) -> std::io::Result<Proc> {
+    sys::spawn(c.stdout(Stdio::piped()).stderr(Stdio::piped()))
 }
 
 /// Waits for a program; once `cancel` is set, asks it to stop and then insists.
-pub fn wait(c: &mut Child, cancel: &AtomicBool, limit: Option<Duration>) -> std::io::Result<Option<std::process::ExitStatus>> {
+pub fn wait(c: &mut Proc, cancel: &AtomicBool, limit: Option<Duration>) -> std::io::Result<Option<std::process::ExitStatus>> {
     let began = Instant::now();
     let mut asked: Option<Instant> = None;
     loop {
         if let Some(s) = c.try_wait()? {
             // Whatever it started must be gone too.
-            signal(c, libc::SIGKILL);
+            c.end();
             return Ok(asked.is_none().then_some(s));
         }
         match asked {
             None if cancel.load(Ordering::Relaxed) || limit.is_some_and(|l| began.elapsed() > l) => {
-                signal(c, libc::SIGINT);
+                c.stop();
                 asked = Some(Instant::now());
             }
-            Some(t) if t.elapsed() > Duration::from_secs(3) => signal(c, libc::SIGKILL),
+            Some(t) if t.elapsed() > Duration::from_secs(3) => c.end(),
             _ => {}
         }
         std::thread::sleep(Duration::from_millis(40));

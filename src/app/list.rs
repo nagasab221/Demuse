@@ -633,5 +633,5 @@ pub(super) fn thousands(n: usize) -> String {
 
 /// Opens a file or folder with whatever the desktop uses for it.
 pub(super) fn open_path(path: &Path) {
-    let _ = std::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    crate::sys::open(path);
 }

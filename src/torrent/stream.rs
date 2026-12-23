@@ -5,12 +5,14 @@
 use super::meta::wants;
 use super::{Dict, Mode, Torrents};
 use crate::engine::spawn;
+use crate::sys::FileExt;
 use crate::engine::store::Status;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::PathBuf;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
@@ -39,6 +41,7 @@ pub fn kind(name: &str) -> Option<&'static str> {
     KINDS.iter().find(|k| k.0 == e).map(|k| k.1)
 }
 
+#[cfg(not(windows))]
 fn find_entry(id: &str) -> Option<String> {
     let home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
     let dirs = std::env::var("XDG_DATA_DIRS").unwrap_or("/usr/local/share:/usr/share".into());
@@ -46,6 +49,7 @@ fn find_entry(id: &str) -> Option<String> {
 }
 
 /// The command of a program's menu entry, with a link in its place.
+#[cfg(not(windows))]
 fn command(entry: &str, link: &str) -> Option<Vec<String>> {
     let exec = entry.lines().skip_while(|l| l.trim() != "[Desktop Entry]").find_map(|l| l.strip_prefix("Exec="))?;
     let (mut out, mut word, mut quoted, mut any) = (vec![], String::new(), false, false);
@@ -82,6 +86,7 @@ fn command(entry: &str, link: &str) -> Option<Vec<String>> {
 }
 
 /// Opens a link with the program that's set for this kind of file.
+#[cfg(not(windows))]
 fn launch(link: &str, kind: &str) -> Result<(), String> {
     let id = Command::new("xdg-mime").args(["query", "default", kind]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let own = (!id.is_empty()).then(|| find_entry(&id)).flatten().and_then(|e| command(&e, link));
@@ -94,6 +99,12 @@ fn launch(link: &str, kind: &str) -> Result<(), String> {
         }
     }
     Err("There's no program for playing this. mpv or VLC would do".into())
+}
+
+/// The same on Windows, which goes by a file's ending.
+#[cfg(windows)]
+fn launch(link: &str, _: &str) -> Result<(), String> {
+    if crate::sys::play(link, link.rsplit('.').next().unwrap_or("mp4")) { Ok(()) } else { Err("There's no program for playing this. VLC would do".into()) }
 }
 
 impl Torrents {
@@ -289,14 +300,9 @@ impl Torrents {
 }
 
 /// Opens a finished file or folder with whatever is set for it.
-pub fn open(path: &Path) {
-    let run = Command::new("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-    if let Ok(mut c) = run {
-        spawn("opener", move || _ = c.wait());
-    }
-}
+pub use crate::sys::open;
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 

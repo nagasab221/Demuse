@@ -738,7 +738,7 @@ impl App {
                 } else {
                     let name = rows[0].set.as_ref().filter(|s| rows.iter().all(|r| r.side == first.side && r.set.as_ref().is_some_and(|x| x.0 == s.0))).map(|s| format!("{}, {} {}", s.1, thousands(rows.len()), things(first.side)));
                     let name = name.unwrap_or_else(|| format!("{} {}", thousands(rows.len()), if each.len() == 1 { things(first.side) } else { "downloads" }));
-                    self.removing = Some(Removal { gone: each, question: "Move these to the trash?", name, lost: 0, kept: 0, anew: false, files: None, trash });
+                    self.removing = Some(Removal { gone: each, question: if cfg!(windows) { "Move these to the Recycle Bin?" } else { "Move these to the trash?" }, name, lost: 0, kept: 0, anew: false, files: None, trash });
                 }
             }
             Do::Keep(on) => {
@@ -831,6 +831,6 @@ pub(super) fn doable(all: &[Cards; 4], rows: &[&Card]) -> Vec<(&'static str, Do,
         (!links, if one { "Copy name" } else { "Copy names" }, Do::CopyName, Mark::None),
         (all_done && kept.is_some(), "Keep on the list", Do::Keep(kept != Some(true)), if kept == Some(true) { Mark::Tick } else { Mark::None }),
         (true, if all_done { "Take off the list" } else { "Remove" }, Do::Remove, Mark::Key("Del")),
-        (all_done && some(&|r| !r.gone), "Move to trash", Do::Trash, Mark::None),
+        (all_done && some(&|r| !r.gone), crate::sys::TO_TRASH, Do::Trash, Mark::None),
     ].into_iter().filter(|x| x.0).map(|x| (x.1, x.2, x.3)).collect()
 }

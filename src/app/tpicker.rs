@@ -24,7 +24,7 @@ pub fn sources(text: &str) -> (Vec<Src>, String) {
     let (mut out, mut rest) = (vec![], vec![]);
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         // A path may have spaces in it.
-        let path = line.strip_prefix("file://").map(|p| crate::web::http::decode(p)).or(line.starts_with('/').then(|| line.to_string()));
+        let path = line.strip_prefix("file://").map(|p| crate::sys::from_link(&crate::web::http::decode(p))).or(crate::sys::is_path(line).then(|| line.to_string()));
         if let Some(p) = path.filter(|p| is(p)) {
             out.push(Src::File(p.into()));
             continue;
@@ -436,8 +436,9 @@ mod tests {
 
     #[test]
     fn finds_torrents_among_other_links() {
-        let (t, rest) = sources("magnet:?xt=urn:btih:abc&dn=x\nhttps://a.b/file.zip https://a.b/c.torrent?x=1\n/home/me/My film.torrent\nfile:///home/me/An%20other.TORRENT\nmagnet:?xt=urn:btih:abc&dn=x");
-        assert_eq!(t, [Src::Magnet("magnet:?xt=urn:btih:abc&dn=x".into()), Src::Link("https://a.b/c.torrent?x=1".into()), Src::File("/home/me/My film.torrent".into()), Src::File("/home/me/An other.TORRENT".into())]);
+        let (film, link, other) = if cfg!(windows) { (r"C:\me\My film.torrent", "file:///C:/me/An%20other.TORRENT", r"C:\me\An other.TORRENT") } else { ("/home/me/My film.torrent", "file:///home/me/An%20other.TORRENT", "/home/me/An other.TORRENT") };
+        let (t, rest) = sources(&format!("magnet:?xt=urn:btih:abc&dn=x\nhttps://a.b/file.zip https://a.b/c.torrent?x=1\n{film}\n{link}\nmagnet:?xt=urn:btih:abc&dn=x"));
+        assert_eq!(t, [Src::Magnet("magnet:?xt=urn:btih:abc&dn=x".into()), Src::Link("https://a.b/c.torrent?x=1".into()), Src::File(film.into()), Src::File(other.into())]);
         assert_eq!(rest, "https://a.b/file.zip");
         assert!(sources("https://a.b/torrent and words").0.is_empty());
     }

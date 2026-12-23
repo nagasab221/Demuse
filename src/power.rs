@@ -1,6 +1,7 @@
 //! What can happen once everything has finished: putting the computer to
 //! sleep, shutting it down, or whatever a command does.
 
+use crate::sys;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
@@ -61,13 +62,20 @@ impl Power {
     /// Hibernating takes swap space that many computers don't have.
     pub fn possible(self) -> bool {
         static CAN: OnceLock<bool> = OnceLock::new();
-        self != Power::Hibernate || *CAN.get_or_init(|| {
-            let o = Command::new("busctl").args(["call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanHibernate"]).stdin(Stdio::null()).output();
-            o.is_ok_and(|o| ["yes", "challenge"].iter().any(|w| String::from_utf8_lossy(&o.stdout).contains(w)))
-        })
+        self != Power::Hibernate || *CAN.get_or_init(can_hibernate)
     }
 }
 
+#[cfg(windows)]
+use sys::can_hibernate;
+
+#[cfg(not(windows))]
+fn can_hibernate() -> bool {
+    let o = Command::new("busctl").args(["call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanHibernate"]).stdin(Stdio::null()).output();
+    o.is_ok_and(|o| ["yes", "challenge"].iter().any(|w| String::from_utf8_lossy(&o.stdout).contains(w)))
+}
+
+#[cfg(not(windows))]
 pub fn run(p: Power) -> Result<(), String> {
     let ways: &[&[&str]] = match p {
         Power::Sleep => &[&["systemctl", "suspend"]],
@@ -94,21 +102,34 @@ pub fn run(p: Power) -> Result<(), String> {
     Err(why)
 }
 
+#[cfg(windows)]
+pub fn run(p: Power) -> Result<(), String> {
+    match p {
+        Power::Sleep => sys::sleep(false),
+        Power::Hibernate => sys::sleep(true),
+        Power::Lock => sys::lock_screen(),
+        // Programs get the time to close properly.
+        Power::ShutDown => sys::quiet(Command::new("shutdown").args(["/s", "/t", "0"])).stdin(Stdio::null()).output().and_then(|o| {
+            if o.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&o.stderr).trim().to_string())) }
+        }),
+        Power::Command => Ok(()),
+    }.map_err(|e| e.to_string())
+}
+
 /// Runs what the user typed, as a terminal would.
 pub fn command(line: &str) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
     if line.trim().is_empty() {
         return Ok(());
     }
-    let mut c = Command::new("sh");
-    c.args(["-c", line]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
-    if let Some(h) = std::env::var_os("HOME") {
+    let mut c = sys::shell(line);
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(h) = sys::home() {
         c.current_dir(h);
     }
     match c.status() {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(match s.code() {
-            Some(127) => "there's no such program".into(),
+            Some(127 | 9009) => "there's no such program".into(),
             Some(n) => format!("it ended with error {n}"),
             None => "it was stopped".into(),
         }),

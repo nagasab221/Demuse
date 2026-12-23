@@ -1106,8 +1106,10 @@ impl Torrents {
             fs::create_dir_all(&j.dest).map_err(|e| disk_error(&e, &j.dest))?;
         }
         // libtorrent only takes a path from the folder it saves to. Going up too
-        // far does no harm.
-        let parts = format!("{}{}", "../".repeat(40), self.store.dir.join("parts").display().to_string().trim_start_matches('/'));
+        // far does no harm. The one for Windows was taught to take a whole one,
+        // as there's no way up to another drive.
+        let parts = self.store.dir.join("parts").display().to_string();
+        let parts = if cfg!(windows) { parts } else { format!("{}{}", "../".repeat(40), parts.trim_start_matches('/')) };
         let mut more = j.trackers.clone();
         if !info.private {
             more.extend(meta::for_all(set));
@@ -1335,7 +1337,7 @@ impl Torrents {
                     // libtorrent counts whole pieces, which can reach into files that aren't wanted.
                     s.j.done = t.many("done").min(s.j.size);
                 }
-                if matches!(state, 4 | 5) && t.on("finished") && !s.recheck && t.many("done") >= t.many("wanted") {
+                if matches!(state, 4 | 5) && t.on("written") && !s.recheck && t.many("done") >= t.many("wanted") {
                     self.finish(g, i, &set);
                     continue;
                 }
@@ -1612,10 +1614,7 @@ fn clear(g: Gone) {
     meta::sweep(&g.files, &g.dest);
 }
 
-fn drive(p: &Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    p.ancestors().find_map(|a| fs::metadata(a).ok()).map(|m| m.dev())
-}
+use crate::sys::drive;
 
 fn list(l: &[String]) -> Vec<Value> {
     l.iter().map(|t| Value::from(t.as_str())).collect()

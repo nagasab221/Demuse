@@ -1,91 +1,102 @@
-//! Puts files in the trash the way every Linux desktop does, so that they can
-//! be brought back from there.
+//! Puts files in the trash the way every Linux desktop does, or into Windows'
+//! Recycle Bin, so that they can be brought back from there.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-/// Moves a file or folder to the trash of the drive that it's on.
-pub fn put(what: &Path) -> io::Result<()> {
-    let home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")));
-    put_in(what, home.map(|h| h.join("Trash")))
-}
+#[cfg(windows)]
+pub use crate::sys::recycle as put;
+#[cfg(not(windows))]
+pub use desktop::put;
 
-fn put_in(what: &Path, home: Option<PathBuf>) -> io::Result<()> {
-    let odd = || io::Error::new(io::ErrorKind::InvalidInput, "that can't go to the trash");
-    let (parent, name) = (what.parent().ok_or_else(odd)?.canonicalize()?, what.file_name().ok_or_else(odd)?);
-    let at = parent.join(name);
-    let dev = fs::symlink_metadata(&at)?.dev();
-    if fs::metadata(&parent)?.dev() != dev {
-        return Err(odd()); // a drive itself
+#[cfg(not(windows))]
+mod desktop {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::io::{self, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::path::{Path, PathBuf};
+
+    /// Moves a file or folder to the trash of the drive that it's on.
+    pub fn put(what: &Path) -> io::Result<()> {
+        let home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")));
+        put_in(what, home.map(|h| h.join("Trash")))
     }
-    let mut trash = None;
-    if let Some(h) = home {
-        private(&h)?;
-        if fs::metadata(&h)?.dev() == dev {
-            trash = Some((h, at.clone()));
+
+    pub(super) fn put_in(what: &Path, home: Option<PathBuf>) -> io::Result<()> {
+        let odd = || io::Error::new(io::ErrorKind::InvalidInput, "that can't go to the trash");
+        let (parent, name) = (what.parent().ok_or_else(odd)?.canonicalize()?, what.file_name().ok_or_else(odd)?);
+        let at = parent.join(name);
+        let dev = fs::symlink_metadata(&at)?.dev();
+        if fs::metadata(&parent)?.dev() != dev {
+            return Err(odd()); // a drive itself
         }
-    }
-    let (trash, says) = match trash {
-        Some(t) => t,
-        None => {
-            // Another drive has a trash of its own at its top.
-            let top = parent.ancestors().take_while(|d| fs::metadata(d).is_ok_and(|m| m.dev() == dev)).last().ok_or_else(odd)?;
-            let uid = unsafe { libc::getuid() };
-            let shared = top.join(".Trash");
-            let good = fs::symlink_metadata(&shared).is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0);
-            let t = if good { shared.join(uid.to_string()) } else { top.join(format!(".Trash-{uid}")) };
-            private(&t)?;
-            (t, at.strip_prefix(top).map_err(|_| odd())?.to_path_buf())
+        let mut trash = None;
+        if let Some(h) = home {
+            private(&h)?;
+            if fs::metadata(&h)?.dev() == dev {
+                trash = Some((h, at.clone()));
+            }
         }
-    };
-    let (files, info) = (trash.join("files"), trash.join("info"));
-    private(&files)?;
-    private(&info)?;
-    let words = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", escaped(says.as_os_str()), crate::fmt::stamp(crate::now()));
-    for n in 1.. {
-        let called = if n == 1 { name.to_os_string() } else { numbered(name, n) };
-        let mut note = called.clone();
-        note.push(".trashinfo");
-        let note = info.join(note);
-        // Whoever makes the note has the name.
-        let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&note) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+        let (trash, says) = match trash {
+            Some(t) => t,
+            None => {
+                // Another drive has a trash of its own at its top.
+                let top = parent.ancestors().take_while(|d| fs::metadata(d).is_ok_and(|m| m.dev() == dev)).last().ok_or_else(odd)?;
+                let uid = unsafe { libc::getuid() };
+                let shared = top.join(".Trash");
+                let good = fs::symlink_metadata(&shared).is_ok_and(|m| m.is_dir() && m.mode() & 0o1000 != 0);
+                let t = if good { shared.join(uid.to_string()) } else { top.join(format!(".Trash-{uid}")) };
+                private(&t)?;
+                (t, at.strip_prefix(top).map_err(|_| odd())?.to_path_buf())
+            }
         };
-        let to = files.join(&called);
-        if fs::symlink_metadata(&to).is_ok() {
-            let _ = fs::remove_file(&note);
-            continue;
+        let (files, info) = (trash.join("files"), trash.join("info"));
+        private(&files)?;
+        private(&info)?;
+        let words = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", escaped(says.as_os_str()), crate::fmt::stamp(crate::now()));
+        for n in 1.. {
+            let called = if n == 1 { name.to_os_string() } else { numbered(name, n) };
+            let mut note = called.clone();
+            note.push(".trashinfo");
+            let note = info.join(note);
+            // Whoever makes the note has the name.
+            let mut f = match fs::OpenOptions::new().write(true).create_new(true).open(&note) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let to = files.join(&called);
+            if fs::symlink_metadata(&to).is_ok() {
+                let _ = fs::remove_file(&note);
+                continue;
+            }
+            let done = f.write_all(words.as_bytes()).and_then(|_| fs::rename(&at, &to));
+            if done.is_err() {
+                let _ = fs::remove_file(&note);
+            }
+            return done;
         }
-        let done = f.write_all(words.as_bytes()).and_then(|_| fs::rename(&at, &to));
-        if done.is_err() {
-            let _ = fs::remove_file(&note);
-        }
-        return done;
+        unreachable!()
     }
-    unreachable!()
-}
 
-fn private(d: &Path) -> io::Result<()> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(d)
-}
+    fn private(d: &Path) -> io::Result<()> {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(d)
+    }
 
-/// `film.mkv` as `film 2.mkv`; long names lose some of their middle.
-fn numbered(name: &OsStr, n: usize) -> std::ffi::OsString {
-    let p = Path::new(name);
-    let (mut stem, ext) = (p.file_stem().unwrap_or(name).to_string_lossy().into_owned(), p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default());
-    while stem.len() + ext.len() > 230 && stem.pop().is_some() {}
-    format!("{stem} {n}{ext}").into()
-}
+    /// `film.mkv` as `film 2.mkv`; long names lose some of their middle.
+    fn numbered(name: &OsStr, n: usize) -> std::ffi::OsString {
+        let p = Path::new(name);
+        let (mut stem, ext) = (p.file_stem().unwrap_or(name).to_string_lossy().into_owned(), p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default());
+        while stem.len() + ext.len() > 230 && stem.pop().is_some() {}
+        format!("{stem} {n}{ext}").into()
+    }
 
-fn escaped(p: &OsStr) -> String {
-    p.as_bytes().iter().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(b) { (*b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    fn escaped(p: &OsStr) -> String {
+        p.as_bytes().iter().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(b) { (*b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    }
 }
 
 /// Folders in place of what's in them, wherever nothing else is. `may` says
@@ -115,6 +126,8 @@ pub fn gather(all: Vec<PathBuf>, may: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
+    use super::desktop::put_in;
     use super::*;
 
     fn place(name: &str) -> PathBuf {
@@ -123,6 +136,7 @@ mod tests {
         d
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn goes_where_it_can_be_found_again() {
         let d = place("put");

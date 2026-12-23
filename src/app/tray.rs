@@ -8,15 +8,20 @@ use crate::fmt;
 use crate::power::Power;
 use crate::single;
 use eframe::egui;
-use ksni::blocking::TrayMethods;
-use ksni::menu::{CheckmarkItem, StandardItem};
-use ksni::{Icon, MenuItem, OfflineReason, ToolTip};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(not(windows))]
+#[path = "tray_linux.rs"]
+mod icon;
+#[cfg(windows)]
+#[path = "tray_windows.rs"]
+mod icon;
+use icon::Icon;
 
 const ICONS: [&[u8]; 3] = [include_bytes!("../../assets/demuse-32.png"), include_bytes!("../../assets/demuse-48.png"), include_bytes!("../../assets/demuse-128.png")];
 
@@ -53,18 +58,57 @@ impl Post {
     }
 }
 
-struct Tray {
-    post: Post,
-    icons: Vec<Icon>,
-    shown: Arc<AtomicBool>,
+/// Does what's picked from the icon's menu.
+#[derive(Clone)]
+pub(super) struct Hand {
+    pub post: Post,
     parts: Parts,
-    now: Now,
+}
+
+/// What can be picked there.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Pick {
+    Open,
+    Pause(bool),
+    Snail,
+    /// Nothing happens once everything has finished, after all.
+    Stay,
+    Quit,
+}
+
+impl Hand {
+    pub fn now(&self) -> Now {
+        Now::of(&brief(&self.parts), self.parts.eng.with_settings(|s| s.snail))
+    }
+
+    pub fn toggle(&self) {
+        self.post.send(Msg::Toggle);
+    }
+
+    pub fn does(&self, p: Pick) {
+        let x = &self.parts;
+        match p {
+            Pick::Open => self.post.send(Msg::Open(String::new())),
+            Pick::Quit => self.post.send(Msg::Quit),
+            Pick::Stay => x.eng.set_power(None),
+            Pick::Snail => x.eng.set(|s| s.snail = !s.snail),
+            Pick::Pause(on) => {
+                x.eng.pause_all(on);
+                x.vids.pause_all(on);
+                x.files.pause_all(on);
+                x.torrents.pause_all(on);
+            }
+        }
+        if let Some(c) = &*self.post.ctx.lock().unwrap_or_else(|p| p.into_inner()) {
+            c.request_repaint();
+        }
+    }
 }
 
 /// What the icon currently says.
 #[derive(Clone, PartialEq, Default)]
-struct Now {
-    tip: String,
+pub(super) struct Now {
+    pub tip: String,
     paused: bool,
     /// There's something to pause.
     busy: bool,
@@ -83,62 +127,22 @@ impl Now {
         };
         Now { tip, paused: b.paused, busy: b.files > 0, power: b.power, snail }
     }
-}
 
-impl ksni::Tray for Tray {
-    fn id(&self) -> String {
-        "demuse".into()
-    }
-    fn title(&self) -> String {
-        "Demuse".into()
-    }
-    fn tool_tip(&self) -> ToolTip {
-        ToolTip { title: "Demuse".into(), description: self.now.tip.clone(), ..Default::default() }
-    }
-    fn icon_pixmap(&self) -> Vec<Icon> {
-        self.icons.clone()
-    }
-    fn activate(&mut self, _x: i32, _y: i32) {
-        self.post.send(Msg::Toggle);
-    }
-    fn menu(&self) -> Vec<MenuItem<Self>> {
-        let item = |label: &str, icon: &str, act: fn(&mut Self)| StandardItem { label: label.into(), icon_name: icon.into(), activate: Box::new(act), ..Default::default() }.into();
-        let mut menu = vec![item("Open Demuse", "window", |t| t.post.send(Msg::Open(String::new())))];
-        if self.now.paused {
-            menu.push(item("Resume downloads", "media-playback-start", |t| t.pause(false)));
-        } else if self.now.busy {
-            menu.push(item("Pause downloads", "media-playback-pause", |t| t.pause(true)));
+    /// The menu: what each line says, whether it has a tick, and what it does.
+    /// `None` is a line between two groups.
+    pub fn menu(&self) -> Vec<Option<(&'static str, Option<bool>, Pick)>> {
+        let mut m = vec![Some(("Open Demuse", None, Pick::Open))];
+        if self.paused {
+            m.push(Some(("Resume downloads", None, Pick::Pause(false))));
+        } else if self.busy {
+            m.push(Some(("Pause downloads", None, Pick::Pause(true))));
         }
-        menu.push(CheckmarkItem { label: "Snail mode".into(), checked: self.now.snail, activate: Box::new(|t: &mut Self| { t.parts.eng.set(|s| s.snail = !s.snail); t.refresh() }), ..Default::default() }.into());
-        if let Some(x) = self.now.power {
-            menu.push(item(x.not(), "dialog-cancel", |t| t.parts.eng.set_power(None)));
+        m.push(Some(("Snail mode", Some(self.snail), Pick::Snail)));
+        if let Some(x) = self.power {
+            m.push(Some((x.not(), None, Pick::Stay)));
         }
-        menu.extend([MenuItem::Separator, item("Quit", "application-exit", |t| t.post.send(Msg::Quit))]);
-        menu
-    }
-    fn watcher_online(&self) {
-        self.shown.store(true, Ordering::Relaxed);
-    }
-    fn watcher_offline(&self, _: OfflineReason) -> bool {
-        self.shown.store(false, Ordering::Relaxed);
-        true // at login the tray may come after us
-    }
-}
-
-impl Tray {
-    fn pause(&mut self, on: bool) {
-        self.parts.eng.pause_all(on);
-        self.parts.vids.pause_all(on);
-        self.parts.files.pause_all(on);
-        self.parts.torrents.pause_all(on);
-        self.refresh();
-    }
-
-    fn refresh(&mut self) {
-        self.now = Now::of(&brief(&self.parts), self.parts.eng.with_settings(|s| s.snail));
-        if let Some(c) = &*self.post.ctx.lock().unwrap_or_else(|p| p.into_inner()) {
-            c.request_repaint();
-        }
+        m.extend([None, Some(("Quit", None, Pick::Quit))]);
+        m
     }
 }
 
@@ -163,14 +167,14 @@ fn brief(p: &Parts) -> Brief {
 
 /// Keeps the icon's words current, and brings the window up before the
 /// computer sleeps or shuts down, so that can still be stopped.
-fn keep_current(tray: ksni::blocking::Handle<Tray>, parts: Parts, post: Post) {
+fn keep_current(tray: Icon, parts: Parts, post: Post) {
     let (mut said, mut warned) = (Now::default(), false);
     while !tray.is_closed() {
         let b = brief(&parts);
         let now = Now::of(&b, parts.eng.with_settings(|s| s.snail));
         if now != said {
             said = now.clone();
-            tray.update(move |t| t.now = now);
+            tray.update(now);
         }
         if b.power_in.is_some() && !warned {
             post.send(Msg::Open(String::new()));
@@ -185,7 +189,7 @@ fn keep_current(tray: ksni::blocking::Handle<Tray>, parts: Parts, post: Post) {
     }
 }
 
-fn icon(png: &[u8]) -> egui::IconData {
+fn picture(png: &[u8]) -> egui::IconData {
     eframe::icon_data::from_png_bytes(png).expect("a good picture")
 }
 
@@ -194,20 +198,15 @@ pub fn run(parts: Parts, link: Option<String>, inbox: single::Inbox, hidden: boo
     let (tx, rx) = channel();
     let post = Post { tx, ctx: Default::default() };
     let p = post.clone();
-    inbox.listen(move |link| p.send(Msg::Open(link)));
-    let argb = |png: &&[u8]| {
-        let i = icon(png);
-        Icon { width: i.width as i32, height: i.height as i32, data: i.rgba.chunks_exact(4).flat_map(|c| [c[3], c[0], c[1], c[2]]).collect() }
-    };
+    inbox.listen(move |link| p.send(if link == single::QUIT { Msg::Quit } else { Msg::Open(link) }));
     let shown = Arc::new(AtomicBool::new(true));
-    let tray = Tray { post: post.clone(), icons: ICONS.iter().map(argb).collect(), shown: shown.clone(), parts: parts.clone(), now: Now::of(&brief(&parts), parts.eng.with_settings(|s| s.snail)) };
-    let tray = tray.assume_sni_available(true).spawn();
+    let tray = Icon::start(Hand { post: post.clone(), parts: parts.clone() }, shown.clone());
     match &tray {
-        Ok(t) => {
+        Some(t) => {
             let (t, parts, p) = (t.clone(), parts.clone(), post.clone());
             std::thread::spawn(move || keep_current(t, parts, p));
         }
-        Err(_) => shown.store(false, Ordering::Relaxed),
+        None => shown.store(false, Ordering::Relaxed),
     }
 
     {
@@ -256,8 +255,8 @@ pub fn run(parts: Parts, link: Option<String>, inbox: single::Inbox, hidden: boo
         s.spawn(|| parts.torrents.shutdown());
     });
     parts.eng.shutdown();
-    if let Ok(t) = tray {
-        t.shutdown().wait();
+    if let Some(t) = tray {
+        t.close();
     }
     result
 }
@@ -267,7 +266,7 @@ fn options() -> eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Demuse")
             .with_app_id("demuse")
-            .with_icon(icon(ICONS[2]))
+            .with_icon(picture(ICONS[2]))
             .with_decorations(false)
             .with_inner_size([980.0, 640.0])
             .with_min_inner_size(super::LEAST),
@@ -338,8 +337,11 @@ impl App {
 
     /// Messages that came while the window is open.
     pub(super) fn poll_inbox(&mut self, ctx: &egui::Context) {
+        if cfg!(windows) && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
+            self.was_front = Some(Instant::now());
+        }
         while let Ok(m) = self.inbox.try_recv() {
-            let front = ctx.input(|i| i.viewport().focused == Some(true));
+            let front = self.in_front(ctx);
             let next = match m {
                 Msg::Open(link) => {
                     self.open_link_if_any(&link);
@@ -349,10 +351,26 @@ impl App {
                 Msg::Toggle => Some(Next::Reopen),
                 Msg::Quit => Some(Next::Quit),
             };
-            if let Some(n) = next {
-                self.leave(ctx, n);
+            match next {
+                // Elsewhere a window can be brought to the front as it is.
+                Some(Next::Reopen) if cfg!(windows) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Some(n) => self.leave(ctx, n),
+                None => {}
             }
         }
+    }
+
+    /// Whether this is the window that's being used. A click on the tray takes
+    /// that away for a moment on Windows.
+    fn in_front(&mut self, ctx: &egui::Context) -> bool {
+        let now = ctx.input(|i| i.viewport().focused == Some(true));
+        if now {
+            self.was_front = Some(Instant::now());
+        }
+        now || cfg!(windows) && self.was_front.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) && !ctx.input(|i| i.viewport().minimized == Some(true))
     }
 
     pub(super) fn leave(&mut self, ctx: &egui::Context, next: Next) {

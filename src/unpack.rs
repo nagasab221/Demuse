@@ -1,6 +1,7 @@
 //! Extracting archives. An archive is only deleted once everything in it is
 //! safely on the disk, and nothing that's there already is written over.
 
+use crate::sys::{self, program, settle};
 use crate::engine::store::{Status, Store};
 use crate::pace::Pace;
 use crate::engine::{disk_error, free_space, spawn, Engine, Stage};
@@ -70,7 +71,7 @@ fn parse(name: &str) -> Option<(&str, Kind, u32)> {
 
 /// Whether that's an archive, or a part of one, by its name or path.
 pub fn is_archive(name: &str) -> bool {
-    parse(name.rsplit('/').next().unwrap_or(name)).is_some()
+    parse(name.rsplit(if cfg!(windows) { &['/', '\\'][..] } else { &['/'][..] }).next().unwrap_or(name)).is_some()
 }
 
 /// Whether two names are parts of one archive.
@@ -160,11 +161,6 @@ impl Meter {
     }
 }
 
-/// How much a program has written so far.
-fn written(pid: u32) -> Option<u64> {
-    fs::read_to_string(format!("/proc/{pid}/io")).ok()?.lines().find_map(|l| l.strip_prefix("wchar: ")?.parse().ok())
-}
-
 #[derive(PartialEq, Debug)]
 pub struct Done {
     pub folder: PathBuf,
@@ -172,10 +168,7 @@ pub struct Done {
     pub warning: Option<String>,
 }
 
-fn program(names: &[&str]) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    names.iter().find_map(|n| std::env::split_paths(&path).map(|d| d.join(n)).find(|p| p.is_file()))
-}
+const NEEDS_7ZIP: &str = if cfg!(windows) { "This needs 7-Zip, which should have come with Demuse. Installing Demuse again brings it back" } else { "This needs the program 7-Zip (package 7zip)" };
 
 struct Listing {
     size: u64,
@@ -212,7 +205,7 @@ fn locked(out: &str) -> bool {
 }
 
 fn list(seven: &Path, a: &Archive, password: &str) -> Result<Listing, Trouble> {
-    let o = Command::new(seven).args(["l", "-slt", "-ba", &format!("-p{password}"), "--"]).arg(&a.first).stdin(Stdio::null()).output().map_err(|e| Trouble::Failed(format!("7-Zip doesn't start: {e}")))?;
+    let o = sys::quiet(&mut Command::new(seven)).args(["l", "-slt", "-ba", &format!("-p{password}"), "--"]).arg(&a.first).stdin(Stdio::null()).output().map_err(|e| Trouble::Failed(format!("7-Zip doesn't start: {e}")))?;
     let (out, err) = (text(&o.stdout), text(&o.stderr));
     if o.status.code() != Some(0) && (locked(&out) || locked(&err)) {
         return Err(Trouble::Password);
@@ -244,9 +237,26 @@ fn list(seven: &Path, a: &Archive, password: &str) -> Result<Listing, Trouble> {
 /// progress, or else what it writes. It's also stopped when less than `least`
 /// is free where it works: other downloads need space too, and not every
 /// archive tells how large it gets.
-fn run(mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBool, (work, least): (&Path, u64)) -> Result<(i32, String), Trouble> {
+fn run(c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBool, at: (&Path, u64)) -> Result<(i32, String), Trouble> {
+    run_after(None, c, feed, meter, cancel, at)
+}
+
+/// The same, with another program in front that turns what's fed into
+/// something the main one can read.
+fn run_after(front: Option<Command>, mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBool, (work, least): (&Path, u64)) -> Result<(i32, String), Trouble> {
     c.stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| Trouble::Failed(format!("The program for extracting doesn't start: {e}")))?;
+    let missing = |e: std::io::Error| Trouble::Failed(format!("The program for extracting doesn't start: {e}"));
+    let mut front = match front {
+        Some(mut f) => {
+            let mut p = sys::spawn(f.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())).map_err(missing)?;
+            c.stdin(Stdio::from(p.stdout.take().expect("piped")));
+            Some(p)
+        }
+        None => None,
+    };
+    let mut child = sys::spawn(&mut c).map_err(missing)?;
+    // Holds on to its end of the front one's output otherwise.
+    drop(c);
     let (mut out, err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
     let (stop, fed) = (AtomicBool::new(false), feed.is_some());
     std::thread::scope(|s| {
@@ -256,7 +266,7 @@ fn run(mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBoo
                 // "x name" is a file that came out, with ": " and what's wrong
                 // with it, if anything is.
                 let file = fed && line.starts_with(b"x ");
-                if file && !line.ends_with(b"/\n") {
+                if file && !line.trim_ascii_end().ends_with(b"/") {
                     meter.told.fetch_add(1, Ordering::Relaxed);
                 }
                 if said.len() < 64 * 1024 && (!file || line.windows(2).any(|w| w == b": ")) {
@@ -282,7 +292,8 @@ fn run(mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBoo
                 }
             }
         });
-        if let (Some(mut f), Some(mut to)) = (feed, child.stdin.take()) {
+        let entrance = match &mut front { Some(f) => f.stdin.take(), None => child.stdin.take() };
+        if let (Some(mut f), Some(mut to)) = (feed, entrance) {
             let stop = &stop;
             s.spawn(move || {
                 let (mut b, mut sent) = (vec![0u8; 256 * 1024], 0u64);
@@ -298,21 +309,25 @@ fn run(mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBoo
         }
         let end = loop {
             if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
+                child.end();
                 let _ = child.wait();
                 stop.store(true, Ordering::Relaxed);
                 break Err(Trouble::Cancelled);
             }
             if let Some(free) = free_space(work).filter(|f| *f < least) {
-                let _ = child.kill();
+                child.end();
                 let _ = child.wait();
                 stop.store(true, Ordering::Relaxed);
                 break Err(Trouble::Failed(format!("Stopped extracting, as only {} is left on the disk. The archive was kept.", crate::fmt::size(free))));
             }
             match child.try_wait() {
-                Ok(Some(st)) => break Ok(st.code().unwrap_or(-1)),
+                Ok(Some(st)) => {
+                    // What the front one found wrong is wrong with all of it.
+                    let first = front.as_mut().map_or(0, |f| f.wait().ok().and_then(|s| s.code()).unwrap_or(-1));
+                    break Ok(if first != 0 { -1 } else { st.code().unwrap_or(-1) });
+                }
                 Ok(None) => {
-                    if let Some(n) = written(child.id()).filter(|_| !fed) {
+                    if let Some(n) = child.written().filter(|_| !fed) {
                         meter.reach(n);
                     }
                     std::thread::sleep(Duration::from_millis(40));
@@ -336,14 +351,10 @@ struct Got {
 
 /// Counts files, and makes sure that every folder can be moved and removed.
 fn tame(dir: &Path) -> std::io::Result<Got> {
-    use std::os::unix::fs::PermissionsExt;
     let mut n = Got::default();
     for f in fs::read_dir(dir)?.flatten() {
         if f.file_type()?.is_dir() {
-            let mode = f.metadata()?.permissions().mode();
-            if mode & 0o700 != 0o700 {
-                fs::set_permissions(f.path(), fs::Permissions::from_mode(mode | 0o700))?;
-            }
+            sys::unlock(&f.path())?;
             let i = tame(&f.path())?;
             n = Got { files: n.files + i.files, bytes: n.bytes + i.bytes, links: n.links + i.links };
         } else {
@@ -353,14 +364,6 @@ fn tame(dir: &Path) -> std::io::Result<Got> {
         }
     }
     Ok(n)
-}
-
-/// Waits until everything on a folder's drive is really written.
-fn settle(dir: &Path) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let f = fs::File::open(dir)?;
-    // Only takes the open folder's number.
-    if unsafe { libc::syncfs(f.as_raw_fd()) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Compares what's in a gzip file with its checksum, which tar doesn't do:
@@ -413,7 +416,7 @@ pub fn unpack(a: &Archive, password: &str, meter: &Meter, cancel: &AtomicBool, t
     let _ = fs::remove_dir_all(&work);
     let (folder, mut warning, got) = r?;
     // The archive goes only if all of it is where it's supposed to be.
-    if warning.is_none() && !(tame(&folder).is_ok_and(|g| g == got) && settle(dir).is_ok()) {
+    if warning.is_none() && !(tame(&folder).is_ok_and(|g| g == got) && settle(&folder).is_ok()) {
         warning = Some("Extracted, but the archive was kept, as the files couldn't be checked".into());
     }
     if warning.is_none() {
@@ -432,16 +435,27 @@ pub fn unpack(a: &Archive, password: &str, meter: &Meter, cancel: &AtomicBool, t
 fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, meter: &Meter, cancel: &AtomicBool, room: (&Path, u64), (files, bytes): (usize, u64)) -> Result<(Option<String>, Got), Trouble> {
     let work = room.0;
     let last = a.first.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let (code, said) = match (a.kind, seven) {
+    // Whether its checksum has been looked at along the way.
+    let mut sound = false;
+    let (code, said) = match (a.kind, seven.clone()) {
         (Kind::Tar, _) => {
             let p = program(&["bsdtar", "tar"]).ok_or(Trouble::Failed("This needs the program bsdtar".into()))?;
+            // Windows' tar is bsdtar, but not every version of it knows every
+            // way of compressing.
+            let packed = match last.as_str() { "gz" | "tgz" => "gzip", "xz" | "txz" => "xz", "bz2" | "tbz2" => "bzip2", "zst" | "tzst" => "zstd", _ => "" };
+            let front = seven.filter(|_| cfg!(windows) && !packed.is_empty()).map(|s| {
+                let mut f = Command::new(s);
+                f.args(["x", "-si", "-so", &format!("-t{packed}")]);
+                f
+            });
+            sound = front.is_some();
             let mut c = Command::new(&p);
             if p.ends_with("tar") {
                 // The common one has to be told how it's compressed.
                 c.args(match last.as_str() { "gz" | "tgz" => vec!["-z"], "xz" | "txz" => vec!["-J"], "bz2" | "tbz2" => vec!["-j"], "zst" | "tzst" => vec!["--zstd"], _ => vec![] });
             }
-            c.args([if p.ends_with("bsdtar") { "-xv" } else { "-x" }, "--no-same-owner", "-f", "-"]).current_dir(work);
-            run(c, Some(fs::File::open(&a.first).map_err(|e| Trouble::Failed(disk_error(&e, work)))?), meter, cancel, room)?
+            c.args([if p.ends_with("bsdtar") || cfg!(windows) { "-xv" } else { "-x" }, "--no-same-owner", "-f", "-"]).current_dir(work);
+            run_after(front, c, Some(fs::File::open(&a.first).map_err(|e| Trouble::Failed(disk_error(&e, work)))?), meter, cancel, room)?
         }
         (_, Some(p)) => {
             let mut c = Command::new(p);
@@ -451,18 +465,18 @@ fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, meter: &Meter, canc
             run(c, None, meter, cancel, room)?
         }
         (Kind::Rar | Kind::RarPart, None) => {
-            let p = program(&["unrar"]).ok_or(Trouble::Failed("This needs the program 7-Zip (package 7zip)".into()))?;
+            let p = program(&["unrar"]).ok_or(Trouble::Failed(NEEDS_7ZIP.into()))?;
             let mut c = Command::new(p);
             c.args(["x", "-y", "-or", "-idcdn"]).arg(if password.is_empty() { "-p-".to_string() } else { format!("-p{password}") }).arg("--").arg(&a.first).arg(work.join(""));
             run(c, None, meter, cancel, room)?
         }
         (Kind::Zip, None) if a.all.len() == 1 && password.is_empty() => {
-            let p = program(&["bsdtar"]).ok_or(Trouble::Failed("This needs the program 7-Zip (package 7zip)".into()))?;
+            let p = program(&["bsdtar"]).ok_or(Trouble::Failed(NEEDS_7ZIP.into()))?;
             let mut c = Command::new(p);
             c.args(["-x", "--no-same-owner", "-f"]).arg(&a.first).current_dir(work);
             run(c, None, meter, cancel, room)?
         }
-        _ => return Err(Trouble::Failed("This needs the program 7-Zip (package 7zip)".into())),
+        _ => return Err(Trouble::Failed(NEEDS_7ZIP.into())),
     };
     if code != 0 && locked(&said) {
         return Err(Trouble::Password);
@@ -471,7 +485,7 @@ fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, meter: &Meter, canc
         let why = complaint(&said);
         return Err(Trouble::Failed(format!("Couldn't be extracted, so the archive was kept: {why}")));
     }
-    if a.kind == Kind::Tar && matches!(last.as_str(), "gz" | "tgz") && !gzip_sound(&a.first, program(&["7z", "7zz", "7za"]).as_ref(), meter, cancel, work)? {
+    if a.kind == Kind::Tar && matches!(last.as_str(), "gz" | "tgz") && !sound && !gzip_sound(&a.first, program(&["7z", "7zz", "7za"]).as_ref(), meter, cancel, work)? {
         return Err(Trouble::Failed("Couldn't be extracted, so the archive was kept: it's damaged".into()));
     }
     meter.reach(u64::MAX);
@@ -498,7 +512,7 @@ fn put(a: &Archive, work: &Path) -> std::io::Result<PathBuf> {
         _ => (work.to_path_buf(), a.name.clone()),
     };
     let to = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name} ({n})"))).map(|n| dir.join(n)).find(|p| fs::symlink_metadata(p).is_err()).expect("some number is free");
-    fs::rename(from, &to)?;
+    sys::rename(&from, &to)?;
     Ok(to)
 }
 

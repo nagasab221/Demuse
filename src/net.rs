@@ -7,7 +7,6 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use base64::Engine as _;
@@ -355,7 +354,7 @@ impl Head {
 
 /// How much waits for us at most on a connection while everything crawls: with
 /// more, a server would see nothing move for minutes and hang up.
-const SIP: libc::c_int = 32 * 1024;
+const SIP: i32 = 32 * 1024;
 static SIPPING: AtomicBool = AtomicBool::new(false);
 
 /// For very slow downloads: small steps on every connection, new or open.
@@ -366,14 +365,12 @@ pub fn sip(on: bool) {
 /// Sets how much the system takes in before anyone asks for it.
 pub fn hold(s: &TcpStream, small: bool) {
     let n = if small { SIP } else { 4 << 20 };
-    unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, (&raw const n).cast(), size_of::<libc::c_int>() as u32) };
+    crate::sys::take_in(s, n);
 }
 
 /// How much has arrived that nobody has read yet.
 pub fn waiting_in(s: &TcpStream) -> usize {
-    let mut n: libc::c_int = 0;
-    unsafe { libc::ioctl(s.as_raw_fd(), libc::FIONREAD, &mut n) };
-    n.max(0) as usize
+    crate::sys::arrived(s)
 }
 
 pub struct Conn {

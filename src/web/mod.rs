@@ -970,6 +970,7 @@ impl Files {
             return Err(Trouble::Final(format!("Not enough space: needs {}, {} free", crate::fmt::size(need), crate::fmt::size(free))));
         }
         if size > 0 {
+            crate::sys::loose(&part.file);
             part.file.set_len(size).map_err(disk)?;
         }
         let _ = run.part.set(part.clone());

@@ -9,7 +9,6 @@ use demuse::video::{ytdlp::{Quality, Tools}, Videos, Wish};
 use demuse::web::{Files, Found};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -113,6 +112,8 @@ fn wait(what: &str, ok: impl Fn() -> bool) {
     }
 }
 
+mod stand_ins;
+
 #[test]
 fn files_and_videos_go_through_the_users_own_proxy() {
     let dir = std::env::temp_dir().join(format!("demuse-p-{}", std::process::id()));
@@ -122,8 +123,7 @@ fn files_and_videos_go_through_the_users_own_proxy() {
     let site = web(body.clone());
     let eng = Engine::start_with(Store::open(dir.join("data")).unwrap(), Api::at("http://127.0.0.1:1"), vec![], |_: &mut Settings| {}).unwrap();
     let files = Files::start_with(Store::open(dir.join("data/files")).unwrap(), eng.clone(), "/nowhere".into()).unwrap();
-    let t = |n: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(n);
-    let tools = Tools { ytdlp: t("fake-yt-dlp.py"), ffprobe: t("fake-ffprobe.py"), ffmpeg: "ffmpeg".into(), profile: Some("/nowhere".into()), ..Default::default() };
+    let tools = Tools { ytdlp: stand_ins::stand_in("fake-yt-dlp.py"), ffprobe: stand_ins::stand_in("fake-ffprobe.py"), ffmpeg: "ffmpeg".into(), profile: Some("/nowhere".into()), ..Default::default() };
     let vids = Videos::start_with(Store::open(dir.join("data")).unwrap(), eng.clone(), tools).unwrap();
     let no = AtomicBool::new(false);
     let p = Patience { cancel: &no, connect: Duration::from_secs(5), stall: Duration::from_secs(5) };

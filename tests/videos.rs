@@ -90,9 +90,11 @@ impl Drop for Bench {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
+mod stand_ins;
+use stand_ins::stand_in;
+
 fn tools() -> Tools {
-    let t = |n: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(n);
-    Tools { ytdlp: t("fake-yt-dlp.py"), ffprobe: t("fake-ffprobe.py"), ffmpeg: "ffmpeg".into(), profile: Some("/nowhere".into()), ..Default::default() }
+    Tools { ytdlp: stand_in("fake-yt-dlp.py"), ffprobe: stand_in("fake-ffprobe.py"), ffmpeg: "ffmpeg".into(), profile: Some("/nowhere".into()), ..Default::default() }
 }
 
 fn item(url: String, title: &str) -> Item { Item { url, title: title.into(), ..Default::default() } }

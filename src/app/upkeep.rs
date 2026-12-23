@@ -3,7 +3,7 @@
 
 use super::cards::{lines, Card, Cards};
 use super::*;
-use crate::trash;
+use crate::{sys, trash};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
@@ -121,14 +121,14 @@ impl App {
             }
             if let Some(first) = failed.first() {
                 let more = if failed.len() > 1 { format!(" ({} more couldn't either)", failed.len() - 1) } else { String::new() };
-                parts.eng.notify(format!("Couldn't move this to the trash: {first}{more}"));
+                parts.eng.notify(format!("Couldn't move this to {}: {first}{more}", sys::TRASH));
             }
         });
     }
 }
 
 fn dirs() -> Vec<PathBuf> {
-    std::env::var_os("HOME").map(|h| ["", "Downloads", "Videos", "Music", "Pictures", "Documents", "Desktop"].iter().map(|d| Path::new(&h).join(d)).collect()).unwrap_or_default()
+    sys::home().into_iter().flat_map(|h| ["", "Downloads", "Videos", "Music", "Pictures", "Documents", "Desktop"].map(|d| h.join(d))).chain(sys::Place::ALL.map(sys::place)).collect()
 }
 
 /// Takes what has finished long ago off the list. The files stay.

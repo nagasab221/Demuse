@@ -160,26 +160,19 @@ pub fn mono(size: f32) -> FontId {
 /// Fonts for Arabic, Hebrew, Japanese and others, as the system has them. They
 /// are large, so they're only mapped, and read once such a letter turns up.
 fn other_scripts() -> Vec<(&'static [u8], u32)> {
-    let want = ["Noto Sans Arabic,sans:lang=ar", "Noto Sans Hebrew,sans:lang=he", "Noto Sans CJK JP,sans:lang=ja", "Noto Sans CJK SC,sans:lang=zh-cn", "Noto Sans CJK KR,sans:lang=ko", "Noto Sans Devanagari,sans:lang=hi", "Noto Sans Thai,sans:lang=th", "Noto Sans Bengali,sans:lang=bn"];
-    let asked: Vec<_> = want.iter().map(|w| std::process::Command::new("fc-match").args(["-f", "%{file}\n%{index}", w]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()).collect();
-    let mut seen: Vec<String> = vec![];
+    let mut seen = vec![];
     let mut out = vec![];
-    for c in asked.into_iter().flatten() {
-        let Ok(o) = c.wait_with_output() else { continue };
-        let s = String::from_utf8_lossy(&o.stdout).into_owned();
-        let Some((file, index)) = s.split_once('\n') else { continue };
-        if seen.contains(&s) {
+    for (file, index) in crate::sys::fonts() {
+        if seen.contains(&(file.clone(), index)) {
             continue;
         }
-        let Ok(f) = std::fs::File::open(file) else { continue };
+        let Ok(f) = std::fs::File::open(&file) else { continue };
         // Installed fonts are replaced when they're updated, not written to.
         let Ok(map) = (unsafe { memmap2::Mmap::map(&f) }) else { continue };
         let known = matches!(map.get(..4), Some([0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf"));
-        // The upper half says which variant of a variable font it is.
-        let index = index.trim().parse::<u32>().unwrap_or(0) & 0xffff;
         if known && (index == 0 || map.starts_with(b"ttcf")) {
             out.push((&*Box::leak(Box::new(map)) as &'static [u8], index));
-            seen.push(s);
+            seen.push((file, index));
         }
     }
     out

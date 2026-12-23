@@ -2,6 +2,7 @@
 //! progress, and proxies that worked.
 
 use crate::convert::{Format, Kind};
+use crate::sys::{self, Place};
 use crate::mega::crypto::{b64, to_b64, FileKey};
 use crate::order::{Order, Sort, SortBy};
 use crate::video::extra::{Sponsors, Voice};
@@ -11,7 +12,6 @@ use crate::net::Own;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -215,9 +215,8 @@ pub enum Encrypt {
 
 impl Default for Settings {
     fn default() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
         Settings {
-            dest: home.join("Downloads"),
+            dest: sys::place(Place::Downloads),
             max_files: 3,
             conns_per_file: 6,
             proxy_conns: 48,
@@ -238,7 +237,7 @@ impl Default for Settings {
             sort: Sort::default(),
             pane: 206,
             pane_open: true,
-            video_dest: home.join("Videos"),
+            video_dest: sys::place(Place::Videos),
             max_videos: 2,
             videos_paused: false,
             video_quality: Quality::Lines(1080),
@@ -251,13 +250,13 @@ impl Default for Settings {
             video_common: true,
             login: false,
             browser: String::new(),
-            file_dest: home.join("Downloads"),
+            file_dest: sys::place(Place::Downloads),
             hub_dest: None,
             recent: vec![],
             max_downloads: 3,
             conns_per_download: 8,
             downloads_paused: false,
-            torrent_dest: home.join("Downloads"),
+            torrent_dest: sys::place(Place::Downloads),
             max_torrents: 3,
             torrents_paused: false,
             share: Share::Never,
@@ -404,8 +403,7 @@ impl Store {
     pub fn open(dir: PathBuf) -> io::Result<Store> {
         fs::create_dir_all(dir.join("progress"))?;
         // The queue holds decryption keys; keep it to this user.
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        sys::lock_up(&dir);
         Ok(Store { dir })
     }
 
@@ -413,10 +411,7 @@ impl Store {
         if let Some(d) = std::env::var_os("DEMUSE_DATA") {
             return d.into();
         }
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
-            .join("demuse")
+        sys::data().join("demuse")
     }
 
     /// Replaces a file in one step, so a crash leaves the old or the new one.
@@ -424,10 +419,11 @@ impl Store {
         let path = self.dir.join(name);
         let tmp = path.with_extension("tmp");
         // Some of it is nobody else's business.
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let mut f = sys::private(fs::OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
-        fs::rename(tmp, path)
+        drop(f);
+        sys::rename(&tmp, &path)
     }
 
     pub fn read(&self, name: &str) -> Option<Vec<u8>> {
@@ -492,6 +488,11 @@ pub fn safe_name(name: &str) -> String {
         .map(|c| if c.is_control() || matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
         .collect();
     s = s.trim().trim_end_matches('.').to_string();
+    // Windows takes these for devices, whatever comes after a dot.
+    let first = s.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    if cfg!(windows) && (matches!(first.as_str(), "CON" | "PRN" | "AUX" | "NUL") || first.len() == 4 && (first.starts_with("COM") || first.starts_with("LPT")) && first.ends_with(|c: char| c.is_ascii_digit())) {
+        s.insert(0, '_');
+    }
     if s.is_empty() || s == "." || s == ".." {
         return "unnamed".into();
     }

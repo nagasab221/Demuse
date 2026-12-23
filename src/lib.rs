@@ -5,6 +5,7 @@ pub mod convert;
 pub mod engine;
 pub mod fmt;
 #[cfg(feature = "gui")]
+#[cfg_attr(windows, path = "install_windows.rs")]
 pub mod install;
 pub mod login;
 pub mod mega;
@@ -13,6 +14,7 @@ pub mod order;
 pub mod power;
 #[cfg(feature = "gui")]
 pub mod single;
+pub mod sys;
 #[cfg(feature = "gui")]
 pub mod ui;
 pub mod torrent;

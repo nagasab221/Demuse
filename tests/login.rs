@@ -1,5 +1,6 @@
 //! A login from the browser, alone in its own process as it needs a home
-//! folder of its own.
+//! folder of its own. Its stand-in for yt-dlp is a shell script.
+#![cfg(not(windows))]
 
 use demuse::engine::store::{Status, Store};
 use demuse::engine::Engine;
