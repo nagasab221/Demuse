@@ -19,21 +19,22 @@ get() {
     mv "$1.part" "$1"
 }
 
+P=
 LLVM=20261215
-get llvm.tar.xz 7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM/llvm-mingw-$LLVM-ucrt-ubuntu-22.04-x86_64.tar.xz" &
+get llvm.tar.xz 7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM/llvm-mingw-$LLVM-ucrt-ubuntu-22.04-x86_64.tar.xz" & P="$P $!"
 SSL=3.5.10
-get openssl.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03 "https://github.com/openssl/openssl/releases/download/openssl-$SSL/openssl-$SSL.tar.gz" &
+get openssl.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03 "https://github.com/openssl/openssl/releases/download/openssl-$SSL/openssl-$SSL.tar.gz" & P="$P $!"
 LT=2.1.3
-get libtorrent.tar.gz de05681acc564651211b4351af7d633a7a225587f0604611d657729dec299ae6 "https://github.com/arvidn/libtorrent/releases/download/v$LT/libtorrent-rasterbar-$LT.tar.gz" &
-get 7z.exe 9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe" &
+get libtorrent.tar.gz de05681acc564651211b4351af7d633a7a225587f0604611d657729dec299ae6 "https://github.com/arvidn/libtorrent/releases/download/v$LT/libtorrent-rasterbar-$LT.tar.gz" & P="$P $!"
+get 7z.exe 9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe" & P="$P $!"
 if [ "${1:-}" != small ]; then
-    get nsis.zip c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1 "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip" &
+    get nsis.zip c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1 "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip" & P="$P $!"
     # What videos and archives need. yt-dlp keeps itself up to date later on.
-    get yt-dlp.exe 4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6 "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe" &
-    get ffmpeg.7z 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z" &
-    get deno.zip a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d "https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip" &
+    get yt-dlp.exe 4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6 "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe" & P="$P $!"
+    get ffmpeg.7z 835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.7z" & P="$P $!"
+    get deno.zip a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d "https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip" & P="$P $!"
 fi
-for p in $(jobs -p); do wait "$p"; done
+for p in $P; do wait "$p"; done
 
 [ -x llvm/bin/x86_64-w64-mingw32-clang ] || { rm -rf llvm llvm.new; mkdir llvm.new; tar -xf llvm.tar.xz -C llvm.new --strip-components=1; mv llvm.new llvm; }
 PATH=$BASE/llvm/bin:$PATH
