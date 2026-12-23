@@ -220,6 +220,15 @@ Dict add(Session& s, bdecode_node const& d) {
     return out;
 }
 
+/// Whether a piece, or every complete one, is really in its files. libtorrent
+/// calls a piece its own as soon as the sum is right, which is a little earlier.
+bool written(lt::torrent_handle const& h, int piece) {
+    for (auto const& p : h.get_download_queue()) {
+        if (piece >= 0 ? static_cast<int>(p.piece_index) == piece : p.finished + p.writing >= p.blocks_in_piece) return false;
+    }
+    return true;
+}
+
 Dict status(Session& s) {
     using th = lt::torrent_handle;
     List list;
@@ -247,7 +256,7 @@ Dict status(Session& s) {
         o["known_seeds"] = std::max(t.list_seeds, t.num_complete);
         o["copies"] = std::int64_t(t.distributed_full_copies) * 1000 + t.distributed_fraction;
         o["seen"] = std::int64_t(t.last_seen_complete);
-        o["finished"] = t.is_finished ? 1 : 0;
+        o["finished"] = t.is_finished && written(t.handle, -1) ? 1 : 0;
         o["meta"] = t.has_metadata ? 1 : 0;
         o["unsaved"] = t.need_save_resume_data ? 1 : 0;
         o["shared_for"] = std::int64_t(lt::total_seconds(t.seeding_duration));
@@ -466,7 +475,8 @@ entry call(Session* s, bdecode_node const& d) {
         }
     } else if (what == "have") {
         Dict o;
-        o["have"] = h.have_piece(lt::piece_index_t(int(num(d, "piece")))) ? 1 : 0;
+        int const p = int(num(d, "piece"));
+        o["have"] = h.have_piece(lt::piece_index_t(p)) && written(h, p) ? 1 : 0;
         return o;
     } else if (what == "track") {
         std::set<std::string> have;

@@ -320,3 +320,59 @@ fn real_rars() {
     println!("{:?}", names(&d));
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// A torrent that's being shared stops that first, and nobody misses the
+/// archive afterwards.
+#[test]
+fn a_shared_torrent_is_extracted_too() {
+    use demuse::engine::store::Share;
+    use sha1::Digest;
+    let d = dir("torrent");
+    let a = stuff(&d);
+    std::fs::create_dir(d.join("down")).unwrap();
+    pack(&d.join("in"), &["7z", "a", "-mx1", "../down/Pack.zip", "Stuff"]);
+    let zip = std::fs::read(d.join("down/Pack.zip")).unwrap();
+    let sums: Vec<u8> = zip.chunks(65536).flat_map(|c| sha1::Sha1::digest(c).to_vec()).collect();
+    let mut tor = format!("d4:infod6:lengthi{}e4:name8:Pack.zip12:piece lengthi65536e6:pieces{}:", zip.len(), sums.len()).into_bytes();
+    tor.extend(sums);
+    tor.extend(b"ee");
+    let store = |sub: &str| Store::open(d.join("data").join(sub)).unwrap();
+    store("").write("settings.json", &serde_json::to_vec(&Settings { dest: d.join("m"), extract: true, share: Share::Forever, ..Default::default() }).unwrap()).unwrap();
+    let start = || {
+        let eng = Engine::start(store(""), Api::default()).unwrap();
+        let f = Files::start(store("files"), eng.clone()).unwrap();
+        let fixed = Dict::default().with("listen_interfaces", "127.0.0.1:0").with("enable_dht", false).with("enable_lsd", false).with("enable_upnp", false).with("enable_natpmp", false);
+        let t = Torrents::start_with(store("torrents"), eng.clone(), fixed).unwrap();
+        let u = Unpacker::start(store(""), eng.clone(), f.clone(), t.clone());
+        (eng, f, t, u)
+    };
+    let (eng, f, t, u) = start();
+    let id = t.add(demuse::torrent::New { torrent: Some(tor), dest: d.join("down"), ..Default::default() }).unwrap();
+    let row = |t: &Torrents| t.view().rows.into_iter().find(|r| r.j.id == id).unwrap();
+    let wait = |t: &Torrents, u: &Unpacker, what: &str, ok: &dyn Fn(&demuse::torrent::Row) -> bool| {
+        let s = Instant::now();
+        while !ok(&row(t)) { assert!(s.elapsed() < Duration::from_secs(15), "{what}: {:?} {:?}", row(t), u.view()); std::thread::sleep(Duration::from_millis(30)) }
+    };
+    wait(&t, &u, "isn't shared", &|r| r.j.sharing && r.running);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(row(&t).j.extracted.is_none() && d.join("down/Pack.zip").exists(), "by itself only once sharing is over");
+    u.add(List::Torrents, id, None);
+    wait(&t, &u, "isn't extracted", &|r| r.j.extracted.is_some());
+    let there = |r: demuse::torrent::Row| r.j.extracted == Some(d.join("down/Stuff")) && r.j.status.0 == Status::Done && !r.j.sharing && r.j.error.is_none();
+    assert!(there(row(&t)), "{:?}", row(&t));
+    assert!(std::fs::read(d.join("down/Stuff/a.bin")).unwrap() == a && names(&d.join("down")) == ["Stuff"]);
+    u.shutdown(); t.shutdown(); f.shutdown(); eng.shutdown();
+    let (eng, f, t, u) = start();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(there(row(&t)), "after a restart: {:?}", row(&t));
+    // Nothing that's told to it makes it look for the archive.
+    t.recheck(&[id]);
+    t.share(&[id], true);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(there(row(&t)), "{:?}", row(&t));
+    t.remove_with(&[id], true);
+    std::thread::sleep(Duration::from_millis(500));
+    println!("left after deleting with files: {:?}", names(&d.join("down")));
+    u.shutdown(); t.shutdown(); f.shutdown(); eng.shutdown();
+    std::fs::remove_dir_all(&d).unwrap();
+}

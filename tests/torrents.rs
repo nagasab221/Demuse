@@ -55,7 +55,8 @@ impl Demuse {
             store.write("settings.json", &serde_json::to_vec(&s).unwrap()).unwrap();
         }
         let eng = Engine::start(store, Api::default()).unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Not one that the system may give to somebody else in the meantime.
+        let port = std::iter::repeat_with(|| fastrand::u16(12_000..32_000)).find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()).unwrap();
         let fixed = Dict::default().with("listen_interfaces", format!("127.0.0.1:{port}").as_str()).with("enable_dht", false).with("enable_lsd", false).with("enable_upnp", false).with("enable_natpmp", false)
             .with("allow_multiple_connections_per_ip", true).with("min_reconnect_time", 1i64);
         let t = Torrents::start_with(Store::open(dir.join("data/torrents")).unwrap(), eng.clone(), fixed).unwrap();
@@ -83,7 +84,7 @@ impl Demuse {
         loop {
             let r = self.row(id);
             if f(&r) { return r }
-            assert!(t.elapsed() < Duration::from_secs(20), "{what}: {r:?}, {:?}", self.t.detail(id, Part::Peers).peers);
+            assert!(t.elapsed() < Duration::from_secs(20), "{what}: {r:?}, {:?}, port {}, {:?}", self.t.detail(id, Part::Peers).peers, self.t.view().port, self.t.view().deaf);
             std::thread::sleep(Duration::from_millis(40));
         }
     }

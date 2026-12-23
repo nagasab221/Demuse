@@ -1402,16 +1402,16 @@ impl Torrents {
             let _ = fs::remove_file(self.store.dir.join(SEEN));
             return;
         };
+        let seen: Option<(PathBuf, Vec<(PathBuf, u64)>)> = self.store.load(SEEN);
+        // What was there at the start isn't new.
+        let known = seen.filter(|s| s.0 == dir).map(|s| s.1);
         let Ok(all) = fs::read_dir(&dir) else { return };
         let there: Vec<(PathBuf, u64)> = all.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent"))).filter_map(|p| {
             let m = fs::metadata(&p).ok()?;
             let t = m.modified().ok()?;
-            // It may still be on its way.
-            (m.is_file() && t.elapsed().is_ok_and(|e| e > Duration::from_secs(1))).then(|| (p, t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())))
+            // A new one may still be on its way.
+            (m.is_file() && (known.is_none() || t.elapsed().is_ok_and(|e| e > Duration::from_secs(1)))).then(|| (p, t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())))
         }).collect();
-        let seen: Option<(PathBuf, Vec<(PathBuf, u64)>)> = self.store.load(SEEN);
-        // What was there at the start isn't new.
-        let known = seen.filter(|s| s.0 == dir).map(|s| s.1);
         if known.as_ref() == Some(&there) {
             return;
         }
