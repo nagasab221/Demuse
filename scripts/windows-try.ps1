@@ -61,7 +61,11 @@ Start-Process "$app\demuse.exe"; Start-Sleep 8
 Check "it runs" ((Running) -eq 1)
 Picture "desktop"
 $p = Start-Process "$app\demuse.exe" "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Test" -PassThru
-Check "a second start hands its link over" ($p.WaitForExit(15000) -and (Running) -eq 1)
+$over = $p.WaitForExit(15000)
+# One that has just ended is still counted for a moment.
+for ($i = 0; $i -lt 20 -and (Running) -ne 1; $i++) { Start-Sleep -Milliseconds 100 }
+Write-Host "      ended: $over, running: $(Running), looked again: $i"
+Check "a second start hands its link over" ($over -and (Running) -eq 1)
 Start-Sleep 3; Picture "magnet"
 Start-Process $Setup "/S" -Wait
 Check "it updates while it runs" ((Running) -eq 0 -and (Test-Path "$app\demuse.exe"))
