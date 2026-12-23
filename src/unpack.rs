@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -117,6 +117,25 @@ pub enum Trouble {
     Failed(String),
 }
 
+/// How far extracting is, in bytes. The size is 0 until it's known.
+#[derive(Default)]
+pub struct Meter {
+    pub done: AtomicU64,
+    pub size: AtomicU64,
+}
+
+impl Meter {
+    /// Counts what came out, but never backwards or past the end.
+    fn reach(&self, n: u64) {
+        self.done.fetch_max(n.min(self.size.load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
+}
+
+/// How much a program has written so far.
+fn written(pid: u32) -> Option<u64> {
+    fs::read_to_string(format!("/proc/{pid}/io")).ok()?.lines().find_map(|l| l.strip_prefix("wchar: ")?.parse().ok())
+}
+
 #[derive(PartialEq, Debug)]
 pub struct Done {
     pub folder: PathBuf,
@@ -190,12 +209,13 @@ fn list(seven: &Path, a: &Archive, password: &str) -> Result<Listing, Trouble> {
     if secret && password.is_empty() { Err(Trouble::Password) } else { Ok(l) }
 }
 
-/// Runs a program to its end, unless it's to stop. `heard` gets what it says.
-fn run(mut c: Command, feed: Option<fs::File>, part: &AtomicU32, cancel: &AtomicBool) -> Result<(i32, String), Trouble> {
+/// Runs a program to its end, unless it's to stop. What's fed to it counts as
+/// progress, or else what it writes.
+fn run(mut c: Command, feed: Option<fs::File>, meter: &Meter, cancel: &AtomicBool) -> Result<(i32, String), Trouble> {
     c.stdin(if feed.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| Trouble::Failed(format!("The program for extracting doesn't start: {e}")))?;
     let (mut out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
-    let stop = AtomicBool::new(false);
+    let (stop, fed) = (AtomicBool::new(false), feed.is_some());
     std::thread::scope(|s| {
         let said = s.spawn(move || {
             let mut b = vec![];
@@ -213,14 +233,14 @@ fn run(mut c: Command, feed: Option<fs::File>, part: &AtomicU32, cancel: &Atomic
                 for c in &b[..got] {
                     match c {
                         b'0'..=b'9' => n = Some((n.unwrap_or(0) * 10 + (c - b'0') as u32).min(1000)),
-                        b'%' => if let Some(p) = n.take().filter(|p| *p <= 100) { part.store(p, Ordering::Relaxed) },
+                        b'%' => if let Some(p) = n.take().filter(|p| *p <= 100 && !fed) { meter.reach(meter.size.load(Ordering::Relaxed) / 100 * p as u64) },
                         _ => n = None,
                     }
                 }
             }
         });
         if let (Some(mut f), Some(mut to)) = (feed, child.stdin.take()) {
-            let (size, stop) = (f.metadata().map_or(1, |m| m.len()).max(1), &stop);
+            let stop = &stop;
             s.spawn(move || {
                 let (mut b, mut sent) = (vec![0u8; 256 * 1024], 0u64);
                 while !stop.load(Ordering::Relaxed) {
@@ -229,7 +249,7 @@ fn run(mut c: Command, feed: Option<fs::File>, part: &AtomicU32, cancel: &Atomic
                         break;
                     }
                     sent += n as u64;
-                    part.store((sent * 100 / size) as u32, Ordering::Relaxed);
+                    meter.reach(sent);
                 }
             });
         }
@@ -242,7 +262,12 @@ fn run(mut c: Command, feed: Option<fs::File>, part: &AtomicU32, cancel: &Atomic
             }
             match child.try_wait() {
                 Ok(Some(st)) => break Ok(st.code().unwrap_or(-1)),
-                Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+                Ok(None) => {
+                    if let Some(n) = written(child.id()).filter(|_| !fed) {
+                        meter.reach(n);
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
                 Err(e) => break Err(Trouble::Failed(e.to_string())),
             }
         };
@@ -280,7 +305,7 @@ fn settle(dir: &Path) -> std::io::Result<()> {
 
 /// Extracts an archive into a new folder next to it, and then deletes it.
 /// `temp` hears of the folder it works in.
-pub fn unpack(a: &Archive, password: &str, part: &AtomicU32, cancel: &AtomicBool, temp: &dyn Fn(&Path)) -> Result<Done, Trouble> {
+pub fn unpack(a: &Archive, password: &str, meter: &Meter, cancel: &AtomicBool, temp: &dyn Fn(&Path)) -> Result<Done, Trouble> {
     let dir = a.first.parent().unwrap_or(Path::new("/"));
     let fail = |e: std::io::Error| Trouble::Failed(disk_error(&e, dir));
     let seven = program(&["7z", "7zz", "7za"]);
@@ -296,10 +321,12 @@ pub fn unpack(a: &Archive, password: &str, part: &AtomicU32, cancel: &AtomicBool
     if let Some(free) = free_space(dir).filter(|f| *f < size) {
         return Err(Trouble::Failed(format!("Not enough space to extract: needs {}, {} free", crate::fmt::size(size), crate::fmt::size(free))));
     }
+    meter.done.store(0, Ordering::Relaxed);
+    meter.size.store(size, Ordering::Relaxed);
     let work = dir.join(format!("{TEMP}{:08x}", fastrand::u32(..)));
     temp(&work);
     fs::create_dir(&work).map_err(fail)?;
-    let r = fill(a, seven, password, part, cancel, &work, files).and_then(|w| Ok((put(a, &work).map_err(fail)?, w)));
+    let r = fill(a, seven, password, meter, cancel, &work, files).and_then(|w| Ok((put(a, &work).map_err(fail)?, w)));
     let _ = fs::remove_dir_all(&work);
     let (folder, mut warning) = r?;
     if warning.is_none() {
@@ -313,7 +340,7 @@ pub fn unpack(a: &Archive, password: &str, part: &AtomicU32, cancel: &AtomicBool
 }
 
 /// Has a program extract into `work`; returns what it warned about.
-fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, part: &AtomicU32, cancel: &AtomicBool, work: &Path, files: usize) -> Result<Option<String>, Trouble> {
+fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, meter: &Meter, cancel: &AtomicBool, work: &Path, files: usize) -> Result<Option<String>, Trouble> {
     let last = a.first.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let (code, said) = match (a.kind, seven) {
         (Kind::Tar, _) => {
@@ -324,26 +351,26 @@ fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, part: &AtomicU32, c
                 c.args(match last.as_str() { "gz" | "tgz" => vec!["-z"], "xz" | "txz" => vec!["-J"], "bz2" | "tbz2" => vec!["-j"], "zst" | "tzst" => vec!["--zstd"], _ => vec![] });
             }
             c.args(["-x", "--no-same-owner", "-f", "-"]).current_dir(work);
-            run(c, Some(fs::File::open(&a.first).map_err(|e| Trouble::Failed(disk_error(&e, work)))?), part, cancel)?
+            run(c, Some(fs::File::open(&a.first).map_err(|e| Trouble::Failed(disk_error(&e, work)))?), meter, cancel)?
         }
         (_, Some(p)) => {
             let mut c = Command::new(p);
             let mut o = std::ffi::OsString::from("-o");
             o.push(work);
             c.args(["x", "-y", "-aou", "-bsp1", "-bso0"]).arg(o).arg(format!("-p{password}")).arg("--").arg(&a.first);
-            run(c, None, part, cancel)?
+            run(c, None, meter, cancel)?
         }
         (Kind::Rar | Kind::RarPart, None) => {
             let p = program(&["unrar"]).ok_or(Trouble::Failed("This needs the program 7-Zip (package 7zip)".into()))?;
             let mut c = Command::new(p);
             c.args(["x", "-y", "-or", "-idcdn"]).arg(if password.is_empty() { "-p-".to_string() } else { format!("-p{password}") }).arg("--").arg(&a.first).arg(work.join(""));
-            run(c, None, part, cancel)?
+            run(c, None, meter, cancel)?
         }
         (Kind::Zip, None) if a.all.len() == 1 && password.is_empty() => {
             let p = program(&["bsdtar"]).ok_or(Trouble::Failed("This needs the program 7-Zip (package 7zip)".into()))?;
             let mut c = Command::new(p);
             c.args(["-x", "--no-same-owner", "-f"]).arg(&a.first).current_dir(work);
-            run(c, None, part, cancel)?
+            run(c, None, meter, cancel)?
         }
         _ => return Err(Trouble::Failed("This needs the program 7-Zip (package 7zip)".into())),
     };
@@ -354,6 +381,7 @@ fn fill(a: &Archive, seven: Option<PathBuf>, password: &str, part: &AtomicU32, c
         let why = complaint(&said);
         return Err(Trouble::Failed(format!("Couldn't be extracted, so the archive was kept: {why}")));
     }
+    meter.reach(u64::MAX);
     let bad = |e: std::io::Error| Trouble::Failed(disk_error(&e, work));
     let got = tame(work).map_err(bad)?;
     if got < files {
@@ -388,11 +416,20 @@ pub enum List {
     Torrents,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Progress {
+    pub done: u64,
+    pub size: u64,
+    /// Bytes per second.
+    pub speed: f64,
+    /// Which of how many archives it is.
+    pub at: (usize, usize),
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum State {
     Waiting,
-    /// In percent.
-    Running(u32),
+    Running(Progress),
     Password,
     Failed(String),
 }
@@ -401,7 +438,6 @@ struct Task {
     at: (List, u64),
     state: State,
     password: String,
-    part: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -456,7 +492,7 @@ impl Unpacker {
             return;
         }
         t.retain(|t| t.at != at);
-        t.push(Task { at, state: State::Waiting, password: password.unwrap_or("").into(), part: Arc::default(), cancel: Arc::default() });
+        t.push(Task { at, state: State::Waiting, password: password.unwrap_or("").into(), cancel: Arc::default() });
     }
 
     /// Stops extracting; the archive stays as it was.
@@ -468,7 +504,7 @@ impl Unpacker {
     }
 
     pub fn view(&self) -> HashMap<(List, u64), State> {
-        self.lock().iter().map(|t| (t.at, if let State::Running(_) = t.state { State::Running(t.part.load(Ordering::Relaxed)) } else { t.state.clone() })).collect()
+        self.lock().iter().map(|t| (t.at, t.state.clone())).collect()
     }
 
     pub fn shutdown(&self) {
@@ -528,13 +564,13 @@ impl Unpacker {
 
     /// Does the next task; false if there's none.
     fn next(&self) -> bool {
-        let (at, password, part, cancel) = {
+        let (at, password, cancel) = {
             let mut t = self.lock();
             let Some(t) = t.iter_mut().find(|t| t.state == State::Waiting) else { return false };
-            t.state = State::Running(0);
-            (t.at, t.password.clone(), t.part.clone(), t.cancel.clone())
+            t.state = State::Running(Progress::default());
+            (t.at, t.password.clone(), t.cancel.clone())
         };
-        let end = self.work(at, &password, &part, &cancel);
+        let end = self.work(at, &password, &cancel);
         let mut t = self.lock();
         match end {
             Ok(()) | Err(Trouble::Cancelled) => t.retain(|t| t.at != at),
@@ -545,7 +581,7 @@ impl Unpacker {
         true
     }
 
-    fn work(&self, at: (List, u64), password: &str, part: &AtomicU32, cancel: &AtomicBool) -> Result<(), Trouble> {
+    fn work(&self, at: (List, u64), password: &str, cancel: &AtomicBool) -> Result<(), Trouble> {
         let gone = || Trouble::Failed("The file has gone".into());
         let archives = if at.0 == List::Torrents {
             // Nobody can be given what's about to be deleted.
@@ -563,19 +599,32 @@ impl Unpacker {
             }
             vec![i.path.clone()]
         };
-        let (n, mut last, mut warning) = (archives.len() as u32, None, None);
+        let (n, mut last, mut warning) = (archives.len(), None, None);
         for (k, path) in archives.iter().enumerate() {
             let a = find(path).map_err(Trouble::Failed)?;
-            let own = Arc::new(AtomicU32::new(0));
+            let own = Meter::default();
             let mut tries = vec![password.to_string()];
             if password.is_empty() {
                 tries.extend(self.known.lock().unwrap().iter().rev().cloned());
             }
             let over = AtomicBool::new(false);
             let end = std::thread::scope(|s| {
-                s.spawn(|| while !over.load(Ordering::Relaxed) {
-                    part.store((k as u32 * 100 + own.load(Ordering::Relaxed).min(99)) / n, Ordering::Relaxed);
-                    std::thread::sleep(Duration::from_millis(100));
+                s.spawn(|| {
+                    let (mut speed, mut before, mut t) = (0.0, 0, std::time::Instant::now());
+                    while !over.load(Ordering::Relaxed) {
+                        let (done, size) = (own.done.load(Ordering::Relaxed), own.size.load(Ordering::Relaxed));
+                        let secs = t.elapsed().as_secs_f64();
+                        if secs > 0.2 {
+                            let new = done.saturating_sub(before) as f64 / secs;
+                            // Steady after the first moments.
+                            speed = if speed == 0.0 { new } else { speed * 0.7 + new * 0.3 };
+                            (before, t) = (done, std::time::Instant::now());
+                        }
+                        if let Some(t) = self.lock().iter_mut().find(|t| t.at == at) {
+                            t.state = State::Running(Progress { done, size, speed, at: (k + 1, n) });
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 });
                 let mut end = Err(Trouble::Password);
                 for p in &tries {

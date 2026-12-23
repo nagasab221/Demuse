@@ -5,11 +5,11 @@ use demuse::engine::Engine;
 use demuse::mega::api::Api;
 use demuse::torrent::native::Dict;
 use demuse::torrent::Torrents;
-use demuse::unpack::{find, unpack, List, State, Trouble, Unpacker};
+use demuse::unpack::{find, unpack, List, Meter, State, Trouble, Unpacker};
 use demuse::web::Files;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 fn dir(name: &str) -> PathBuf {
@@ -30,7 +30,7 @@ fn pack(at: &Path, args: &[&str]) {
 }
 
 fn go(p: &Path, password: &str) -> Result<demuse::unpack::Done, Trouble> {
-    unpack(&find(p).map_err(Trouble::Failed)?, password, &AtomicU32::new(0), &AtomicBool::new(false), &|_| {})
+    unpack(&find(p).map_err(Trouble::Failed)?, password, &Meter::default(), &AtomicBool::new(false), &|_| {})
 }
 
 fn names(d: &Path) -> Vec<String> {
@@ -107,11 +107,42 @@ fn whatever_goes_wrong_the_archive_stays() {
     assert_eq!(go(&d.join("hidden.7z"), "guess"), Err(Trouble::Password));
     assert_eq!(go(&d.join("names.zip"), ""), Err(Trouble::Password));
     assert_eq!(go(&d.join("names.zip"), "guess"), Err(Trouble::Password));
-    let stopped = unpack(&find(&d.join("names.zip")).unwrap(), "secret", &AtomicU32::new(0), &AtomicBool::new(true), &|_| {});
+    let stopped = unpack(&find(&d.join("names.zip")).unwrap(), "secret", &Meter::default(), &AtomicBool::new(true), &|_| {});
     assert_eq!(stopped, Err(Trouble::Cancelled));
     assert_eq!(names(&d), before, "nothing gone, nothing left behind");
     assert_eq!(go(&d.join("hidden.7z"), "secret").unwrap().folder, d.join("Stuff"));
     assert_eq!(go(&d.join("names.zip"), "secret").unwrap().folder, d.join("Stuff (2)"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// What the bar shows goes from nothing to everything, whatever does the work.
+#[test]
+fn tells_how_far_it_is() {
+    let d = dir("meter");
+    std::fs::create_dir(d.join("in")).unwrap();
+    std::fs::write(d.join("in/big"), data(60 << 20, 5)).unwrap();
+    pack(&d.join("in"), &["7z", "a", "-mx1", "../a.7z", "big"]);
+    pack(&d.join("in"), &["tar", "-czf", "../b.tar.gz", "big"]);
+    for n in ["a.7z", "b.tar.gz"] {
+        let (m, over) = (Meter::default(), AtomicBool::new(false));
+        let seen = std::thread::scope(|s| {
+            let t = s.spawn(|| {
+                let mut seen = vec![];
+                while !over.load(Ordering::Relaxed) {
+                    seen.push(m.done.load(Ordering::Relaxed));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                seen
+            });
+            unpack(&find(&d.join(n)).unwrap(), "", &m, &AtomicBool::new(false), &|_| {}).unwrap();
+            over.store(true, Ordering::Relaxed);
+            t.join().unwrap()
+        });
+        let size = m.size.load(Ordering::Relaxed);
+        assert!(size >= 60 << 20 && seen.is_sorted(), "{n}");
+        assert!(seen.iter().any(|x| *x > 0 && *x < size), "{n}: nothing in between");
+        assert!(seen.iter().max().unwrap() * 100 >= size * 90, "{n}: {:?} of {size}", seen.iter().max());
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }
 
