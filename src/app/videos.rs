@@ -1,6 +1,6 @@
 //! The videos page: what's downloading, waiting and finished.
 
-use super::list::{name, open_path, so_far, under};
+use super::list::{backdrop, buttons, figure, open_path, progress, slide, under, write};
 use super::thumbs::Key;
 use super::vpicker::stamp;
 use super::*;
@@ -10,8 +10,6 @@ use std::collections::{HashMap, HashSet};
 const ROW: f32 = 56.0;
 const HEAD: f32 = 34.0;
 const PIC: egui::Vec2 = vec2(80.0, 45.0);
-/// Room for a row's buttons.
-const ACTS: f32 = 76.0;
 
 /// What the page keeps between frames.
 #[derive(Default)]
@@ -91,7 +89,7 @@ fn arrange(v: &Videos) -> Vec<(Option<(u64, &str)>, Vec<&Row>)> {
 impl App {
     pub(super) fn videos(&mut self, ui: &mut Ui, p: &Palette, v: &View, vv: &Videos) {
         header(ui, p, "Videos", "");
-        self.link_box(ui, "Paste a video link: YouTube, Instagram, Reddit and many more");
+        self.link_box(ui, "Paste a video link: YouTube, Twitch, Kick, Instagram and many more");
         // Pictures of pages that are closed, and of videos that are gone.
         self.thumbs.keep(|k| matches!(k, Key::Job(id) if vv.rows.iter().any(|r| r.j.id == *id)));
         let missing = self.missing_tools();
@@ -380,7 +378,8 @@ impl App {
         let over = resp.hovered() || resp.contains_pointer();
         let has = |x: Status| s.rows.iter().any(|r| r.j.status == x);
         let selected = !self.vlist.selected.is_empty() && s.rows.iter().all(|r| self.vlist.selected.contains(&r.j.id));
-        list::backdrop(ui, p, rect, true, over, selected);
+        backdrop(ui, p, rect, over, selected);
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
         let (mid, is_open) = (rect.center().y - 1.0, self.set_open(s));
         icons::paint(ui.painter(), pos2(rect.left() + 9.0, mid), if is_open { Icon::Down } else { Icon::Right }, p.sub);
         let (n, done) = (s.rows.len(), s.rows.iter().filter(|r| r.j.status == Status::Done).count());
@@ -389,17 +388,15 @@ impl App {
         if failed > 0 {
             text += &format!(" · {failed} failed");
         }
-        let end = ui.painter().text(pos2(rect.right() - ACTS - 8.0, mid), Align2::RIGHT_CENTER, text, theme::mono(11.0), p.sub).left();
-        let cut = name(ui, pos2(rect.left() + 21.0, mid), end - 14.0, s.name, theme::semibold(13.0), p.ink);
-        if done == n || done == 0 && !has(Status::Active) {
-            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
-        } else {
+        let end = figure(ui, pos2(rect.right() - 10.0 - slide(ui, &resp, over), mid), text, p.sub);
+        let (cut, _) = write(ui, pos2(rect.left() + 21.0, mid), end - 14.0, s.name, theme::semibold(13.0), p.ink);
+        if done < n && (done > 0 || has(Status::Active)) {
             // Counted by videos, as most of their sizes aren't known yet.
             let part = |r: &&Row| if r.j.status == Status::Done { 1000 } else { r.j.done * 1000 / r.j.size.max(r.j.done).max(1) };
             under(ui, p, rect, ("set-bar", s.id), s.rows.iter().map(part).sum(), n as u64 * 1000, if has(Status::Active) { p.accent } else { p.faint });
         }
         if over {
-            let mut child = acts(ui, rect, ("set-acts", s.id));
+            let mut child = buttons(ui, rect, ("set-acts", s.id));
             let ui = &mut child;
             if icons::button(ui, Icon::Close, if done == n { "Take off the list" } else { "Remove" }).clicked() {
                 self.do_videos(ui.ctx(), &s.rows, Do::Remove);
@@ -435,7 +432,7 @@ impl App {
         let rect = if inside { full.with_min_x(full.left() + 15.0) } else { full };
         let resp = ui.interact(rect, egui::Id::new(("video", j.id)), Sense::click());
         let over = resp.hovered() || resp.contains_pointer();
-        list::backdrop(ui, p, rect, false, over, self.vlist.selected.contains(&j.id));
+        backdrop(ui, p, rect, over, self.vlist.selected.contains(&j.id));
         let pic = Rect::from_min_size(pos2(rect.left() + 6.0, rect.center().y - PIC.y / 2.0 - 0.5), PIC);
         ui.painter().rect_filled(pic, 6, p.sunken);
         if !self.thumbs.paint(ui, pic, Key::Job(j.id), j.thumb.as_deref(), 6) {
@@ -458,50 +455,45 @@ impl App {
         }
 
         let (up, low) = (rect.center().y - 9.5, rect.center().y + 9.5);
-        let right = rect.right() - ACTS - 8.0;
-        let put = |y: f32, s: String, c: Color32| ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, s, theme::mono(11.0), c).left();
+        let right = rect.right() - 10.0 - slide(ui, &resp, over);
+        let put = |y: f32, s: String, c: Color32| figure(ui, pos2(right, y), s, c);
         let paused = v.settings.videos_paused;
         let (word, color) = match j.status {
             Status::Active if r.speed > 512.0 && j.done > 0 => {
                 // Its share of the figure above, so the two never disagree.
                 let all: f64 = vv.rows.iter().map(|r| r.speed).sum();
-                (fmt::speed(vv.speed * r.speed / all), p.ink)
+                let left = if r.speed > 2048.0 && j.size > j.done { format!(" · {}", fmt::time(((j.size - j.done) as f64 / r.speed) as u64)) } else { String::new() };
+                (fmt::speed(vv.speed * r.speed / all) + &left, p.ink)
             }
             Status::Active if j.done > 0 => ("Connecting".into(), p.sub),
             Status::Active => ("Starting".into(), p.sub),
-            Status::Checking => ("Finishing".into(), p.sub),
+            Status::Checking => (r.synced.map_or("Finishing".into(), |n| format!("Fixing the sync {n}%")), p.sub),
             Status::Queued if paused => ("Paused".into(), p.sub),
             Status::Queued => (r.again.map_or("Waiting".into(), |s| format!("Again in {}", fmt::time(s))), p.sub),
             Status::Paused => ("Paused".into(), p.sub),
             Status::Done => ("Done".into(), p.sub),
             Status::Failed => ("Failed".into(), p.danger),
         };
-        let mut size = if j.size == 0 { String::new() } else if done { fmt::size(j.size) } else { so_far(j.done, j.size) };
-        if j.status == Status::Active && r.speed > 2048.0 && j.size > j.done && rect.width() > 560.0 {
-            size = format!("{size} · {}", fmt::time(((j.size - j.done) as f64 / r.speed) as u64));
-        }
+        let mut size = if j.size == 0 { String::new() } else if done || j.status == Status::Checking { fmt::size(j.size) } else { progress(j.done, j.size) };
         if j.status == Status::Failed {
             size.clear();
         }
         let (end_up, end_low) = (put(up, word, color), put(low, size, p.sub));
-        if !over && !done && j.done > 0 && j.size > 0 && j.status != Status::Failed {
-            ui.painter().text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, percent(j.done, j.size), theme::mono(11.0), p.sub);
-        }
         let mut x = pic.right() + 12.0;
         if j.high && open(j.status) {
             icons::paint(ui.painter(), pos2(x + 4.5, up), Icon::High, p.accent);
             x += 16.0;
         }
-        let cut = name(ui, pos2(x, up), end_up - 14.0, &j.title, theme::semibold(13.0), p.ink);
+        let (cut, _) = write(ui, pos2(x, up), end_up - 14.0, &j.title, theme::semibold(13.0), p.ink);
         let x = pic.right() + 12.0;
         let quality = j.kind();
         let trouble = j.error.as_ref().filter(|_| !done && matches!(j.status, Status::Failed | Status::Queued));
-        let cut_low = match (trouble, &j.note) {
-            (Some(e), _) => name(ui, pos2(x, low), end_low - 14.0, e, theme::sans(12.0), if j.status == Status::Failed { p.danger } else { p.warn }),
-            (None, Some(n)) if done => name(ui, pos2(x, low), end_low - 14.0, n, theme::sans(12.0), p.warn),
+        let (cut_low, _) = match (trouble, &j.note) {
+            (Some(e), _) => write(ui, pos2(x, low), end_low - 14.0, e, theme::sans(12.0), if j.status == Status::Failed { p.danger } else { p.warn }),
+            (None, Some(n)) if done => write(ui, pos2(x, low), end_low - 14.0, n, theme::sans(12.0), p.warn),
             _ => {
-                let about = [quality.as_str(), &j.site, &j.by].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                name(ui, pos2(x, low), end_low - 14.0, &about, theme::sans(12.0), p.sub)
+                let about = [quality.as_str(), &j.site, &j.by, j.info.as_deref().filter(|_| done).unwrap_or("")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                write(ui, pos2(x, low), end_low - 14.0, &about, theme::sans(12.0), p.sub)
             }
         };
         if j.done > 0 && !done {
@@ -510,13 +502,14 @@ impl App {
                 Status::Failed => p.danger,
                 _ => p.faint,
             };
-            under(ui, p, rect, ("video-bar", j.id), j.done, j.size, color);
+            let (part, all) = r.synced.map_or((j.done, j.size), |n| (n as u64, 100));
+            under(ui, p, rect, ("video-bar", j.id), part, all, color);
         } else {
             ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
         }
 
         if over {
-            let mut child = acts(ui, rect, ("video-acts", j.id));
+            let mut child = buttons(ui, rect, ("video-acts", j.id));
             let ui = &mut child;
             let mut act = None;
             if icons::button(ui, Icon::Close, if done { "Take off the list" } else { "Remove" }).clicked() {
@@ -568,13 +561,6 @@ impl App {
             }
         });
     }
-}
-
-fn acts(ui: &mut Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug) -> Ui {
-    let at = Rect::from_min_max(pos2(rect.right() - ACTS, rect.center().y - 13.0), pos2(rect.right() - 2.0, rect.center().y + 12.0));
-    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(at).layout(Layout::right_to_left(Align::Center)));
-    child.spacing_mut().item_spacing.x = 1.0;
-    child
 }
 
 /// What can be done with these videos, in the menu's order.

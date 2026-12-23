@@ -83,6 +83,8 @@ pub struct Item {
     pub flat: bool,
     /// Its place in the playlist, from 1.
     pub place: usize,
+    /// The recording of a live stream, which needs its sync fixed.
+    pub vod: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -141,7 +143,7 @@ pub fn judge(err: &str) -> Trouble {
     if has(&["private video", "video is private"]) && !has(&["sign in", "cookies"]) {
         return Trouble::Final("This video is private".into());
     }
-    if has(&["--cookies", "login required", "log in", "logged-in", "logged in", "sign in", "authentication is required", "empty media response", "registered users", "confirm your age", "age-restricted"]) {
+    if has(&["--cookies", "login required", "log in", "logged-in", "logged in", "sign in", "authentication is required", "empty media response", "registered users", "subscriber", "subscribers", "confirm your age", "age-restricted"]) {
         return Trouble::Login;
     }
     if has(&["unsupported url", "no video could be found", "there is no video", "no video formats found", "no media found", "no videos found"]) {
@@ -161,6 +163,9 @@ pub fn judge(err: &str) -> Trouble {
     }
     if has(&["http error 404", "http error 410"]) {
         return Trouble::Final("There's nothing at this link any more".into());
+    }
+    if has(&["fragment not found", "unable to continue"]) {
+        return Trouble::Passing("The site doesn't hand out all of it".into());
     }
     if has(&["http error 429", "rate-limit", "rate limit", "too many requests"]) {
         return Trouble::Passing("The site asks to slow down".into());
@@ -196,13 +201,14 @@ fn short(line: &str) -> String {
 pub struct Tools {
     pub ytdlp: PathBuf,
     pub ffprobe: PathBuf,
+    pub ffmpeg: PathBuf,
     /// For tests: where logins come from instead of Firefox.
     pub profile: Option<PathBuf>,
 }
 
 impl Default for Tools {
     fn default() -> Self {
-        Tools { ytdlp: "yt-dlp".into(), ffprobe: "ffprobe".into(), profile: None }
+        Tools { ytdlp: "yt-dlp".into(), ffprobe: "ffprobe".into(), ffmpeg: "ffmpeg".into(), profile: None }
     }
 }
 
@@ -264,7 +270,12 @@ fn main_profile(ini: &str, root: &Path) -> Option<PathBuf> {
 
 /// Starts a program that ends with Demuse, together with what it starts.
 pub fn launch(c: &mut Command) -> std::io::Result<Child> {
-    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    start(c.stdin(Stdio::null()))
+}
+
+/// The same, with whatever input it was given.
+pub fn start(c: &mut Command) -> std::io::Result<Child> {
+    c.stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     unsafe {
         c.pre_exec(|| {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -406,6 +417,8 @@ fn entries(v: &Value, url: &str, login: bool, out: &mut Vec<Item>) {
 fn site(key: &str) -> String {
     match key {
         "Youtube" | "YoutubeTab" => "YouTube".into(),
+        k if k.starts_with("Twitch") => "Twitch".into(),
+        k if k.starts_with("Kick") && !k.starts_with("KickStarter") && k != "Kicker" => "Kick".into(),
         "Generic" => String::new(),
         k => match k.find(|c: char| c == ':') {
             Some(n) => k[..n].into(),
@@ -419,7 +432,8 @@ fn item(v: &Value, url: &str, index: Option<usize>, login: bool) -> Item {
     let secs = num(v, "duration");
     let (choices, audio) = choices(v, secs);
     Item {
-        url: if index.is_some() { url.into() } else { text(v, "webpage_url").unwrap_or_else(|| url.into()) },
+        // Kick's links come with a note from yt-dlp to itself.
+        url: if index.is_some() { url.into() } else { text(v, "webpage_url").unwrap_or_else(|| url.split("#__youtubedl_smuggle").next().unwrap_or(url).into()) },
         index,
         title: text(v, "title").or(text(v, "id")).unwrap_or_default(),
         by: text(v, "channel").or(text(v, "uploader")).unwrap_or_default(),
@@ -433,6 +447,7 @@ fn item(v: &Value, url: &str, index: Option<usize>, login: bool) -> Item {
         login,
         flat: false,
         place: 0,
+        vod: matches!(key.as_str(), "TwitchVod" | "KickVOD"),
     }
 }
 
@@ -489,7 +504,7 @@ fn subtitles(v: &Value) -> Vec<Subs> {
     let mut out: Vec<Subs> = vec![];
     for (from, auto) in [("subtitles", false), ("automatic_captions", true)] {
         let mut some: Vec<Subs> = v[from].as_object().into_iter().flatten()
-            .filter(|(code, f)| *code != "live_chat" && *code != "danmaku" && f.as_array().is_some_and(|a| !a.is_empty()))
+            .filter(|(code, f)| !matches!(code.as_str(), "live_chat" | "danmaku" | "rechat") && f.as_array().is_some_and(|a| !a.is_empty()))
             .map(|(code, f)| Subs { code: code.clone(), name: f[0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(code).into(), auto })
             .filter(|s| !out.iter().any(|o| o.code == s.code))
             .collect();
@@ -518,6 +533,9 @@ pub struct Order<'a> {
     pub work: &'a Path,
     /// Which attempt this is, from 0.
     pub attempt: u32,
+    /// The recording of a live stream: wanted as it is, as [`super::vod`]
+    /// takes care of the rest.
+    pub vod: bool,
 }
 
 /// The file it makes is called `video.` and then whatever suits.
@@ -529,11 +547,21 @@ pub fn arguments(o: &Order) -> Vec<String> {
         "--print", "before_dl:@I %(.{format_id,filesize,filesize_approx,width,height,duration})j",
         "--print", "before_dl:@R %(requested_formats.:.{format_id,filesize,filesize_approx,width,height})j",
         "--print", "after_move:@D %(filepath)j",
-        "--retries", "5", "--fragment-retries", "8", "-N", "4", "--embed-metadata", "-o", "video.%(ext)s",
+        "--retries", "5", "--fragment-retries", "8", "-N", "4", "-o", "video.%(ext)s",
     ].map(String::from).into();
     let mut add = |v: &[&str]| a.extend(v.iter().map(|s| s.to_string()));
     add(&["-I", &o.index.unwrap_or(1).to_string(), "--proxy", o.proxy, "-P", &o.work.to_string_lossy()]);
+    if o.vod {
+        add(&["--fixup", "never"]);
+        if o.attempt < 3 {
+            // Or missing pieces would go unnoticed.
+            add(&["--abort-on-unavailable-fragments"]);
+        }
+    } else {
+        add(&["--embed-metadata"]);
+    }
     match o.quality {
+        q if o.vod && q.audio() => add(&["-f", "ba/b[height<=480]/b"]),
         Quality::M4a => add(&["-f", "ba/b", "-S", "lang,acodec:aac", "-x", "--audio-format", "m4a"]),
         Quality::Mp3 => add(&["-f", "ba/b", "-S", "lang", "-x", "--audio-format", "mp3", "--audio-quality", "0"]),
         q => {
@@ -605,6 +633,19 @@ pub fn hear(line: &str) -> Vec<Said> {
     }
 }
 
+/// What a program that's quick to answer says; `None` if it can't.
+pub fn ask(c: &mut Command, cancel: &AtomicBool) -> Option<String> {
+    let mut child = launch(c).ok()?;
+    let mut out = child.stdout.take().expect("piped");
+    let got = std::thread::spawn(move || {
+        let mut s = String::new();
+        out.read_to_string(&mut s).map(|_| s)
+    });
+    let ended = wait(&mut child, cancel, Some(Duration::from_secs(60)));
+    let got = got.join().ok()?.ok()?;
+    ended.ok()?.map(|_| got)
+}
+
 /// Whether the file can be played until close to its end. Sites sometimes send
 /// only the start of one, which yt-dlp takes for all of it.
 pub fn whole(t: &Tools, file: &Path, secs: Option<f64>, audio: bool, cancel: &AtomicBool) -> bool {
@@ -613,19 +654,7 @@ pub fn whole(t: &Tools, file: &Path, secs: Option<f64>, audio: bool, cancel: &At
     }
     let Some(secs) = secs.filter(|s| *s >= 10.0) else { return true };
     // `None` if ffprobe can't say, which tells nothing about the file.
-    let ask = |args: &[&str]| -> Option<String> {
-        let mut c = Command::new(&t.ffprobe);
-        c.args(["-v", "error", "-of", "csv=p=0"]).args(args).arg(file);
-        let mut child = launch(&mut c).ok()?;
-        let mut out = child.stdout.take().expect("piped");
-        let got = std::thread::spawn(move || {
-            let mut s = String::new();
-            out.read_to_string(&mut s).map(|_| s)
-        });
-        let ended = wait(&mut child, cancel, Some(Duration::from_secs(60)));
-        let got = got.join().ok()?.ok()?;
-        ended.ok()?.map(|_| got)
-    };
+    let ask = |args: &[&str]| ask(Command::new(&t.ffprobe).args(["-v", "error", "-of", "csv=p=0"]).args(args).arg(file), cancel);
     // Some sites only have sound, whatever was asked for.
     let sound = audio || ask(&["-select_streams", "v:0", "-show_entries", "stream=index"]).is_some_and(|s| s.trim().is_empty());
     // Reading starts at a key frame, which may be long before that; what counts

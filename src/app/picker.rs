@@ -454,7 +454,7 @@ fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line, order: Order
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.translate(vec2(indent, 0.0))).layout(Layout::left_to_right(Align::Center)));
     let ticked = w::check(&mut child, on).clicked();
     let painter = ui.painter_at(rect);
-    let n = painter.text(pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, note, theme::mono(11.0), p.sub);
+    let n = painter.text(pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, note, theme::sans(12.0), p.sub);
     let x = rect.left() + indent + 26.0;
     let mut job = egui::text::LayoutJob::simple_singleline(name, theme::sans(13.0), ink);
     job.wrap = egui::text::TextWrapping::truncate_at_width((n.left() - 10.0 - x).max(20.0));

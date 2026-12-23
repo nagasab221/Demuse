@@ -294,7 +294,7 @@ impl App {
             if self.page == Page::Videos {
                 let dest = &v.settings.video_dest;
                 let free = crate::engine::free_space(dest).map(|n| format!(" · {} free", fmt::size(n))).unwrap_or_default();
-                let g = ui.painter().layout_no_wrap(format!("Saves to {}{free}", short_path(dest)), theme::mono(11.0), Color32::PLACEHOLDER);
+                let g = ui.painter().layout_no_wrap(format!("Saves to {}{free}", short_path(dest)), theme::sans(12.0), Color32::PLACEHOLDER);
                 let rect = Rect::from_min_size(bar.min, vec2(g.size().x, bar.height()));
                 let r = ui.interact(rect, egui::Id::new("video-folder"), Sense::click());
                 let t = w::hover_t(ui, &r, true);
@@ -310,7 +310,7 @@ impl App {
                 Some(false) => p.warn,
                 None => p.faint,
             };
-            let galley = ui.painter().layout_no_wrap(text, theme::mono(11.0), Color32::PLACEHOLDER);
+            let galley = ui.painter().layout_no_wrap(text, theme::sans(12.0), Color32::PLACEHOLDER);
             let rect = Rect::from_min_size(bar.min, vec2(galley.size().x + 14.0, bar.height()));
             let r = ui.interact(rect, egui::Id::new("route"), Sense::click());
             let t = w::hover_t(ui, &r, true);
@@ -322,7 +322,7 @@ impl App {
             let (done, size) = v.current().map_or((0, 0), |o| (o.done, o.size));
             if size > 0 && (self.page != Page::Mega || self.picker.is_some()) {
                 let s = if done == size { format!("{} downloaded", fmt::size(size)) } else { format!("{} of {}", fmt::size(done), fmt::size(size)) };
-                ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, s, theme::mono(11.0), p.faint);
+                ui.painter().text(pos2(bar.right(), bar.center().y), Align2::RIGHT_CENTER, s, theme::sans(12.0), p.faint);
             }
         });
     }
@@ -376,14 +376,15 @@ impl App {
     /// How far the current download is, and what comes after it. Every link
     /// starts this from nothing.
     fn overall(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
-        let Some(op) = v.current().filter(|o| o.size > 0) else { return };
+        // Once all is done, the list says so.
+        let Some(op) = v.current().filter(|o| o.size > 0 && (o.left > 0 || v.power.is_some())) else { return };
         let (done, size, files) = (op.done, op.size, op.left);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
         let y = rect.top() + 8.0;
         let part = done as f64 / size as f64;
         let percent = percent(done, size);
         let name = ui.painter().text(pos2(rect.left(), y), Align2::LEFT_CENTER, percent, theme::semibold(13.0), p.ink);
-        let small = || theme::mono(11.0);
+        let small = || theme::sans(12.0);
         ui.painter().text(pos2(name.right() + 9.0, y), Align2::LEFT_CENTER, format!("{} of {}", fmt::size(done), fmt::size(size)), small(), p.sub);
         let left = match files {
             0 if op.failed > 0 => format!("{} failed", op.failed),
@@ -478,7 +479,7 @@ impl App {
                 .desired_width(34.0)
                 .horizontal_align(Align::Max)
                 .text_color(if on { p.accent } else { p.ink })
-                .font(theme::mono(12.0)),
+                .font(theme::sans(12.5)),
         );
         ui.label(RichText::new("KB/s").size(12.0).color(p.sub));
         w::select_all_on_focus(&ui, &r, &text);
@@ -607,7 +608,7 @@ fn header(ui: &mut Ui, p: &Palette, title: &str, note: &str) {
     chrome::drag_region(ui, bar, "titlebar");
     let end = chrome::window_buttons(ui, p, bar);
     let y = row.top() + 24.0;
-    let note = ui.painter().text(pos2(end - 12.0, y), Align2::RIGHT_CENTER, note, theme::mono(11.0), p.faint);
+    let note = ui.painter().text(pos2(end - 12.0, y), Align2::RIGHT_CENTER, note, theme::sans(12.0), p.faint);
     let mut job = egui::text::LayoutJob::simple_singleline(title.into(), theme::semibold(15.0), p.ink);
     job.wrap = egui::text::TextWrapping::truncate_at_width((note.left() - 16.0 - row.left()).max(40.0));
     let g = ui.painter().layout_job(job);

@@ -1,7 +1,7 @@
 //! Telling video links from MEGA links and from plain text.
 
 /// Sites whose links count even without their "https://".
-const KNOWN: [&str; 12] = ["youtube.com/", "youtu.be/", "instagram.com/", "reddit.com/", "redd.it/", "tiktok.com/", "twitter.com/", "x.com/", "vimeo.com/", "facebook.com/", "fb.watch/", "twitch.tv/"];
+const KNOWN: [&str; 13] = ["youtube.com/", "youtu.be/", "instagram.com/", "reddit.com/", "redd.it/", "tiktok.com/", "twitter.com/", "x.com/", "vimeo.com/", "facebook.com/", "fb.watch/", "twitch.tv/", "kick.com/"];
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '|')).filter(|w| !w.is_empty())
@@ -38,6 +38,14 @@ pub fn find_all(text: &str) -> Vec<String> {
 
 /// A channel's front page only holds its tabs; what's meant are its videos.
 fn tidy(l: &str) -> String {
+    let stream = |site: &str| host(l)?.strip_prefix(site).map(|p| p.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').to_string());
+    let channel = |p: &String| !p.is_empty() && !p.contains('/') && !matches!(p.as_str(), "directory" | "downloads" | "settings" | "browse" | "search" | "categories");
+    if let Some(p) = stream("twitch.tv/").filter(channel) {
+        return format!("https://www.twitch.tv/{p}/videos?filter=archives");
+    }
+    if let Some(p) = stream("kick.com/").filter(channel) {
+        return format!("https://kick.com/{p}/videos");
+    }
     let path = |h: &str| h.strip_prefix("youtube.com/").map(|p| p.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').to_string());
     let Some(p) = host(l).and_then(path) else { return l.into() };
     let front = match p.split('/').collect::<Vec<_>>()[..] {
@@ -64,6 +72,16 @@ pub fn playlist(l: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_streamer_means_their_recordings() {
+        let one = |s: &str| find_all(s).pop().unwrap();
+        assert_eq!(one("twitch.tv/xqc"), "https://www.twitch.tv/xqc/videos?filter=archives");
+        assert_eq!(one("https://kick.com/xqc/"), "https://kick.com/xqc/videos");
+        for l in ["https://www.twitch.tv/videos/123", "https://kick.com/xqc/videos/0-1", "https://www.twitch.tv/xqc/clip/Abc"] {
+            assert_eq!(one(l), l);
+        }
+    }
 
     #[test]
     fn finds_video_links() {

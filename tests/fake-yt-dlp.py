@@ -37,6 +37,15 @@ if "-J" in a:
     sys.exit()
 
 work = val("-P")
+if kind == "vod":
+    # A recording made by the test, next to the work folders.
+    assert "never" == val("--fixup") and "--embed-metadata" not in a and "-x" not in a
+    out = os.path.join(work, "video.mp4")
+    with open(os.path.join(work, "..", "..", "..", "vod.ts"), "rb") as f, open(out, "wb") as t:
+        t.write(f.read())
+    print("@I " + json.dumps({"format_id": "1080p60", "width": 320, "height": 1080, "duration": 27}))
+    print("@D " + json.dumps(out))
+    sys.exit()
 if kind == "subs" and "--write-subs" in a:
     fail("Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests")
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": val("--proxy")}))

@@ -28,6 +28,7 @@ pub enum Icon {
     /// MEGA's round M.
     Mega,
     Sound,
+    Tick,
 }
 
 /// Draws `icon` about 12 points wide around `c`.
@@ -39,7 +40,7 @@ pub fn paint(p: &Painter, c: Pos2, icon: Icon, color: Color32) {
 pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
     let s = Stroke::new(1.4, color);
     let line = |pts: &[(f32, f32)]| {
-        p.add(Shape::line(pts.iter().map(|(x, y)| c + vec2(*x, *y)).collect(), s));
+        p.add(Shape::line(pts.iter().map(|(x, y)| c + vec2(*x, *y) * k).collect(), s));
     };
     match icon {
         Icon::Video => {
@@ -56,6 +57,7 @@ pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
             p.circle_filled(c + vec2(-2.6, 3.8), 2.4, color);
             line(&[(-0.4, 3.8), (-0.4, -5.6), (4.4, -4.0), (4.4, -1.0)]);
         }
+        Icon::Tick => line(&[(-4.0, 0.2), (-1.2, 3.0), (4.2, -3.2)]),
         Icon::Pause => {
             for x in [-2.8, 2.8] {
                 p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(2.6, 9.5)), 1, color);

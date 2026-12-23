@@ -91,7 +91,7 @@ impl Drop for Bench {
 
 fn tools() -> Tools {
     let t = |n: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(n);
-    Tools { ytdlp: t("fake-yt-dlp.py"), ffprobe: t("fake-ffprobe.py"), profile: Some("/nowhere".into()) }
+    Tools { ytdlp: t("fake-yt-dlp.py"), ffprobe: t("fake-ffprobe.py"), ffmpeg: "ffmpeg".into(), profile: Some("/nowhere".into()) }
 }
 
 fn item(url: String, title: &str) -> Item { Item { url, title: title.into(), ..Default::default() } }
@@ -317,5 +317,67 @@ fn sleeping_waits_for_videos_too() {
         assert!(t.elapsed() < Duration::from_secs(2), "no countdown");
         std::thread::sleep(Duration::from_millis(50));
     }
+    end(e, v);
+}
+
+/// Runs ffmpeg or ffprobe and returns what it says.
+fn run(program: &str, args: &str, files: &[&Path]) -> String {
+    let mut c = std::process::Command::new(program);
+    c.args(["-v", "error"]).args(args.split(' ').map(|a| match a.strip_prefix('@') {
+        Some(n) => files[n.parse::<usize>().unwrap()].to_str().unwrap(),
+        None => a,
+    }));
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+#[test]
+fn a_recording_comes_out_in_sync() {
+    let b = Bench::new("vod");
+    // An advert that's built differently, then a stream whose clock is late,
+    // with 10 s missing in the middle, and at last a clock that starts over.
+    // Each second there's a beep, together with a white picture.
+    let piece = |name: &str, secs: u32, late: u32, more: &str| {
+        let to = b.0.join(name);
+        run("ffmpeg", &format!("-f lavfi -i color=black:s=320x180:r=50:d={secs},geq=lum='255*lt(mod(N,50),5)':cb=128:cr=128 -f lavfi -i aevalsrc=sin(2500*t)*lt(mod(t\\,1)\\,0.1):s=48000:d={secs} -c:v libx264 -preset ultrafast -bf 2 -g 50 -c:a aac -b:a 128k -output_ts_offset {late} {more} -f mpegts @0"), &[&to]);
+        std::fs::read(to).unwrap()
+    };
+    let mut all = piece("ad.ts", 5, 1, "-r 25 -s 160x90 -streamid 0:257 -streamid 1:256");
+    all.extend(piece("one.ts", 8, 62, "-streamid 0:256 -streamid 1:257"));
+    all.extend(piece("two.ts", 8, 80, "-streamid 0:256 -streamid 1:257"));
+    all.extend(piece("three.ts", 6, 3, "-streamid 0:256 -streamid 1:257"));
+    std::fs::write(b.0.join("vod.ts"), all).unwrap();
+
+    let store = Store::open(b.0.join("data")).unwrap();
+    let e = Engine::start_with(store.clone(), Api::at("http://127.0.0.1:1"), vec![], |_| {}).unwrap();
+    let v = Videos::start_with(store, e.clone(), Tools { ffprobe: "ffprobe".into(), ..tools() }).unwrap();
+    let one = Item { vod: true, ..item("http://127.0.0.1:1/vod".into(), "Stream") };
+    v.add(std::slice::from_ref(&one), &b.wish());
+    v.add(std::slice::from_ref(&one), &Wish { quality: Quality::Mp3, ..b.wish() });
+    let w = wait(&v, 40, "end", |w| w.rows.iter().all(|r| matches!(r.j.status, Status::Done | Status::Failed)));
+    assert!(done(&w), "{:#?}", w.rows);
+    assert_eq!(b.files(), ["Stream.mp3", "Stream.mp4"]);
+    let info = w.rows[0].j.info.clone().unwrap();
+    assert!(info.contains("5 s advert left out") && info.contains("a pause of 10 s cut"), "{info}");
+
+    let mp4 = b.out().join("Stream.mp4");
+    let about = run("ffprobe", "-show_entries stream=start_time,duration -of csv=p=0 @0", &[&mp4]);
+    for l in about.lines() {
+        let n: Vec<f64> = l.split(',').map(|n| n.parse().unwrap()).collect();
+        assert!(n[0].abs() < 0.03 && (n[1] - 22.0).abs() < 0.1, "{about}");
+    }
+    // An editor lays the sound end to end: every beep is under its picture.
+    let raw = b.0.join("raw");
+    run("ffmpeg", "-i @0 -map 0:a -ac 1 -ar 1000 -f s16le @1", &[&mp4, &raw]);
+    let sound: Vec<i16> = std::fs::read(&raw).unwrap().chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let beeps: Vec<usize> = (100..sound.len()).filter(|i| sound[*i].unsigned_abs() > 6000 && sound[i - 100..*i].iter().all(|s| s.unsigned_abs() < 6000)).collect();
+    let raw = b.0.join("raw2");
+    run("ffmpeg", "-i @0 -map 0:v -vf scale=1:1 -pix_fmt gray -fps_mode passthrough -f rawvideo @1", &[&mp4, &raw]);
+    let picture = std::fs::read(&raw).unwrap();
+    assert!((picture.len() as i64 - 1100).abs() <= 1, "all the pictures are there: {}", picture.len());
+    let flashes: Vec<usize> = (1..picture.len()).filter(|i| picture[*i] > 128 && picture[i - 1] < 128).map(|i| i * 20).collect();
+    assert!(flashes.len() >= 20);
+    assert!(flashes.iter().all(|f| beeps.iter().any(|s| s.abs_diff(*f) <= 45)), "{flashes:?} {beeps:?}");
     end(e, v);
 }

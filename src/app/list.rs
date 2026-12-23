@@ -7,10 +7,15 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-const ROW: f32 = 34.0;
-const INDENT: f32 = 15.0;
-/// Where a heading's name starts, after its arrow.
-const NAME: f32 = 21.0;
+/// A download, and a file or folder inside one.
+const TOP: f32 = 52.0;
+const ROW: f32 = 30.0;
+/// The square with a download's icon, and where names start after it.
+const TILE: f32 = 34.0;
+const NAME: f32 = 6.0 + TILE + 12.0;
+const INDENT: f32 = 16.0;
+/// Room for a row's buttons.
+pub(super) const ACTS: f32 = 76.0;
 
 /// What the list keeps between frames.
 #[derive(Default)]
@@ -160,7 +165,7 @@ impl App {
                 in_folder = Some(&r.folder);
             }
             if !sub || !find.is_empty() || !self.list.folded.contains(&(r.op, r.folder.clone())) {
-                lines.push(Line::File(r, if sub { 2.0 * INDENT } else { INDENT }));
+                lines.push(Line::File(r, if sub { NAME + INDENT } else { NAME }));
             }
         }
         let look = Look {
@@ -174,12 +179,25 @@ impl App {
         }
         self.blank(ui, v, area, &shown);
         let mut hit = None;
-        egui::ScrollArea::vertical().id_salt("files").auto_shrink(false).show_rows(ui, ROW, lines.len(), |ui, range| {
-            for l in &lines[range] {
+        let tall = |l: &Line| if matches!(l, Line::Op(_) | Line::File(_, 0.0)) { TOP } else { ROW };
+        egui::ScrollArea::vertical().id_salt("files").auto_shrink(false).show(ui, |ui| {
+            let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), lines.iter().map(tall).sum()), Sense::hover());
+            let (mut y, seen) = (all.top(), ui.clip_rect());
+            for (n, l) in lines.iter().enumerate() {
+                let rect = Rect::from_min_size(pos2(all.left(), y), vec2(all.width(), tall(l)));
+                y = rect.bottom();
+                if !rect.intersects(seen) {
+                    continue;
+                }
+                // Downloads are set apart, not their files.
+                if n > 0 && tall(l) == TOP {
+                    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.line));
+                }
                 let h = match l {
-                    Line::Op(o) => self.op_row(ui, p, v, o, &look),
-                    Line::File(r, indent) => self.row(ui, p, v, r, &look, *indent),
-                    Line::Folder(op, f) => self.folder_row(ui, p, v, (*op, f), &folders[&(*op, *f)], &shown),
+                    Line::Op(o) => self.op_row(ui, p, v, o, &look, rect),
+                    Line::File(r, 0.0) => self.lone_row(ui, p, v, r, &look, rect),
+                    Line::File(r, indent) => self.row(ui, p, v, r, &look, rect.with_min_x(rect.left() + indent)),
+                    Line::Folder(op, f) => self.folder_row(ui, p, v, (*op, f), &folders[&(*op, *f)], &shown, rect.with_min_x(rect.left() + NAME)),
                 };
                 hit = hit.take().or(h);
             }
@@ -360,7 +378,7 @@ impl App {
         let rows = self.chosen(v);
         let size = rows.iter().map(|r| r.size).sum();
         ui.label(RichText::new(format!("{} selected", rows.len())).font(theme::medium(12.5)));
-        ui.label(RichText::new(fmt::size(size)).font(theme::mono(11.0)).color(p.sub));
+        ui.label(RichText::new(fmt::size(size)).font(theme::sans(12.0)).color(p.sub));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             if icons::button(ui, Icon::Close, "Select nothing (Esc)").clicked() {
@@ -461,30 +479,26 @@ impl App {
         }
     }
 
-    /// A download's heading, with the same columns and buttons as files have.
-    fn op_row(&mut self, ui: &mut Ui, p: &Palette, v: &View, o: &OpRow, look: &Look) -> Option<Hit> {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    /// A download of several files.
+    fn op_row(&mut self, ui: &mut Ui, p: &Palette, v: &View, o: &OpRow, look: &Look, rect: Rect) -> Option<Hit> {
         let resp = ui.interact(rect, egui::Id::new(("op", o.id)), Sense::click());
         let over = resp.hovered() || resp.contains_pointer();
         let files = || v.rows.iter().filter(|r| r.op == o.id);
         let selected = !self.list.selected.is_empty() && files().all(|r| self.list.selected.contains(&r.id));
-        backdrop(ui, p, rect, true, over, selected);
-        let mid = rect.center().y - 1.0;
+        backdrop(ui, p, rect, over, selected);
         let open = self.is_open(o);
-        icons::paint(ui.painter(), pos2(rect.left() + 9.0, mid), if open || look.searching { Icon::Down } else { Icon::Right }, p.sub);
+        let (up, low) = (rect.center().y - 9.0, rect.center().y + 9.0);
+        tile(ui, p, rect, Icon::Folder);
+        let right = rect.right() - 10.0 - slide(ui, &resp, over);
 
-        let c = Cols::of(rect);
-        let text = |x: f32, s: String, color: Color32| ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, s, theme::mono(11.0), color).left();
-        if o.speed > 512.0 {
+        let (word, color) = if o.speed > 512.0 {
             // Its share of the figures above, so the two never disagree.
             let share = o.speed / v.ops.iter().map(|o| o.speed).sum::<f64>();
-            text(c.speed, fmt::speed(v.speed * share), p.ink);
             let lately = typical(v) * share;
-            if c.wide && lately > 2048.0 && !v.settings.paused {
-                text(c.eta, fmt::time(((o.size - o.done) as f64 / lately) as u64), p.sub);
-            }
+            let left = if lately > 2048.0 && !v.settings.paused { format!(" · {}", fmt::time(((o.size - o.done) as f64 / lately) as u64)) } else { String::new() };
+            (fmt::speed(v.speed * share) + &left, p.ink)
         } else if o.left == 0 && o.failed > 0 {
-            text(c.speed, "Failed".into(), p.danger);
+            ("Failed".into(), p.danger)
         } else {
             let word = match o {
                 _ if o.left == 0 => "Done",
@@ -495,25 +509,22 @@ impl App {
                 _ if v.settings.paused || !o.queued => "Paused",
                 _ => "Waiting",
             };
-            text(c.speed, word.into(), p.sub);
-        }
-        if !over && o.left > 0 && o.done > 0 {
-            text(rect.right() - 8.0, percent(o.done, o.size), p.sub);
-        }
-        let mut end = text(c.size, if o.complete() { fmt::size(o.size) } else { so_far(o.done, o.size) }, p.sub);
-        end = end.min(text(c.files.min(end - 14.0), how_many(o.finished, o.files, c.wide), p.sub));
-        if o.failed > 0 && c.wide {
-            end = text(end - 14.0, format!("{} failed", o.failed), p.danger);
-        }
+            (word.into(), p.sub)
+        };
+        let end_up = figure(ui, pos2(right, up), word, color);
+        let end_low = figure(ui, pos2(right, low), if o.complete() { fmt::size(o.size) } else { progress(o.done, o.size) }, p.sub);
         let mut x = rect.left() + NAME;
         if o.high && o.left > 0 {
-            icons::paint(ui.painter(), pos2(x + 4.5, mid), Icon::High, p.accent);
+            icons::paint(ui.painter(), pos2(x + 4.5, up), Icon::High, p.accent);
             x += 16.0;
         }
-        let cut = name(ui, pos2(x, mid), end - 14.0, &o.title, theme::semibold(13.0), p.ink);
-        if o.complete() || o.done == 0 && !o.active {
-            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
-        } else {
+        let (cut, end) = write(ui, pos2(x, up), end_up - 34.0, &o.title, theme::semibold(13.0), p.ink);
+        icons::paint(ui.painter(), pos2(end + 12.0, up + 0.5), if open || look.searching { Icon::Down } else { Icon::Right }, if over { p.ink } else { p.sub });
+        let (_, end) = write(ui, pos2(rect.left() + NAME, low), end_low - 14.0, &how_many(o.finished, o.files), theme::sans(12.0), p.sub);
+        if o.failed > 0 {
+            write(ui, pos2(end, low), end_low - 14.0, &format!(" · {} failed", o.failed), theme::sans(12.0), p.danger);
+        }
+        if !o.complete() && (o.done > 0 || o.active) {
             under(ui, p, rect, ("op-bar", o.id), o.done, o.size, if o.active { p.accent } else { p.faint });
         }
 
@@ -556,29 +567,21 @@ impl App {
         hit
     }
 
-    fn folder_row(&mut self, ui: &mut Ui, p: &Palette, v: &View, (op, path): (u64, &Path), f: &Dir, shown: &[&Row]) -> Option<Hit> {
-        let (full, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-        let rect = full.with_min_x(full.left() + INDENT);
+    #[allow(clippy::too_many_arguments)]
+    fn folder_row(&mut self, ui: &mut Ui, p: &Palette, v: &View, (op, path): (u64, &Path), f: &Dir, shown: &[&Row], rect: Rect) -> Option<Hit> {
         let resp = ui.interact(rect, egui::Id::new(("folder", op, path)), Sense::click());
         let files = || shown.iter().filter(|r| r.op == op && r.folder == path).map(|r| r.id);
         let selected = !self.list.selected.is_empty() && files().all(|i| self.list.selected.contains(&i));
-        backdrop(ui, p, rect, true, resp.hovered(), selected);
-        let mid = rect.center().y - 1.0;
+        backdrop(ui, p, rect.with_min_x(rect.left() - 8.0), resp.hovered(), selected);
+        let mid = rect.center().y;
         let folded = self.list.folded.contains(&(op, path.into()));
-        icons::paint(ui.painter(), pos2(rect.left() + 9.0, mid), if folded && !self.searching() { Icon::Right } else { Icon::Down }, p.sub);
-        let c = Cols::of(full);
-        let text = |x: f32, s: String| ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, s, theme::mono(11.0), p.sub).left();
+        icons::paint(ui.painter(), pos2(rect.left() + 4.0, mid), if folded && !self.searching() { Icon::Right } else { Icon::Down }, p.sub);
         let done = f.ended == f.files;
-        if done {
-            text(c.speed, "Done".into());
-        }
-        let end = text(c.size, if done { fmt::size(f.size) } else { so_far(f.done, f.size) });
-        let end = end.min(text(c.files.min(end - 14.0), how_many(f.ended, f.files, c.wide)));
+        let size = if done { fmt::size(f.size) } else { progress(f.done, f.size) };
+        let end = figure(ui, pos2(rect.right() - 10.0, mid), format!("{} · {size}", how_many(f.ended, f.files)), p.sub);
         let title = folder_name(v, path);
-        let cut = name(ui, pos2(rect.left() + NAME, mid), end - 14.0, &title, theme::medium(12.5), p.ink);
-        if done || f.done == 0 && !f.active {
-            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
-        } else {
+        let (cut, _) = write(ui, pos2(rect.left() + INDENT, mid), end - 14.0, &title, theme::medium(12.5), p.ink);
+        if !done && (f.done > 0 || f.active) {
             under(ui, p, rect, ("folder-bar", op, path), f.done, f.size, if f.active { p.accent } else { p.faint });
         }
         let hit = match resp.interact_pointer_pos() {
@@ -591,162 +594,172 @@ impl App {
         hit
     }
 
-    fn row(&mut self, ui: &mut Ui, p: &Palette, v: &View, r: &Row, look: &Look, indent: f32) -> Option<Hit> {
-        let (full, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-        let rect = full.with_min_x(full.left() + indent);
-        // A link to one file is a download by itself, and looks like one.
-        let alone = indent == 0.0;
+    /// A link to one file: a download by itself, and it looks like one.
+    fn lone_row(&mut self, ui: &mut Ui, p: &Palette, v: &View, r: &Row, look: &Look, rect: Rect) -> Option<Hit> {
+        let resp = ui.interact(rect, egui::Id::new(("file", r.id)), Sense::click());
+        let over = resp.hovered() || resp.contains_pointer();
+        backdrop(ui, p, rect, over, self.list.selected.contains(&r.id));
+        let (up, low) = (rect.center().y - 9.0, rect.center().y + 9.0);
+        tile(ui, p, rect, Icon::File);
+        let right = rect.right() - 10.0 - slide(ui, &resp, over);
+        let (word, color) = state(p, v, r, look);
+        let end_up = figure(ui, pos2(right, up), word, color);
+        let size = match r.status {
+            Status::Done | Status::Checking => fmt::size(r.size),
+            _ => progress(r.done, r.size),
+        };
+        let end_low = figure(ui, pos2(right, low), size, p.sub);
+        let mut x = rect.left() + NAME;
+        if r.high && !matches!(r.status, Status::Done | Status::Checking) {
+            icons::paint(ui.painter(), pos2(x + 4.5, up), Icon::High, p.accent);
+            x += 16.0;
+        }
+        let (cut, _) = write(ui, pos2(x, up), end_up - 14.0, &r.name, theme::semibold(13.0), p.ink);
+        let (about, color) = match r.error.as_ref().filter(|_| r.status == Status::Failed) {
+            Some(e) => (e.clone(), p.danger),
+            None => {
+                let kind = Path::new(&r.name).extension().filter(|e| e.len() <= 5).map_or("File".into(), |e| format!("{} file", e.to_string_lossy().to_uppercase()));
+                (if look.dates && r.time > 0 { format!("{kind} · {}", fmt::date(r.time)) } else { kind }, p.sub)
+            }
+        };
+        let (cut_low, _) = write(ui, pos2(rect.left() + NAME, low), end_low - 14.0, &about, theme::sans(12.0), color);
+        file_bar(ui, p, rect, r);
+        self.file_buttons(ui, v, r, rect, over);
+        file_hit(ui, r, resp, cut || cut_low)
+    }
+
+    /// A file inside a download.
+    fn row(&mut self, ui: &mut Ui, p: &Palette, v: &View, r: &Row, look: &Look, rect: Rect) -> Option<Hit> {
         // Known by its file, so a click holds when the list moves under it.
         let resp = ui.interact(rect, egui::Id::new(("file", r.id)), Sense::click());
         let over = resp.hovered() || resp.contains_pointer();
-        backdrop(ui, p, rect, alone, over, self.list.selected.contains(&r.id));
-        let mid = rect.center().y - 1.0;
-        let small = theme::mono(11.0);
-        let painter = ui.painter_at(rect);
-        let red = p.danger;
-
-        let Cols { acts, eta: eta_x, speed: speed_x, size: size_x, wide, .. } = Cols::of(full);
-        let left = r.size - r.done.min(r.size);
-        let text = |x: f32, s: String, c: Color32| {
-            painter.text(pos2(x, mid), Align2::RIGHT_CENTER, s, small.clone(), c).left()
-        };
-        let name_end = match r.status {
-            Status::Active => {
-                if r.speed > 512.0 {
-                    if wide {
-                        text(eta_x, fmt::time((left as f64 / r.speed) as u64), p.sub);
-                    }
-                    text(speed_x, fmt::speed(r.speed), p.ink);
-                } else {
-                    text(speed_x, match r.conns {
-                        0 if look.yielding && !r.high => "Waiting".into(),
-                        0 => "Starting".into(),
-                        _ => "Connecting".into(),
-                    }, p.sub);
-                }
-                text(size_x, so_far(r.done, r.size), p.sub)
-            }
-            Status::Checking => {
-                text(speed_x, "Checking".into(), p.sub);
-                text(size_x, fmt::size(r.size), p.sub)
-            }
+        backdrop(ui, p, rect.with_min_x(rect.left() - 8.0), over, self.list.selected.contains(&r.id));
+        let mid = rect.center().y;
+        let right = rect.right() - 10.0 - slide(ui, &resp, over);
+        let end = match r.status {
             Status::Failed => {
                 let msg = r.error.as_deref().unwrap_or("Failed");
-                let g = painter.layout(msg.into(), small.clone(), red, f32::INFINITY);
-                let room = (rect.width() * 0.62).min(g.size().x);
-                let mut job = egui::text::LayoutJob::simple_singleline(msg.into(), small.clone(), red);
-                job.wrap = egui::text::TextWrapping::truncate_at_width(room + 1.0);
-                let g = painter.layout_job(job);
-                let x = acts - 6.0 - g.size().x;
-                painter.galley(pos2(x, mid - g.size().y / 2.0), g, red);
+                let mut job = egui::text::LayoutJob::simple_singleline(msg.into(), theme::sans(12.0), p.danger);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() * 0.6);
+                let g = ui.painter().layout_job(job);
+                let x = right - g.size().x;
+                ui.painter().galley(pos2(x, mid - g.size().y / 2.0), g, p.danger);
                 x
             }
-            s => {
-                let word = match s {
-                    Status::Paused => "Paused",
-                    Status::Done => "Done",
-                    _ if v.settings.paused => "Paused",
-                    _ => "Waiting",
-                };
-                text(speed_x, word.into(), p.sub);
-                if look.dates && wide && r.time > 0 && !over {
-                    text(rect.right() - 2.0, fmt::date(r.time), p.sub);
+            Status::Done => {
+                icons::paint(ui.painter(), pos2(right - 6.0, mid), Icon::Tick, p.sub);
+                let mut end = figure(ui, pos2(right - 26.0, mid), fmt::size(r.size), p.sub);
+                if look.dates && r.time > 0 {
+                    end = figure(ui, pos2(end.min(right - 90.0) - 14.0, mid), fmt::date(r.time), p.sub);
                 }
-                let size = if r.done > 0 && s != Status::Done { so_far(r.done, r.size) } else { fmt::size(r.size) };
-                text(size_x, size, p.sub)
+                end
+            }
+            _ => {
+                let (word, color) = state(p, v, r, look);
+                let word_end = figure(ui, pos2(right, mid), word, color);
+                let mut end = figure(ui, pos2((right - 72.0).min(word_end - 16.0), mid), if r.status == Status::Checking { fmt::size(r.size) } else { so_far(r.done, r.size) }, p.sub);
+                if look.dates && r.time > 0 && rect.width() > 520.0 {
+                    end = figure(ui, pos2(end - 16.0, mid), fmt::date(r.time), p.sub);
+                }
+                end
             }
         };
-
-        let dated = look.dates && wide && r.time > 0 && matches!(r.status, Status::Queued | Status::Paused);
-        if alone && !over && !dated && r.done > 0 && matches!(r.status, Status::Active | Status::Queued | Status::Paused) {
-            text(rect.right() - 8.0, percent(r.done, r.size), p.sub);
-        }
-        let mut x = rect.left() + 6.0;
-        if alone {
-            icons::paint(&painter, pos2(rect.left() + 9.0, mid), Icon::File, p.sub);
-            x = rect.left() + NAME;
-        }
+        let mut x = rect.left();
         if r.high && !matches!(r.status, Status::Done | Status::Checking) {
-            icons::paint(&painter, pos2(x + 4.5, mid), Icon::High, p.accent);
+            icons::paint(ui.painter(), pos2(x + 4.5, mid), Icon::High, p.accent);
             x += 16.0;
         }
         let calm = matches!(r.status, Status::Queued | Status::Paused);
-        let (font, color) = match alone {
-            true => (theme::semibold(13.0), p.ink),
-            false => (theme::sans(13.0), if calm { p.ink.gamma_multiply(0.75) } else { p.ink }),
-        };
-        let cut = name(ui, pos2(x, mid), name_end - 14.0, &r.name, font, color);
+        let (cut, _) = write(ui, pos2(x, mid), end - 14.0, &r.name, theme::sans(12.5), if calm { p.ink.gamma_multiply(0.75) } else { p.ink });
+        file_bar(ui, p, rect, r);
+        self.file_buttons(ui, v, r, rect, over);
+        file_hit(ui, r, resp, cut)
+    }
 
-        // Progress runs along the line under the row.
-        let line = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.right_bottom());
-        let part = if r.size == 0 { 1.0 } else { (r.done as f64 / r.size as f64) as f32 };
-        if matches!(r.status, Status::Active | Status::Checking) || (part > 0.0 && r.status != Status::Done) {
-            painter.rect_filled(line, 1, p.track);
-            let part = ui.ctx().animate_value_with_time(egui::Id::new(("bar", r.id)), part, 0.25);
-            let fill = match r.status {
-                Status::Active => p.accent,
-                Status::Failed => red,
-                _ => p.faint,
-            };
-            painter.rect_filled(line.with_max_x(line.left() + line.width() * part.min(1.0)), 1, fill);
-        } else {
-            painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
+    fn file_buttons(&mut self, ui: &mut Ui, v: &View, r: &Row, rect: Rect, over: bool) {
+        if !over {
+            return;
         }
-
-        if over {
-            let mut child = buttons(ui, rect, r.id);
-            {
-                let ui = &mut child;
-                if icons::button(ui, Icon::Close, if r.status == Status::Done { "Take off the list" } else { "Remove" }).clicked() {
-                    self.ask_remove(v, &[r]);
-                }
-                match r.status {
-                    Status::Active | Status::Queued => {
-                        if icons::button(ui, Icon::Pause, "Pause").clicked() {
-                            self.eng.pause(&[r.id]);
-                        }
-                    }
-                    Status::Paused => {
-                        if icons::button(ui, Icon::Play, "Resume").clicked() {
-                            self.eng.resume(&[r.id]);
-                        }
-                    }
-                    Status::Failed => {
-                        if icons::button(ui, Icon::Retry, "Try again").clicked() {
-                            self.eng.resume(&[r.id]);
-                        }
-                    }
-                    Status::Done => {
-                        if icons::button(ui, Icon::Folder, "Open its folder").clicked() {
-                            open_path(r.target.parent().unwrap_or(&r.target));
-                        }
-                    }
-                    Status::Checking => {}
-                }
-                if matches!(r.status, Status::Queued | Status::Paused | Status::Active) {
-                    let tip = if r.high { "Back to normal priority" } else { "High priority" };
-                    if icons::toggle(ui, Icon::High, tip, r.high).clicked() {
-                        self.eng.set_high(&[r.id], !r.high);
-                    }
+        let mut child = buttons(ui, rect, r.id);
+        let ui = &mut child;
+        if icons::button(ui, Icon::Close, if r.status == Status::Done { "Take off the list" } else { "Remove" }).clicked() {
+            self.ask_remove(v, &[r]);
+        }
+        match r.status {
+            Status::Active | Status::Queued => {
+                if icons::button(ui, Icon::Pause, "Pause").clicked() {
+                    self.eng.pause(&[r.id]);
                 }
             }
+            Status::Paused => {
+                if icons::button(ui, Icon::Play, "Resume").clicked() {
+                    self.eng.resume(&[r.id]);
+                }
+            }
+            Status::Failed => {
+                if icons::button(ui, Icon::Retry, "Try again").clicked() {
+                    self.eng.resume(&[r.id]);
+                }
+            }
+            Status::Done => {
+                if icons::button(ui, Icon::Folder, "Open its folder").clicked() {
+                    open_path(r.target.parent().unwrap_or(&r.target));
+                }
+            }
+            Status::Checking => {}
         }
-        if resp.double_clicked() && r.status == Status::Done {
-            open_path(&r.target);
+        if matches!(r.status, Status::Queued | Status::Paused | Status::Active) {
+            let tip = if r.high { "Back to normal priority" } else { "High priority" };
+            if icons::toggle(ui, Icon::High, tip, r.high).clicked() {
+                self.eng.set_high(&[r.id], !r.high);
+            }
         }
-        let hit = match resp.interact_pointer_pos() {
-            Some(at) if resp.secondary_clicked() => Some(Hit::Menu(vec![r.id], at)),
-            _ => resp.clicked().then_some(Hit::Click(r.id)),
-        };
-        if cut || r.error.is_some() {
-            let tip = match &r.error {
-                Some(e) => format!("{}\n{e}", r.name),
-                None => r.name.clone(),
-            };
-            resp.on_hover_text(tip);
-        }
-        hit
     }
+}
+
+/// What a file is doing, in a word or with its speed.
+fn state(p: &Palette, v: &View, r: &Row, look: &Look) -> (String, Color32) {
+    let word = match r.status {
+        Status::Active if r.speed > 512.0 => {
+            let left = (r.size - r.done.min(r.size)) as f64 / r.speed;
+            return (format!("{} · {}", fmt::speed(r.speed), fmt::time(left as u64)), p.ink);
+        }
+        Status::Active if r.conns > 0 => "Connecting",
+        Status::Active if look.yielding && !r.high => "Waiting",
+        Status::Active => "Starting",
+        Status::Checking => "Checking",
+        Status::Failed => return ("Failed".into(), p.danger),
+        Status::Done => "Done",
+        Status::Paused => "Paused",
+        Status::Queued if v.settings.paused => "Paused",
+        Status::Queued => "Waiting",
+    };
+    (word.into(), p.sub)
+}
+
+fn file_bar(ui: &Ui, p: &Palette, rect: Rect, r: &Row) {
+    if matches!(r.status, Status::Active | Status::Checking) || (r.done > 0 && r.status != Status::Done) {
+        let color = match r.status {
+            Status::Active | Status::Checking => p.accent,
+            Status::Failed => p.danger,
+            _ => p.faint,
+        };
+        under(ui, p, rect, ("bar", r.id), r.done, r.size, color);
+    }
+}
+
+fn file_hit(_: &Ui, r: &Row, resp: egui::Response, cut: bool) -> Option<Hit> {
+    if resp.double_clicked() && r.status == Status::Done {
+        open_path(&r.target);
+    }
+    let hit = match resp.interact_pointer_pos() {
+        Some(at) if resp.secondary_clicked() => Some(Hit::Menu(vec![r.id], at)),
+        _ => resp.clicked().then_some(Hit::Click(r.id)),
+    };
+    if cut || r.error.is_some() {
+        resp.on_hover_text(r.error.as_ref().map_or(r.name.clone(), |e| format!("{}\n{e}", r.name)));
+    }
+    hit
 }
 
 /// What can be done with these files, in the menu's order.
@@ -821,45 +834,53 @@ fn common_place<'a>(rows: impl Iterator<Item = &'a Row>) -> PathBuf {
     all.unwrap_or_default()
 }
 
-/// Where a row's columns end. They're the same for downloads, folders and
-/// files, so that everything lines up.
-struct Cols {
-    /// Where the buttons start.
-    acts: f32,
-    eta: f32,
-    speed: f32,
-    size: f32,
-    files: f32,
-    wide: bool,
-}
-
-impl Cols {
-    fn of(full: Rect) -> Cols {
-        let acts = full.right() - 72.0;
-        Cols { acts, eta: acts - 4.0, speed: acts - 88.0, size: acts - 166.0, files: acts - 294.0, wide: full.width() > 600.0 }
-    }
-}
-
 /// What's behind a row.
-pub(super) fn backdrop(ui: &Ui, p: &Palette, rect: Rect, heading: bool, over: bool, selected: bool) {
-    if heading {
-        ui.painter().rect_filled(rect, 0, p.sunken);
-    }
+pub(super) fn backdrop(ui: &Ui, p: &Palette, rect: Rect, over: bool, selected: bool) {
+    let rect = rect.shrink2(vec2(0.0, 1.0));
     if selected {
-        ui.painter().rect_filled(rect, 0, p.accent.gamma_multiply(if over { 0.24 } else { 0.18 }));
+        ui.painter().rect_filled(rect, 7, p.accent.gamma_multiply(if over { 0.24 } else { 0.18 }));
     } else if over {
-        ui.painter().rect_filled(rect, 0, p.pill.gamma_multiply(0.5));
+        ui.painter().rect_filled(rect, 7, p.pill.gamma_multiply(0.6));
     }
 }
 
-/// Writes a name from `at` up to `end`; returns whether it had to be cut.
-pub(super) fn name(ui: &Ui, at: egui::Pos2, end: f32, text: &str, font: egui::FontId, color: Color32) -> bool {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+/// The square with a download's icon.
+fn tile(ui: &Ui, p: &Palette, rect: Rect, icon: Icon) {
+    let at = Rect::from_center_size(pos2(rect.left() + 6.0 + TILE / 2.0, rect.center().y), egui::Vec2::splat(TILE));
+    ui.painter().rect_filled(at, 8, p.pill);
+    icons::paint_large(ui.painter(), at.center(), icon, 1.25, p.sub);
+}
+
+/// How far a row's figures have moved over to make room for its buttons.
+pub(super) fn slide(ui: &Ui, resp: &egui::Response, over: bool) -> f32 {
+    ui.ctx().animate_bool_with_time(resp.id.with("slide"), over, 0.09) * (ACTS + 2.0)
+}
+
+/// Writes a figure that ends at `at`; returns where it starts.
+pub(super) fn figure(ui: &Ui, at: egui::Pos2, text: String, color: Color32) -> f32 {
+    ui.painter().text(at, Align2::RIGHT_CENTER, text, theme::sans(12.0), color).left()
+}
+
+/// Text without what the fonts can't show, such as the latest emoji, which
+/// would only be boxes.
+pub(super) fn legible<'a>(ui: &Ui, text: &'a str, font: &egui::FontId) -> std::borrow::Cow<'a, str> {
+    if text.is_ascii() || ui.fonts_mut(|f| f.has_glyphs(font, text)) {
+        return text.into();
+    }
+    let known: String = ui.fonts_mut(|f| text.chars().map(|c| if c.is_ascii() || f.has_glyph(font, c) { c } else { ' ' }).collect());
+    let s = known.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.is_empty() { text.into() } else { s.into() }
+}
+
+/// Writes text from `at` up to `end`; returns whether it had to be cut, and
+/// where it ends.
+pub(super) fn write(ui: &Ui, at: egui::Pos2, end: f32, text: &str, font: egui::FontId, color: Color32) -> (bool, f32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(legible(ui, text, &font).into_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width((end - at.x).max(30.0));
     let g = ui.painter().layout_job(job);
-    let cut = g.elided;
+    let out = (g.elided, at.x + g.size().x);
     ui.painter().galley(pos2(at.x, at.y - g.size().y / 2.0), g, color);
-    cut
+    out
 }
 
 /// Progress along the line under a heading.
@@ -872,8 +893,8 @@ pub(super) fn under(ui: &Ui, p: &Palette, rect: Rect, id: impl Hash + std::fmt::
 }
 
 /// Room for a row's buttons. It takes no space, so the rows below stay put.
-fn buttons(ui: &mut Ui, rect: Rect, id: impl Hash + std::fmt::Debug) -> Ui {
-    let at = Rect::from_min_max(pos2(Cols::of(rect).acts, rect.top() + 4.0), pos2(rect.right(), rect.bottom() - 6.0));
+pub(super) fn buttons(ui: &mut Ui, rect: Rect, id: impl Hash + std::fmt::Debug) -> Ui {
+    let at = Rect::from_min_max(pos2(rect.right() - ACTS, rect.center().y - 12.0), pos2(rect.right() - 6.0, rect.center().y + 12.0));
     let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(at).layout(Layout::right_to_left(Align::Center)));
     child.spacing_mut().item_spacing.x = 1.0;
     child
@@ -883,14 +904,21 @@ pub(super) fn so_far(done: u64, size: u64) -> String {
     if done == 0 { fmt::size(size) } else { format!("{} / {}", fmt::size(done), fmt::size(size)) }
 }
 
-fn how_many(done: usize, files: usize, wide: bool) -> String {
-    match (done, wide) {
+/// The same with a percentage.
+pub(super) fn progress(done: u64, size: u64) -> String {
+    if done == 0 || size == 0 { so_far(done, size) } else { format!("{} · {}", so_far(done, size), percent(done, size)) }
+}
+
+fn how_many(done: usize, files: usize) -> String {
+    match done {
         _ if files == 1 => "1 file".into(),
-        (0, _) => format!("{files} files"),
-        _ if done == files => format!("{files} files"),
-        (_, true) => format!("{done} of {files} files"),
-        (_, false) => format!("{done}/{files}"),
+        _ if done == 0 || done == files => format!("{} files", thousands(files)),
+        _ => format!("{} of {} files", thousands(done), thousands(files)),
     }
+}
+
+fn thousands(n: usize) -> String {
+    if n < 1000 { n.to_string() } else { format!("{},{:03}", n / 1000, n % 1000) }
 }
 
 /// A folder as the list calls it: its path inside the downloads folder.

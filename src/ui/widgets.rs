@@ -163,7 +163,7 @@ pub fn menu_item(ui: &mut Ui, text: &str, mark: Mark) -> bool {
         Mark::Tick => tick(paint, c, p.accent),
         Mark::Up => arrow(-1.0),
         Mark::Down => arrow(1.0),
-        Mark::Key(k) => _ = paint.text(pos2(rect.right() - 9.0, c.y), egui::Align2::RIGHT_CENTER, k, theme::mono(10.5), p.faint),
+        Mark::Key(k) => _ = paint.text(pos2(rect.right() - 9.0, c.y), egui::Align2::RIGHT_CENTER, k, theme::sans(11.5), p.faint),
     }
     r.clicked()
 }
@@ -243,7 +243,7 @@ pub fn field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32) 
         egui::TextEdit::singleline(value)
             .id(id)
             .frame(egui::Frame::NONE)
-            .font(theme::mono(12.0))
+            .font(theme::sans(12.5))
             .text_color(p.ink)
             .hint_text(RichText::new(hint).font(theme::sans(12.5)).color(p.faint))
             .desired_width(f32::INFINITY),

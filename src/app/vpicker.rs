@@ -126,7 +126,7 @@ impl VPicker {
         }
         for item in found.into_iter().flat_map(|f| f.items) {
             let queued = vids.waiting_for(&item);
-            self.picks.push(Pick { on: !queued && !item.live, item, queued, have: false });
+            self.picks.push(Pick { on: !queued && !item.live && !(item.vod && self.list.is_some()), item, queued, have: false });
         }
         if self.single() {
             self.picks[0].on = !self.picks[0].item.live;
@@ -146,7 +146,9 @@ impl VPicker {
             if p.have != have {
                 p.have = have;
                 if !one {
-                    p.on = !have && !p.queued && !p.item.live;
+                    // A streamer's recordings are hours long each, so those are
+                    // for picking.
+                    p.on = !have && !p.queued && !p.item.live && !(p.item.vod && self.list.is_some());
                 }
             }
         }
@@ -196,7 +198,7 @@ fn tile(ui: &mut Ui, name: &str, note: &str, on: bool, width: f32, height: f32) 
     let up = if note.is_empty() { 0.0 } else { 8.0 };
     ui.painter().text(c - vec2(0.0, up), Align2::CENTER_CENTER, name, theme::medium(13.0), p.ink);
     if !note.is_empty() {
-        ui.painter().text(c + vec2(0.0, 9.5), Align2::CENTER_CENTER, note, theme::mono(10.5), p.sub);
+        ui.painter().text(c + vec2(0.0, 9.5), Align2::CENTER_CENTER, note, theme::sans(11.5), p.sub);
     }
     r.clicked()
 }
@@ -265,7 +267,7 @@ impl App {
         ui.label(RichText::new(text).color(p.sub));
         if let Some(l) = pk.links.first() {
             ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(l).font(theme::mono(11.0)).color(p.faint)).truncate());
+            ui.add(egui::Label::new(RichText::new(l).font(theme::sans(12.0)).color(p.faint)).truncate());
         }
         ui.add_space(16.0);
         ui.horizontal(|ui| {
@@ -307,13 +309,13 @@ impl App {
                 stamp(ui, pic, &fmt::clock(s), 11.5);
             }
             let x = pic.right() + 18.0;
-            let mut job = egui::text::LayoutJob::simple(i.title.clone(), theme::semibold(16.0), p.ink, rect.right() - x);
+            let mut job = egui::text::LayoutJob::simple(list::legible(ui, &i.title, &theme::semibold(16.0)).into_owned(), theme::semibold(16.0), p.ink, rect.right() - x);
             job.wrap.max_rows = 3;
             let g = ui.painter().layout_job(job);
             let y = rect.top() + 2.0 + g.size().y;
             ui.painter().galley(pos2(x, rect.top()), g, p.ink);
             let about = [i.by.as_str(), i.site.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-            list::name(ui, pos2(x, y + 13.0), rect.right(), &about, theme::sans(12.5), p.sub);
+            list::write(ui, pos2(x, y + 13.0), rect.right(), &about, theme::sans(12.5), p.sub);
             let note = match &pk.picks[0] {
                 k if k.queued => Some("Already on the list"),
                 k if k.have => Some("Already in the folder"),
@@ -512,15 +514,17 @@ impl App {
         let ticked = w::check(&mut slot, k.on).clicked();
         let pic = Rect::from_center_size(pos2(rect.left() + 30.0 + 32.0, mid), vec2(64.0, 36.0));
         ui.painter().rect_filled(pic, 5, p.sunken);
-        self.thumbs.paint(ui, pic, Key::Page(k.item.thumb.clone().unwrap_or_default(), false), k.item.thumb.as_deref(), 5);
+        if !self.thumbs.paint(ui, pic, Key::Page(k.item.thumb.clone().unwrap_or_default(), false), k.item.thumb.as_deref(), 5) {
+            icons::paint(ui.painter(), pic.center(), Icon::Video, p.faint);
+        }
         let note = match () {
             _ if k.item.live => "Live now".into(),
             _ if k.queued => "On the list".into(),
             _ if k.have => "Already downloaded".into(),
             _ => k.item.secs.map(fmt::clock).unwrap_or_default(),
         };
-        let end = ui.painter().text(pos2(rect.right() - 8.0, mid), Align2::RIGHT_CENTER, note, theme::mono(11.0), p.sub).left();
-        let cut = list::name(ui, pos2(pic.right() + 12.0, mid), end - 14.0, &k.item.title, theme::sans(13.0), if can { p.ink } else { p.sub });
+        let end = ui.painter().text(pos2(rect.right() - 8.0, mid), Align2::RIGHT_CENTER, note, theme::sans(12.0), p.sub).left();
+        let (cut, _) = list::write(ui, pos2(pic.right() + 12.0, mid), end - 14.0, &k.item.title, theme::sans(13.0), if can { p.ink } else { p.sub });
         if (ticked || resp.clicked()) && can {
             k.on = !k.on;
         }

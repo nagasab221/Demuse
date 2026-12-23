@@ -4,17 +4,18 @@
 
 pub mod link;
 pub mod relay;
+pub mod vod;
 pub mod ytdlp;
 
 use crate::engine::store::{safe_name, Status, Store};
-use crate::engine::{average, disk_error, place, spawn, Engine, Stage};
+use crate::engine::{average, disk_error, free_space, place, spawn, Engine, Stage};
 use relay::{Meter, Relay};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use ytdlp::{Item, Order, Quality, Said, Subs, Tools, Trouble};
@@ -73,6 +74,12 @@ pub struct Job {
     /// Something the user should know, though it worked.
     #[serde(default)]
     pub note: Option<String>,
+    /// The recording of a live stream.
+    #[serde(default)]
+    pub vod: bool,
+    /// What was done to it, if that's worth knowing.
+    #[serde(default)]
+    pub info: Option<String>,
 }
 
 impl Job {
@@ -91,6 +98,8 @@ impl Job {
 struct Run {
     meter: Arc<Meter>,
     parts: Mutex<Parts>,
+    /// How far the sync is fixed, in percent from 1 on.
+    synced: AtomicU32,
 }
 
 /// The streams of one video: picture and sound are often apart.
@@ -124,6 +133,14 @@ impl Parts {
     fn sum(&self) -> (u64, u64) {
         self.0.iter().fold((0, 0), |(d, s), p| (d + p.done, s + p.size))
     }
+}
+
+/// What came out of one attempt.
+#[derive(Default, PartialEq)]
+struct Got {
+    files: Vec<PathBuf>,
+    note: Option<String>,
+    info: Option<String>,
 }
 
 struct Slot {
@@ -165,6 +182,8 @@ pub struct Row {
     pub speed: f64,
     /// Seconds until it's tried again.
     pub again: Option<u64>,
+    /// How far its sync is fixed, in percent.
+    pub synced: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -303,6 +322,8 @@ impl Videos {
                     target: None,
                     high: false,
                     note: None,
+                    vod: i.vod,
+                    info: None,
                 },
                 run: None,
                 sampled: 0,
@@ -439,6 +460,7 @@ impl Videos {
             rows: g.jobs.iter().map(|s| Row {
                 j: s.j.clone(),
                 speed: s.speed,
+                synced: s.run.as_ref().map(|r| r.synced.load(Ordering::Relaxed)).filter(|n| *n > 0),
                 again: s.after.filter(|_| s.j.status == Status::Queued).map(|t| t.saturating_duration_since(now).as_secs() + 1),
             }).collect(),
             speed: g.speed,
@@ -510,7 +532,7 @@ impl Videos {
             let running = g.jobs.iter().filter(|s| s.run.is_some() && !s.j.high).count();
             let next = g.jobs.iter().position(|s| s.j.high && ready(s)).or_else(|| g.jobs.iter().position(ready).filter(|_| running < most));
             let Some(i) = next else { return };
-            let run = Arc::new(Run { meter: Arc::default(), parts: Mutex::default() });
+            let run = Arc::new(Run { meter: Arc::default(), parts: Mutex::default(), synced: AtomicU32::new(0) });
             let s = &mut g.jobs[i];
             (s.run, s.sampled, s.after, s.j.status, s.j.error) = (Some(run.clone()), 0, None, Status::Active, None);
             let (me, j, n) = (self.clone(), s.j.clone(), s.tries);
@@ -595,17 +617,21 @@ impl Videos {
         if end == Err(Trouble::Subs) {
             // The video matters more.
             j.subs = None;
-            end = self.download(&j, &run, attempt).map(|p| (p.0, Some("Without subtitles: the site didn't hand them out".into())));
+            end = self.download(&j, &run, attempt).map(|g| Got { note: Some("Without subtitles: the site didn't hand them out".into()), ..g });
         }
         if end == Err(Trouble::Login) && !j.login && self.eng.with_settings(|s| s.video_login) {
             j.login = true;
             end = self.download(&j, &run, attempt);
         }
-        let end = end.and_then(|(file, note)| {
-            let ext = file.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-            let to = place(&file, &j.dest.join(format!("{}{ext}", j.name))).map_err(|e| Trouble::Final(disk_error(&e, &j.dest)))?;
+        let end = end.and_then(|mut g| {
+            let several = g.files.len() > 1;
+            for (n, f) in g.files.iter_mut().enumerate() {
+                let ext = f.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                let part = if several { format!(" (part {})", n + 1) } else { String::new() };
+                *f = place(f, &j.dest.join(format!("{}{part}{ext}", j.name))).map_err(|e| Trouble::Final(disk_error(&e, &j.dest)))?;
+            }
             clear(&j.work);
-            Ok((to, note))
+            Ok(g)
         });
         let mut g = self.lock();
         let g = &mut *g;
@@ -624,9 +650,10 @@ impl Videos {
             s.j.login = j.login;
         }
         match end {
-            Ok((to, note)) => {
-                let size = fs::metadata(&to).map_or(s.j.size, |m| m.len());
-                (s.j.status, s.j.size, s.j.done, s.j.target, s.j.note, s.j.error) = (Status::Done, size, size, Some(to), note, None);
+            Ok(g) => {
+                let size = g.files.iter().filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
+                (s.j.status, s.j.size, s.j.done, s.j.error) = (Status::Done, size, size, None);
+                (s.j.target, s.j.note, s.j.info) = (g.files.into_iter().next(), g.note, g.info);
             }
             Err(_) if !mine => {}
             Err(Trouble::Cancelled) => s.j.status = Status::Queued,
@@ -658,20 +685,68 @@ impl Videos {
         }
     }
 
-    fn download(&self, j: &Job, run: &Arc<Run>, attempt: u32) -> Result<(PathBuf, Option<String>), Trouble> {
+    fn download(&self, j: &Job, run: &Arc<Run>, attempt: u32) -> Result<Got, Trouble> {
         fs::create_dir_all(&j.work).map_err(|e| Trouble::Final(disk_error(&e, &j.dest)))?;
         let proxy = self.relay.admit(&run.meter);
         let common = self.eng.with_settings(|s| s.video_common);
-        let order = Order { url: &j.url, index: j.index, quality: j.quality, common, subs: j.subs.as_ref(), proxy: &proxy, work: &j.work, attempt };
+        let order = Order { url: &j.url, index: j.index, quality: j.quality, common, subs: j.subs.as_ref(), proxy: &proxy, work: &j.work, attempt, vod: j.vod };
         let mut c = self.tools.command(j.login);
         c.args(ytdlp::arguments(&order));
         let end = self.follow(run, &mut c);
         self.relay.dismiss(&run.meter);
         let (file, secs) = end?;
+        if j.vod {
+            return self.sync(j, run, file, secs.or(j.secs.map(|s| s as f64)));
+        }
         if !ytdlp::whole(&self.tools, &file, secs.or(j.secs.map(|s| s as f64)), j.quality.audio(), &run.meter.cancel) {
             return Err(if run.meter.cancel.load(Ordering::Relaxed) { Trouble::Cancelled } else { Trouble::Incomplete });
         }
-        Ok((file, None))
+        Ok(Got { files: vec![file], ..Default::default() })
+    }
+
+    /// Makes a live stream's recording fit for editing; see [`vod`].
+    fn sync(&self, j: &Job, run: &Arc<Run>, file: PathBuf, secs: Option<f64>) -> Result<Got, Trouble> {
+        let cancel = &run.meter.cancel;
+        let tell = |from: f64, to: f64| move |part: f64| run.synced.store(((from + (to - from) * part) as u32).clamp(1, 99), Ordering::Relaxed);
+        {
+            let mut g = self.lock();
+            if let Some(s) = g.jobs.iter_mut().find(|s| s.run.as_ref().is_some_and(|r| Arc::ptr_eq(r, run))) {
+                s.j.status = Status::Checking;
+            }
+        }
+        let sound = match j.quality {
+            Quality::M4a => Some("m4a"),
+            Quality::Mp3 => Some("mp3"),
+            _ => None,
+        };
+        let work = || -> Result<Result<Got, Trouble>, vod::Hitch> {
+            let plan = vod::plan(&file, cancel, &tell(1.0, 10.0))?;
+            if secs.is_some_and(|s| s > 60.0 && plan.length().1 < s * 0.8) {
+                return Ok(Err(Trouble::Incomplete));
+            }
+            let (need, free) = (fs::metadata(&file)?.len(), free_space(&j.work));
+            if sound.is_none() && free.is_some_and(|f| f < need) {
+                return Ok(Err(Trouble::Final(format!("Fixing the sync needs {} of free space for a while", crate::fmt::size(need)))));
+            }
+            let make = vod::Make { sound, title: &j.title, by: &j.by, url: &j.url };
+            let (files, off) = vod::make(&self.tools, &file, &plan, &make, &j.work, cancel, &tell(10.0, 100.0))?;
+            let note = (off > 0.2).then(|| format!("Sound and picture may be {off:.1} s apart at the end"));
+            Ok(Ok(Got { files, info: note.is_none().then(|| plan.note(sound.is_none())).filter(|s| !s.is_empty()), note }))
+        };
+        match work() {
+            Ok(end) => end,
+            Err(_) if cancel.load(Ordering::Relaxed) => Err(Trouble::Cancelled),
+            Err(vod::Hitch::Missing) => Err(Trouble::Final("ffmpeg isn't installed".into())),
+            Err(vod::Hitch::Disk(e)) => Err(Trouble::Final(disk_error(&e, &j.dest))),
+            Err(vod::Hitch::Odd(why)) if sound.is_some() => Err(Trouble::Final(format!("Couldn't get the sound out of it: {why}"))),
+            // Hours of downloading aren't thrown away for that.
+            Err(_) => {
+                let stream = fs::File::open(&file).and_then(|mut f| { let mut b = [0]; f.read_exact(&mut b).map(|_| b[0] == 0x47) }).unwrap_or(false);
+                let to = file.with_extension("ts");
+                let file = if stream && fs::rename(&file, &to).is_ok() { to } else { file };
+                Ok(Got { files: vec![file], note: Some("As the site sent it: fixing its sync didn't work".into()), info: None })
+            }
+        }
     }
 
     /// Runs yt-dlp and keeps the list up to date with what it says.

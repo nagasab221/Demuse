@@ -3,12 +3,16 @@
 A small, fast downloader for Linux, for videos and for MEGA, written in Rust with
 egui. Paste a link anywhere in the window and it opens the right page.
 
-**Videos** from YouTube, Instagram, Reddit and everything else
+**Videos** from YouTube, Twitch, Kick, Instagram, Reddit and everything else
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) knows:
 
 - Pick a resolution with its size next to it, or sound only (M4A, MP3).
 - Subtitles, playlists with a tick for each video, several links at once.
 - Files that play everywhere (H.264 in MP4) unless you'd rather have the best.
+- Recordings of live streams from Twitch and Kick come out ready for editing: one
+  MP4 that starts at zero, with sound and picture in sync. Pauses in the stream
+  are cut out of both, silence fills what's missing from only the sound, and
+  Kick's opening advert is left out. The picture isn't encoded again.
 - Pause, resume, retry; every file is checked to play until its end.
 - Sites that want a login can use Firefox's, if you allow it.
 - Never goes through the free proxies.

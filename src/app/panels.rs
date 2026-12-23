@@ -285,7 +285,7 @@ fn setting(ui: &mut Ui, p: &Palette, name: &str, about: &str, control: impl FnOn
 fn stepper(ui: &mut Ui, p: &Palette, n: usize, min: usize, max: usize, step: usize) -> Option<usize> {
     let (rect, _) = ui.allocate_exact_size(vec2(92.0, 28.0), Sense::hover());
     ui.painter().rect_filled(rect, 8, p.sunken);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, n, theme::mono(12.0), p.ink);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, n, theme::sans(12.5), p.ink);
     let mut out = None;
     for (plus, x, can) in [(false, rect.left() + 14.0, n > min), (true, rect.right() - 14.0, n < max)] {
         let b = Rect::from_center_size(pos2(x, rect.center().y), vec2(24.0, 24.0));
