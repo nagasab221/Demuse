@@ -1,0 +1,36 @@
+#!/bin/sh
+# Builds libtorrent, the engine for torrents, as a static library that goes
+# into Demuse itself. Needed once; takes a few minutes. Uses Boost's headers
+# from the system, or fetches them (Arch only) without installing anything.
+set -eu
+V=2.1.3
+SUM=de05681acc564651211b4351af7d633a7a225587f0604611d657729dec299ae6
+BASE=${DEMUSE_NATIVE:-${XDG_CACHE_HOME:-$HOME/.cache}/demuse-build}
+OUT=$BASE/libtorrent-$V
+[ -f "$OUT/done" ] && { echo "The torrent engine is ready in $OUT"; exit 0; }
+mkdir -p "$BASE"
+WORK=$(mktemp -d "$BASE/work.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+if [ -d /usr/include/boost ]; then
+    BOOST=/usr/include
+else
+    BOOST=$BASE/boost/usr/include
+    if [ ! -d "$BOOST/boost" ]; then
+        URL=$(pacman -Sp boost 2>/dev/null | grep '/boost-[0-9]' | head -n1) || true
+        [ -n "$URL" ] || { echo "Please install Boost's headers first (package boost or libboost-dev)" >&2; exit 1; }
+        curl -fL -o "$WORK/boost.pkg" "$URL"
+        mkdir -p "$BASE/boost"
+        bsdtar -xf "$WORK/boost.pkg" -C "$BASE/boost" usr/include
+    fi
+fi
+curl -fL -o "$WORK/lt.tar.gz" "https://github.com/arvidn/libtorrent/releases/download/v$V/libtorrent-rasterbar-$V.tar.gz"
+echo "$SUM  $WORK/lt.tar.gz" | sha256sum -c - >/dev/null
+tar -xf "$WORK/lt.tar.gz" -C "$WORK"
+cmake -S "$WORK/libtorrent-rasterbar-$V" -B "$WORK/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DCMAKE_CXX_STANDARD=17 -Dfpic=ON -DBoost_INCLUDE_DIR="$BOOST" -DBoost_NO_BOOST_CMAKE=ON \
+    -DCMAKE_POLICY_DEFAULT_CMP0167=OLD -DCMAKE_INSTALL_PREFIX="$OUT" -DCMAKE_INSTALL_LIBDIR=lib
+cmake --build "$WORK/build" -j "$(nproc)"
+cmake --install "$WORK/build" >/dev/null
+echo "$BOOST" > "$OUT/boost"
+touch "$OUT/done"
+echo "The torrent engine is ready in $OUT"

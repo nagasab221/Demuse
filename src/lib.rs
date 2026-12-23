@@ -14,5 +14,6 @@ pub mod power;
 pub mod single;
 #[cfg(feature = "gui")]
 pub mod ui;
+pub mod torrent;
 pub mod video;
 pub mod web;

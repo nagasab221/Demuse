@@ -15,11 +15,13 @@ pub struct Limiter {
     bucket: Mutex<(f64, Instant)>,
     snail: AtomicBool,
     changed: Mutex<Option<Instant>>,
+    /// Everything that was paid for so far.
+    paid: AtomicU64,
 }
 
 impl Limiter {
     pub fn new(rate: u64) -> Limiter {
-        Limiter { rate: rate.into(), bucket: Mutex::new((0.0, Instant::now())), snail: false.into(), changed: Mutex::new(None) }
+        Limiter { rate: rate.into(), bucket: Mutex::new((0.0, Instant::now())), snail: false.into(), changed: Mutex::new(None), paid: 0.into() }
     }
 
     /// In snail mode every connection stays open and gets a little.
@@ -50,6 +52,30 @@ impl Limiter {
         if self.snail() { 4 * 1024 } else { 32 * 1024 }
     }
 
+    /// Bytes per second, 0 for no limit.
+    pub fn rate(&self) -> u64 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
+    pub fn paid(&self) -> u64 {
+        self.paid.load(Ordering::Relaxed)
+    }
+
+    /// Accounts for bytes that came some other way, so that what goes through
+    /// [`pay`](Self::pay) leaves room for them.
+    pub fn debit(&self, n: u64) {
+        let rate = self.rate() as f64;
+        if rate == 0.0 || n == 0 {
+            return;
+        }
+        let mut b = self.bucket.lock().unwrap();
+        let now = Instant::now();
+        b.0 = (b.0 + now.duration_since(b.1).as_secs_f64() * rate).min(rate * 0.25);
+        b.1 = now;
+        // Nobody has to wait longer than a moment for it.
+        b.0 = (b.0 - n as f64).max(-rate);
+    }
+
     pub fn on(&self) -> bool {
         self.rate.load(Ordering::Relaxed) > 0
     }
@@ -57,6 +83,7 @@ impl Limiter {
     /// Accounts for `n` bytes just read, then waits until they're paid for.
     /// Not reading meanwhile is what slows the sender down.
     pub fn pay(&self, n: usize, cancel: &AtomicBool) {
+        self.paid.fetch_add(n as u64, Ordering::Relaxed);
         let mut due = n as f64;
         loop {
             let rate = self.rate.load(Ordering::Relaxed) as f64;

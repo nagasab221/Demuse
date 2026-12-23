@@ -37,6 +37,14 @@ webpki-roots = "1"
 fastrand = "2"
 libc = "0.2"
 
+[dev-dependencies]
+# For making torrents to test with.
+sha1 = "0.10"
+
+[build-dependencies]
+# For native/torrent.cpp, the way to libtorrent.
+cc = "1"
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

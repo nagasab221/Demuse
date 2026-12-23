@@ -64,6 +64,55 @@ pub struct Settings {
     pub max_downloads: usize,
     pub conns_per_download: usize,
     pub downloads_paused: bool,
+    /// The same for torrents.
+    pub torrent_dest: PathBuf,
+    pub max_torrents: usize,
+    pub torrents_paused: bool,
+    /// What happens to a torrent once it's finished.
+    pub share: Share,
+    /// How much is given back before sharing stops, in percent.
+    pub share_ratio: u32,
+    /// Bytes per second for torrents' uploads, 0 for no limit.
+    pub upload_limit: u64,
+    /// Others connect here; 0 until one was chosen.
+    pub torrent_port: u16,
+    pub torrent_upnp: bool,
+    pub torrent_dht: bool,
+    pub torrent_pex: bool,
+    pub torrent_lan: bool,
+    pub torrent_utp: bool,
+    pub encrypt: Encrypt,
+    pub torrent_conns: usize,
+    /// Trackers that every public torrent gets as well.
+    pub torrent_trackers: String,
+    /// Torrent files that turn up in this folder are opened, or added without
+    /// asking.
+    pub watch_folder: Option<PathBuf>,
+    pub watch_quiet: bool,
+    /// Deletes the torrent file once its download has finished.
+    pub torrent_tidy: bool,
+    /// Whether to be the system's torrent program was asked.
+    pub torrent_asked: bool,
+    /// Finished archives are extracted, and deleted once that worked.
+    pub extract: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Share {
+    /// Uploads only while it downloads.
+    Never,
+    /// Until as much was given as the ratio says.
+    Ratio,
+    Forever,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Encrypt {
+    Off,
+    Prefer,
+    Require,
 }
 
 impl Default for Settings {
@@ -99,6 +148,26 @@ impl Default for Settings {
             max_downloads: 3,
             conns_per_download: 8,
             downloads_paused: false,
+            torrent_dest: home.join("Downloads"),
+            max_torrents: 3,
+            torrents_paused: false,
+            share: Share::Never,
+            share_ratio: 100,
+            upload_limit: 0,
+            torrent_port: 0,
+            torrent_upnp: true,
+            torrent_dht: true,
+            torrent_pex: true,
+            torrent_lan: true,
+            torrent_utp: true,
+            encrypt: Encrypt::Prefer,
+            torrent_conns: 150,
+            torrent_trackers: String::new(),
+            watch_folder: None,
+            watch_quiet: false,
+            torrent_tidy: false,
+            torrent_asked: false,
+            extract: false,
         }
     }
 }
