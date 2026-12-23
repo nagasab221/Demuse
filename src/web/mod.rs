@@ -298,7 +298,7 @@ impl Files {
     /// Asks what's at a link.
     pub fn look(&self, link: &str, cancel: &AtomicBool) -> Result<Found, Trouble> {
         let offline = |t: Trouble| match t {
-            Trouble::Passing(..) if !net::online() => Trouble::Passing("There's no internet connection".into(), None),
+            Trouble::Passing(..) if !net::online() => Trouble::Passing(net::offline().into(), None),
             t => t,
         };
         if let Some(drive::Place::Folder(id, key)) = drive::place(link) {
@@ -438,6 +438,11 @@ impl Files {
     /// Puts files on the list; returns how many weren't on it yet. `folder` is
     /// the shared folder they're from, which they keep to.
     pub fn add(&self, items: &[Entry], dest: &Path, folder: Option<&str>) -> usize {
+        self.put(items, dest, folder, false)
+    }
+
+    /// The same; with `later` they only go on the list for now.
+    pub fn put(&self, items: &[Entry], dest: &Path, folder: Option<&str>, later: bool) -> usize {
         let mut g = self.lock();
         let g = &mut *g;
         let set = folder.map(|name| {
@@ -471,7 +476,7 @@ impl Files {
             }
             g.jobs.push(Slot::new(Job {
                 id, url: e.link.clone(), name, dest: dir, part, target: None, size: e.size().unwrap_or(0), done: 0, mark: e.source.as_ref().and_then(|s| s.mark.clone()),
-                login: e.login, status: Status::Queued, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false, added: crate::now(), finished: 0,
+                login: e.login, status: if later { Status::Paused } else { Status::Queued }, error: None, stale: false, note: None, high: false, set: set.clone(), extracted: false, added: crate::now(), finished: 0,
             }));
             added += 1;
         }
@@ -822,7 +827,7 @@ impl Files {
         let long = matches!(end, Err(Trouble::Passing(_, Some(d))) if d.as_secs() >= 1800);
         s.tries = if useful || offline || long { 0 } else { s.tries + 1 };
         let Err(t) = end else { return };
-        s.j.error = Some(if offline { "No internet connection".into() } else { t.to_string() });
+        s.j.error = Some(if offline { net::offline().into() } else { t.to_string() });
         let wait = |s: &mut Slot, d: Duration| {
             s.j.status = Status::Queued;
             s.after = Some(Instant::now() + d);

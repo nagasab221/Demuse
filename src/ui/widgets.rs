@@ -232,21 +232,40 @@ fn field_menu(r: &Response, id: egui::Id, text: &str) {
 
 /// A one-line text field set into the page, `width` wide in all.
 pub fn field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32) -> Response {
+    field_with(ui, id, value, hint, width, 0.0)
+}
+
+/// The same, with room for something else at its right end.
+pub fn field_with(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32, room: f32) -> Response {
+    text_field(ui, id, value, hint, width, room, false)
+}
+
+/// One that shows dots.
+pub fn secret(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32) -> Response {
+    text_field(ui, id, value, hint, width, 0.0, true)
+}
+
+fn text_field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, width: f32, room: f32, secret: bool) -> Response {
     let p = pal(ui);
     let id = egui::Id::new(id);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+    let (rect, around) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
     let t = ui.ctx().animate_bool_with_time(id.with("focus"), ui.memory(|m| m.has_focus(id)), FADE);
     ui.painter().rect(rect, 4, p.field, Stroke::new(1.0, p.track.lerp_to_gamma(p.accent, t)), StrokeKind::Inside);
-    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(9.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.with_max_x(rect.right() - room).shrink2(vec2(9.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let r = inner.add(
         egui::TextEdit::singleline(value)
             .id(id)
             .frame(egui::Frame::NONE)
             .font(theme::sans(12.5))
             .text_color(p.ink)
+            .password(secret)
             .hint_text(RichText::new(hint).font(theme::sans(12.5)).color(p.faint))
             .desired_width(f32::INFINITY),
     );
+    // Next to the text counts too.
+    if around.on_hover_cursor(egui::CursorIcon::Text).clicked() {
+        r.request_focus();
+    }
     field_menu(&r, id, value);
     r
 }

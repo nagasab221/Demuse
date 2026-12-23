@@ -193,7 +193,7 @@ pub fn keep(conn: Conn) {
 
 fn idle(url: &Url) -> Option<Conn> {
     let mut all = IDLE.lock().unwrap_or_else(|p| p.into_inner());
-    let i = all.iter().rposition(|c| c.0.elapsed() < Duration::from_secs(20) && c.1.fits(url))?;
+    let i = all.iter().rposition(|c| c.0.elapsed() < Duration::from_secs(20) && c.1.fits(url) && c.1.current())?;
     Some(all.swap_remove(i).1)
 }
 
@@ -224,7 +224,7 @@ impl Session {
     /// Asks for a part of a file whose place is known, on `conn` if that fits.
     pub fn part(&self, conn: &mut Option<Conn>, a: &Address, from: u64, to: u64, p: Patience) -> Result<Head, NetError> {
         let fields = self.fields(a, Some((from, to)));
-        if let Some(c) = conn.as_mut().filter(|c| c.fits(&a.url)) {
+        if let Some(c) = conn.as_mut().filter(|c| c.fits(&a.url) && c.current()) {
             return c.request_with("GET", &a.url.path, &fields, None, p);
         }
         let (c, head) = ask(a, &fields, p)?;
@@ -267,7 +267,7 @@ fn ask(a: &Address, fields: &str, p: Patience) -> Result<(Conn, Head), NetError>
             Err(_) => {}
         }
     }
-    let mut c = Conn::open(&a.url, None, p)?;
+    let mut c = Conn::open_own(&a.url, p)?;
     let h = c.request_with("GET", &a.url.path, fields, None, p)?;
     Ok((c, h))
 }
@@ -276,6 +276,7 @@ pub fn unreachable(e: NetError) -> Trouble {
     match e {
         NetError::Cancelled => Trouble::Cancelled,
         NetError::Forged => Trouble::Passing("The site's certificate isn't valid".into(), None),
+        NetError::Own(s) => Trouble::Passing(s.into(), None),
         NetError::Failed(s) if s.starts_with("can't find") => Trouble::Passing("Can't find this site".into(), None),
         NetError::Failed(_) => Trouble::Passing("Can't reach the site".into(), None),
     }

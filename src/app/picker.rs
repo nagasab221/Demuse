@@ -370,7 +370,7 @@ impl App {
         });
         ui.add_space(6.0);
         w::hairline(ui);
-        let tall = (ui.available_height() - 75.0).max(60.0);
+        let tall = (ui.available_height() - 91.0).max(60.0);
         let mut right = false;
         egui::ScrollArea::vertical().id_salt("pick").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show_rows(ui, PICK_ROW, lines.len(), |ui, range| {
             for l in &lines[range] {
@@ -401,35 +401,24 @@ impl App {
         pk.menu = at;
         w::hairline(ui);
         ui.add_space(10.0);
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Save to").color(p.sub));
-            ui.add_space(4.0);
-            let r = w::field(ui, "pick-dest", &mut pk.dest, "Folder", (ui.available_width() - 75.0).max(60.0));
-            if r.lost_focus() {
-                pk.recheck();
-            }
-            if w::button(ui, "Browse", Kind::Soft, self.folder_choice.is_none()).clicked() {
-                let d = PathBuf::from(&pk.dest);
-                self.choose_folder(ui.ctx(), &d, Folder::MegaPicker);
-            }
-        });
-        ui.add_space(8.0);
+        if self.save_row(ui, "pick-dest", &mut pk.dest, Folder::MegaPicker, 0.0) {
+            pk.recheck();
+        }
+        ui.add_space(12.0);
         let size: u64 = pk.picked.iter().map(|i| pk.files[*i].f.size).sum();
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            let n = pk.picked.len();
-            let label = if n == 0 { "Nothing selected".into() } else { format!("Download {} · {}", count(n), fmt::size(size)) };
-            let start = w::button(ui, &label, Kind::Primary, n > 0 && Path::new(pk.dest.trim()).is_absolute()).clicked();
-            if start {
-                let kins: Vec<_> = pk.kins.iter().filter(|(i, k)| pk.picked.contains(i) && !k.same).cloned().collect();
-                if !kins.is_empty() {
-                    self.ask = Some(Ask { side: Side::Mega, kins, then: true });
-                    return false;
-                }
-                self.add_mega(pk, &[]);
-            }
-            start | w::button(ui, "Cancel", Kind::Soft, true).clicked()
-        })
-        .inner
+        let n = pk.picked.len();
+        let info = if n == 0 { "Nothing selected".into() } else { format!("{}, {}", count(n), fmt::size(size)) };
+        let idle = !egui::Popup::is_any_open(ui.ctx()) && !self.asking();
+        if foot(ui, p, (&info, p.sub), false, n > 0 && Path::new(pk.dest.trim()).is_absolute(), idle, |_| {}).is_none() {
+            return false;
+        }
+        let kins: Vec<_> = pk.kins.iter().filter(|(i, k)| pk.picked.contains(i) && !k.same).cloned().collect();
+        if !kins.is_empty() {
+            self.ask = Some(Ask { side: Side::Mega, kins, then: true });
+            return false;
+        }
+        self.add_mega(pk, &[]);
+        true
     }
 
     fn add_mega(&mut self, pk: &Picker, except: &[usize]) {
@@ -441,6 +430,7 @@ impl App {
                         self.eng.add(l, &want, &dest);
                     }
                 }
+                self.used(&dest);
                 self.eng.set(|s| s.dest = dest);
                 self.show_new();
     }

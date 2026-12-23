@@ -1,5 +1,6 @@
 //! Talking to yt-dlp: what it's asked, and what its answers mean.
 
+use super::extra::{self, Extra, Sponsors, Voice};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -22,11 +23,26 @@ pub enum Quality {
     Lines(u32),
     M4a,
     Mp3,
+    Opus,
+    Flac,
+    /// Only the subtitles.
+    Subs,
 }
 
 impl Quality {
     pub fn audio(self) -> bool {
-        matches!(self, Quality::M4a | Quality::Mp3)
+        self.sound().is_some()
+    }
+
+    /// The ending of its sound file, if it's one.
+    pub fn sound(self) -> Option<&'static str> {
+        Some(match self {
+            Quality::M4a => "m4a",
+            Quality::Mp3 => "mp3",
+            Quality::Opus => "opus",
+            Quality::Flac => "flac",
+            _ => return None,
+        })
     }
 
     pub fn name(self) -> String {
@@ -37,6 +53,9 @@ impl Quality {
             Quality::Lines(n) => format!("{n}p"),
             Quality::M4a => "M4A".into(),
             Quality::Mp3 => "MP3".into(),
+            Quality::Opus => "Opus".into(),
+            Quality::Flac => "FLAC".into(),
+            Quality::Subs => "Subtitles".into(),
         }
     }
 }
@@ -76,6 +95,8 @@ pub struct Item {
     pub audio: Option<u64>,
     /// Real ones first, then those made by a machine.
     pub subs: Vec<Subs>,
+    /// The languages it's spoken in, if there are several; the original first.
+    pub voices: Vec<Voice>,
     /// Being broadcast right now, or not even yet.
     pub live: bool,
     /// Only opened with the user's login.
@@ -108,6 +129,8 @@ pub enum Trouble {
     Login,
     /// The subtitles, not the video.
     Subs,
+    /// What its sponsors are, not the video.
+    Sponsors,
     /// Likely to work later.
     Passing(String),
     /// What was downloaded isn't all of it.
@@ -122,6 +145,7 @@ impl std::fmt::Display for Trouble {
             Trouble::Missing => "yt-dlp isn't installed",
             Trouble::Login => "The site only shows this to people who are logged in",
             Trouble::Subs => "The subtitles couldn't be downloaded",
+            Trouble::Sponsors => "SponsorBlock doesn't answer",
             Trouble::Incomplete => "The site sent an incomplete file",
             Trouble::Passing(s) | Trouble::Final(s) => s,
         })
@@ -136,6 +160,12 @@ pub fn judge(err: &str) -> Trouble {
     };
     let low = line.to_lowercase();
     let has = |v: &[&str]| v.iter().any(|w| low.contains(w));
+    if has(&["tunnel connection failed", "proxyerror", "unable to connect to proxy"]) && crate::net::own().is_some() {
+        return Trouble::Passing("Your proxy doesn't let it through".into());
+    }
+    if has(&["sponsorblock", "cannot cut video"]) {
+        return Trouble::Sponsors;
+    }
     if has(&["subtitles"]) {
         return Trouble::Subs;
     }
@@ -235,6 +265,12 @@ impl Tools {
         let mut c = Command::new(&self.ytdlp);
         // The user's own yt-dlp settings are for the terminal.
         c.args(["--ignore-config", "--color", "never", "--no-playlist", "--socket-timeout", "25"]);
+        // Downloads have the relay, which goes that way as well.
+        if let Some(o) = crate::net::own() {
+            for k in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+                c.env(k, o.link());
+            }
+        }
         if login {
             let key = self.browser.lock().unwrap_or_else(|p| p.into_inner()).clone();
             let from = match &self.profile {
@@ -422,6 +458,7 @@ fn item(v: &Value, url: &str, index: Option<usize>, login: bool) -> Item {
         choices,
         audio,
         subs: subtitles(v),
+        voices: extra::voices(v),
         live: v["is_live"] == true || matches!(v["live_status"].as_str(), Some("is_live" | "is_upcoming")),
         login,
         flat: false,
@@ -517,6 +554,7 @@ pub struct Order<'a> {
     /// The recording of a live stream: wanted as it is, as [`super::vod`]
     /// takes care of the rest.
     pub vod: bool,
+    pub extra: &'a Extra,
 }
 
 /// The file it makes is called `video.` and then whatever suits.
@@ -525,14 +563,25 @@ pub fn arguments(o: &Order) -> Vec<String> {
         "--newline", "--progress", "--progress-delta", "0.3", "--no-simulate", "--no-warnings",
         "--progress-template", "download:@P %(info.format_id)s|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
         "--progress-template", "postprocess:@M %(progress.postprocessor)s|%(progress.status)s",
-        "--print", "before_dl:@I %(.{format_id,filesize,filesize_approx,width,height,duration})j",
+        "--print", "before_dl:@I %(.{format_id,filesize,filesize_approx,width,height,duration,language})j",
         "--print", "before_dl:@R %(requested_formats.:.{format_id,filesize,filesize_approx,width,height})j",
         "--print", "after_move:@D %(filepath)j",
         "--retries", "5", "--fragment-retries", "8", "-N", "4", "-o", "video.%(ext)s",
     ].map(String::from).into();
     let mut add = |v: &[&str]| a.extend(v.iter().map(|s| s.to_string()));
     add(&["-I", &o.index.unwrap_or(1).to_string(), "--proxy", o.proxy, "-P", &o.work.to_string_lossy()]);
-    if o.vod {
+    if let Some((from, to)) = o.extra.part {
+        add(&["--download-sections", &format!("*{from}-{to}")]);
+    }
+    let sponsors = if o.extra.part.is_some() || o.vod { Sponsors::Keep } else { o.extra.sponsors };
+    match sponsors {
+        Sponsors::Keep => {}
+        Sponsors::Mark => add(&["--sponsorblock-mark", &extra::KINDS.join(",")]),
+        Sponsors::Cut => add(&["--sponsorblock-remove", &extra::KINDS.join(","), "--print", "after_move:@L %(duration)s"]),
+    }
+    if o.quality == Quality::Subs {
+        add(&["--skip-download", "--convert-subs", "srt"]);
+    } else if o.vod {
         add(&["--fixup", "never"]);
         if o.attempt < 3 {
             // Or missing pieces would go unnoticed.
@@ -541,14 +590,26 @@ pub fn arguments(o: &Order) -> Vec<String> {
     } else {
         add(&["--embed-metadata"]);
     }
+    // The wanted language if there is one, or else the original.
+    let speak = |all: &str| match &o.extra.voice {
+        Some(v) => {
+            let only = format!("[language^=\"{}\"]", v.code.replace(['"', '\\', ']'], ""));
+            let first: Vec<String> = all.split('/').map(|w| format!("{w}{only}")).collect();
+            format!("{}/{all}", first.join("/"))
+        }
+        None => all.to_string(),
+    };
     match o.quality {
+        Quality::Subs => {}
         q if o.vod && q.audio() => add(&["-f", "ba/b[height<=480]/b"]),
-        Quality::M4a => add(&["-f", "ba/b", "-S", "lang,acodec:aac", "-x", "--audio-format", "m4a"]),
-        Quality::Mp3 => add(&["-f", "ba/b", "-S", "lang", "-x", "--audio-format", "mp3", "--audio-quality", "0"]),
+        Quality::M4a => add(&["-f", &speak("ba/b"), "-S", "lang,acodec:aac", "-x", "--audio-format", "m4a"]),
+        Quality::Mp3 => add(&["-f", &speak("ba/b"), "-S", "lang", "-x", "--audio-format", "mp3", "--audio-quality", "0"]),
+        Quality::Opus => add(&["-f", &speak("ba/b"), "-S", "lang,acodec:opus", "-x", "--audio-format", "opus"]),
+        Quality::Flac => add(&["-f", &speak("ba/b"), "-S", "lang", "-x", "--audio-format", "flac"]),
         q => {
             // Separate picture and sound first: YouTube's joined files are
             // small, and at times cut short.
-            add(&["-f", "bv+ba/bv*+ba/b", "--merge-output-format", if o.common { "mp4" } else { "mp4/mkv" }]);
+            add(&["-f", &speak("bv+ba/bv*+ba/b"), "--merge-output-format", if o.common { "mp4" } else { "mp4/mkv" }]);
             let res = if let Quality::Lines(n) = q { format!("res:{n}") } else { "res".into() };
             // From the second failure on, let another kind of stream have a go.
             let way = if o.attempt >= 2 { "proto:m3u8" } else { "proto" };
@@ -558,7 +619,10 @@ pub fn arguments(o: &Order) -> Vec<String> {
     if let Some(s) = o.subs.filter(|_| !o.quality.audio()) {
         // A playlist's videos may name the same language in several ways.
         let codes = if s.code == "en" { "en,en-US,en-GB".into() } else { s.code.clone() };
-        add(&["--write-subs", "--embed-subs", "--sub-format", "srt/vtt/best", "--sub-langs", &codes]);
+        if o.quality != Quality::Subs {
+            add(&["--embed-subs"]);
+        }
+        add(&["--write-subs", "--sub-format", "srt/vtt/best", "--sub-langs", &codes]);
         if s.auto {
             add(&["--write-auto-subs"]);
         }
@@ -572,7 +636,9 @@ pub fn arguments(o: &Order) -> Vec<String> {
 pub enum Said {
     /// What it will download: format and size.
     Parts(Vec<(String, Option<u64>)>),
-    About { lines: Option<u32>, secs: Option<f64> },
+    About { lines: Option<u32>, secs: Option<f64>, language: Option<String> },
+    /// How long it is once parts were cut out of it.
+    Length(f64),
     Progress { format: String, done: u64, total: Option<u64>, finished: bool },
     /// It's putting the file together.
     Finishing,
@@ -587,7 +653,7 @@ pub fn hear(line: &str) -> Vec<Said> {
     match mark {
         "@I " => {
             let v = json();
-            vec![Said::Parts(part(&v).into_iter().collect()), Said::About { lines: dims(&v), secs: num(&v, "duration") }]
+            vec![Said::Parts(part(&v).into_iter().collect()), Said::About { lines: dims(&v), secs: num(&v, "duration"), language: text(&v, "language") }]
         }
         "@R " => {
             let v = json();
@@ -609,6 +675,7 @@ pub fn hear(line: &str) -> Vec<Said> {
             vec![Said::Progress { format: format.into(), done: done as u64, total: total.map(|t| t as u64), finished: status == "finished" }]
         }
         "@M " if rest.contains("started") && !rest.starts_with("MoveFiles") => vec![Said::Finishing],
+        "@L " => rest.trim().parse().map(|n| vec![Said::Length(n)]).unwrap_or_default(),
         "@D " => serde_json::from_str::<String>(rest).map(|p| vec![Said::Done(p.into())]).unwrap_or_default(),
         _ => vec![],
     }
@@ -746,5 +813,19 @@ mod tests {
             assert!(!whole(&t, &f, Some(30.0), audio, &no), "{name}, cut");
         }
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn asks_for_what_was_chosen() {
+        let ask = |quality: Quality, extra: Extra| arguments(&Order { url: "u", index: None, quality, common: true, subs: None, proxy: "p", work: Path::new("/w"), attempt: 0, vod: false, extra: &extra });
+        let after = |a: &[String], k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].clone());
+        let voice = Some(Voice { code: "es-419".into(), name: "Spanish".into() });
+        let a = ask(Quality::Lines(720), Extra { voice, part: Some((5, 9)), sponsors: Sponsors::Cut, ..Extra::default() });
+        assert_eq!(after(&a, "-f").unwrap(), r#"bv+ba[language^="es-419"]/bv*+ba[language^="es-419"]/b[language^="es-419"]/bv+ba/bv*+ba/b"#);
+        assert_eq!(after(&a, "--download-sections").unwrap(), "*5-9");
+        assert!(!a.contains(&"--sponsorblock-remove".to_string()), "their times are for the whole of it");
+        let a = ask(Quality::Opus, Extra { sponsors: Sponsors::Mark, ..Extra::default() });
+        assert_eq!((after(&a, "--audio-format").unwrap().as_str(), after(&a, "--sponsorblock-mark").unwrap().as_str()), ("opus", "sponsor,selfpromo,interaction"));
+        assert!(ask(Quality::Subs, Extra::default()).contains(&"--skip-download".to_string()));
     }
 }

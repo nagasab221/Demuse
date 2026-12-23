@@ -15,6 +15,7 @@ mod thumbs;
 mod torrents;
 mod tpicker;
 pub mod tray;
+mod upkeep;
 mod vpicker;
 
 use crate::engine::store::Status;
@@ -38,6 +39,12 @@ const KB: u64 = 1024;
 /// The margins of a dialog.
 const EDGE: f32 = 14.0;
 const INSTALL: &str = "sudo pacman -S --needed yt-dlp ffmpeg deno python-curl_cffi";
+/// How large everything can be, in percent.
+const SIZES: [u32; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
+
+/// The smallest window that everything fits into.
+const LEAST: egui::Vec2 = vec2(700.0, 400.0);
+
 const PRESETS: [u64; 5] = [0, 256 * KB, 512 * KB, 1024 * KB, 2048 * KB];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +87,8 @@ struct Removal {
     anew: bool,
     /// Whether what's on the disk goes too, where that's a choice.
     files: Option<bool>,
+    /// What's to be moved to the trash instead.
+    trash: Vec<upkeep::Rubbish>,
 }
 
 /// What a folder is being chosen for.
@@ -108,6 +117,17 @@ pub struct Parts {
     pub unpacker: Arc<Unpacker>,
 }
 
+impl Parts {
+    fn keeper(&self, side: Side) -> &dyn cards::Keeper {
+        match side {
+            Side::Videos => &self.vids,
+            Side::Torrents => &self.torrents,
+            Side::Files => &self.files,
+            Side::Mega => &self.eng,
+        }
+    }
+}
+
 pub struct App {
     eng: Arc<Engine>,
     vids: Arc<Videos>,
@@ -133,6 +153,8 @@ pub struct App {
     /// What's not installed, and when that was looked up.
     missing: (Vec<&'static str>, Option<std::time::Instant>),
     applied: Option<Palette>,
+    /// The scale that the window's smallest size was set for.
+    sized: f32,
     picker: Option<picker::Picker>,
     page: Page,
     /// The settings' section.
@@ -146,6 +168,11 @@ pub struct App {
     custom: Option<String>,
     removing: Option<Removal>,
     list: list::List,
+    /// Which files are gone from where they were put.
+    seen: upkeep::Seen,
+    /// The user's own proxy while it's being typed, and how a test of it went.
+    own_proxy: Option<crate::engine::store::OwnProxy>,
+    proxy_test: Arc<Mutex<panels::Tried>>,
     folder_choice: Option<(Folder, Receiver<Option<std::path::PathBuf>>)>,
     inbox: Receiver<tray::Msg>,
     /// The open window, for waking it from elsewhere.
@@ -184,10 +211,14 @@ impl App {
             vpicker: None,
             missing: (vec![], None),
             applied: None,
+            sized: 1.0,
             picker: None,
             custom: None,
             removing: None,
             list: Default::default(),
+            seen: Default::default(),
+            own_proxy: None,
+            proxy_test: Default::default(),
             folder_choice: None,
             inbox,
             window,
@@ -257,6 +288,7 @@ impl App {
     }
 
     fn go_to(&mut self, page: Page) {
+        self.keep_proxy();
         self.page = page;
         self.browsers = None;
     }
@@ -284,7 +316,14 @@ impl App {
             return [cards::Cards::files(testing::demo_files(), files, 60, &testing::demo_unpacking()), cards::Cards::videos(testing::demo_videos(), videos, 60), mega, cards::Cards::torrents(testing::demo_torrents(), torrents, 60, &busy)];
         }
         let n = self.eng.limiter().telling(60);
-        [cards::Cards::files(self.files.view(), files, n, &busy), cards::Cards::videos(self.vids.view(), videos, n), mega, cards::Cards::torrents(self.torrents.view(), torrents, n, &busy)]
+        let mut all = [cards::Cards::files(self.files.view(), files, n, &busy), cards::Cards::videos(self.vids.view(), videos, n), mega, cards::Cards::torrents(self.torrents.view(), torrents, n, &busy)];
+        self.seen.mark(&mut all, &self.torrents, &self.window);
+        if v.settings.tidy_days > 0 {
+            for r in all.iter_mut().flat_map(|c| &mut c.rows).filter(|r| r.is(Status::Done)) {
+                r.kept = Some(v.settings.kept.contains(&r.tag()));
+            }
+        }
+        all
     }
 
     /// The speed lately, for steady estimates.
@@ -305,7 +344,7 @@ impl App {
         let good = v.proxies.iter().filter(|x| x.state == crate::engine::pool::State::Good).count();
         let after = match v.power {
             None => "Do nothing",
-            Some(x) => power_name(x),
+            Some(x) => x.name(),
         };
         w::menu(r, 220.0, false, |ui| {
             for (tool, icon, name, about) in [
@@ -358,7 +397,7 @@ impl App {
             }
             let mut right = rect.left() - 16.0;
             if let Some(x) = v.power {
-                let g = ui.painter().layout_no_wrap(format!("Then: {}", power_name(x).to_lowercase()), theme::sans(12.5), p.ink);
+                let g = ui.painter().layout_no_wrap(format!("Then: {}", x.name().to_lowercase()), theme::sans(12.5), p.ink);
                 let rect = Rect::from_min_max(pos2(right - g.size().x, bar.top()), pos2(right, bar.bottom()));
                 ui.painter().galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, p.ink);
                 let r = ui.interact(rect, egui::Id::new("then"), Sense::click());
@@ -573,11 +612,30 @@ fn header(ui: &mut Ui, p: &Palette, title: &str, note: &str) {
     ui.add_space(12.0);
 }
 
-fn power_name(x: Power) -> &'static str {
-    match x {
-        Power::Sleep => "Sleep",
-        Power::ShutDown => "Shut down",
-    }
+/// What the last line of a dialog was clicked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Go {
+    Now,
+    Later,
+}
+
+/// A dialog's last line: what it comes to, and what can be done. More buttons
+/// come from `more`, left of the usual ones.
+fn foot(ui: &mut Ui, p: &Palette, info: (&str, Color32), later: bool, can: bool, idle: bool, more: impl FnOnce(&mut Ui)) -> Option<Go> {
+    let line = ui.cursor().top() + 0.5;
+    ui.painter().hline(ui.max_rect().expand(EDGE).x_range(), line, Stroke::new(1.0, p.line));
+    ui.add_space(11.0);
+    // With nothing being typed or open, Enter is enough.
+    let enter = idle && ui.ctx().memory(|m| m.focused()).is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 26.0), Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let now = w::button(ui, "Download", Kind::Primary, can).clicked() || enter && can;
+        let wait = later && w::button(ui, "Later", Kind::Soft, can).on_hover_text("Puts it on the list, paused").clicked();
+        more(ui);
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(RichText::new(info.0).font(theme::sans(12.5)).color(info.1)));
+        if now { Some(Go::Now) } else { wait.then_some(Go::Later) }
+    })
+    .inner
 }
 
 impl App {
@@ -588,9 +646,44 @@ impl App {
         }
     }
 
+    /// Keeps everything as large as the user wants it.
+    fn zoom(&mut self, ctx: &egui::Context, percent: u32) {
+        let by = |up: bool| if up { SIZES.into_iter().find(|s| *s > percent) } else { SIZES.into_iter().rev().find(|s| *s < percent) };
+        let key = ctx.input_mut(|i| {
+            use egui::{Key, Modifiers};
+            let mut hit = |k: Key| i.consume_key(Modifiers::COMMAND, k) || i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, k);
+            match () {
+                _ if hit(Key::Plus) || hit(Key::Equals) => by(true),
+                _ if hit(Key::Minus) => by(false),
+                _ if hit(Key::Num0) => Some(100),
+                _ => None,
+            }
+        });
+        if let Some(n) = key {
+            self.eng.set(|s| s.zoom = n);
+        }
+        let to = key.unwrap_or(percent).clamp(SIZES[0], SIZES[SIZES.len() - 1]) as f32 / 100.0;
+        if (ctx.zoom_factor() - to).abs() > 0.001 {
+            ctx.set_zoom_factor(to); // from the next picture on
+            return;
+        }
+        if self.sized == to {
+            return;
+        }
+        self.sized = to;
+        // The smallest window still has to fit the screen.
+        let least = ctx.input(|i| i.viewport().monitor_size).map_or(LEAST, |s| LEAST.min(s * 0.9));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
+        let now = ctx.content_rect().size();
+        if now.x < least.x || now.y < least.y {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(now.max(least)));
+        }
+    }
+
     fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let v = self.view();
+        self.zoom(&ctx, v.settings.zoom);
         let choice = ThemeChoice::from_key(&v.settings.theme);
         let p = theme::palette(&v.settings.skin, choice.is_dark(&ctx));
         if self.applied != Some(p) {
@@ -696,7 +789,7 @@ impl App {
         let Some(tool) = self.tool else { return };
         let size = match tool {
             Tool::Proxies => vec2(640.0, 460.0),
-            Tool::After => vec2(360.0, 170.0),
+            Tool::After => vec2(360.0, if v.power == Some(Power::Command) { 218.0 } else { 170.0 }),
         };
         let closed = self.dialog(ctx, p, "tool", size, |me, ui| match tool {
             Tool::Proxies => me.proxies(ui, p, v),
@@ -750,6 +843,60 @@ impl App {
             });
         });
         keep && !(ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.asking())
+    }
+
+    /// Where to save: a field, the folders used lately, and a way to look for
+    /// another. Returns whether it has changed.
+    fn save_row(&mut self, ui: &mut Ui, id: &str, dest: &mut String, what: Folder, label: f32) -> bool {
+        let p = w::pal(ui);
+        let mut changed = false;
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let name = ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Save to", theme::sans(12.5), p.sub);
+        let mut slot = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(row.with_min_x((row.left() + label).max(name.right() + 12.0))).layout(Layout::left_to_right(Align::Center)));
+        slot.spacing_mut().item_spacing.x = 8.0;
+        let ui = &mut slot;
+        let width = (ui.available_width() - 74.0).max(60.0);
+        let at = Rect::from_min_size(ui.cursor().min, vec2(width, 26.0));
+        changed |= w::field_with(ui, id, dest, "Folder", width, 20.0).lost_focus();
+        let arrow = at.with_min_x(at.right() - 26.0);
+        let r = ui.interact(arrow, egui::Id::new((id, "recent")), Sense::click());
+        let t = w::hover_t(ui, &r, true);
+        ui.painter().rect_filled(arrow.shrink(1.0), 3, mix(p.field, p.pill, t));
+        icons::paint(ui.painter(), arrow.center(), Icon::Down, mix(p.sub, p.ink, t));
+        w::menu(&r.on_hover_text("Folders used lately"), at.width() - 6.0, false, |ui| {
+            for d in self.recent_folders() {
+                let on = std::path::Path::new(dest.trim()) == d;
+                if w::menu_item(ui, &short_path(&d), if on { Mark::Tick } else { Mark::None }) {
+                    *dest = d.display().to_string();
+                    changed = true;
+                }
+            }
+        });
+        if w::button(ui, "Browse", Kind::Soft, self.folder_choice.is_none()).clicked() {
+            self.choose_folder(ui.ctx(), std::path::Path::new(dest.trim()), what);
+        }
+        changed
+    }
+
+    /// The folders chosen lately, then those from the settings.
+    fn recent_folders(&self) -> Vec<std::path::PathBuf> {
+        let mut out: Vec<std::path::PathBuf> = vec![];
+        let all = self.eng.with_settings(|s| s.recent.iter().chain([&s.file_dest, &s.torrent_dest, &s.video_dest, &s.dest]).cloned().collect::<Vec<_>>());
+        for d in all {
+            if !out.contains(&d) && out.len() < 10 {
+                out.push(d);
+            }
+        }
+        out
+    }
+
+    /// Notes that something was just saved there.
+    fn used(&self, dir: &std::path::Path) {
+        self.eng.set(|s| {
+            s.recent.retain(|d| d != dir);
+            s.recent.insert(0, dir.to_path_buf());
+            s.recent.truncate(8);
+        });
     }
 
     /// Says how to install what's missing, once there are videos to come.

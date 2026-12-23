@@ -248,6 +248,7 @@ impl App {
             a.trouble = match (&r.error, &r.note) {
                 (Some(e), _) if r.is(Status::Failed) => Some((e.clone(), p.danger)),
                 (Some(e), _) if r.open() => Some((e.clone(), p.warn)),
+                _ if r.gone => Some(("It isn't here any more: moved, renamed or deleted".into(), p.sub)),
                 (_, Some(n)) if r.is(Status::Done) => Some((n.clone(), p.warn)),
                 _ => None,
             };
@@ -288,10 +289,11 @@ impl App {
                 (Some(j), _) => {
                     if single {
                         a.facts.push(("Quality", j.kind()));
-                        a.facts.push(("Length", j.secs.map(fmt::clock).unwrap_or_default()));
+                        a.facts.push(("Length", j.length().map(fmt::clock).unwrap_or_default()));
                     }
                     a.facts.push(("From", [j.by.as_str(), j.site.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")));
                     if single {
+                        a.facts.push(("Language", j.extra.voice.as_ref().map(|v| v.name.clone()).unwrap_or_default()));
                         a.facts.push(("Subtitles", j.subs.as_ref().map(|s| s.name.clone()).unwrap_or_default()));
                         a.facts.push(("Done to it", j.info.clone().unwrap_or_default()));
                     }

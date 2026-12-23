@@ -227,7 +227,7 @@ fn arrange(sections: Vec<Section>) -> (Vec<Part>, i64, Vec<i64>) {
 
 /// What the new files are to be.
 pub struct Make<'a> {
-    /// `None` for picture and sound, or else "m4a" or "mp3".
+    /// `None` for picture and sound, or else the ending of a sound file.
     pub sound: Option<&'a str>,
     pub title: &'a str,
     pub by: &'a str,
@@ -300,6 +300,8 @@ fn command(t: &Tools, kind: Kind, part: &Part, m: &Make, out: &Path) -> Command 
         c.args(["-map", "0:a:0", "-af", &format!("aresample=48000:async=1:min_hard_comp=0.02:first_pts={}", secs * 48_000)]);
         match m.sound {
             Some("mp3") => c.args(["-c:a", "libmp3lame", "-q:a", "0"]),
+            Some("opus") => c.args(["-c:a", "libopus", "-b:a", "192k"]),
+            Some("flac") => c.args(["-c:a", "flac"]),
             _ => c.args(["-c:a", "aac", "-b:a", "256k"]),
         };
     }

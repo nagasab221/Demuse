@@ -6,6 +6,7 @@ use demuse::engine::Engine;
 use demuse::mega::api::Api;
 use demuse::power::Power;
 use demuse::video::ytdlp::{self, Item, Quality, Subs, Tools, Trouble};
+use demuse::video::extra::{Extra, Sponsors, Voice};
 use demuse::video::{Row, Videos, View, Wish};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -71,7 +72,7 @@ impl Bench {
         let v = Videos::start_with(store, e.clone(), tools()).unwrap();
         (e, v)
     }
-    fn wish(&self) -> Wish { Wish { quality: Quality::Lines(1080), subs: None, dest: self.out(), folder: None, list: None, total: 1 } }
+    fn wish(&self) -> Wish { Wish { quality: Quality::Lines(1080), subs: None, dest: self.out(), folder: None, list: None, total: 1, extra: Extra::default(), later: false } }
     fn files(&self) -> Vec<String> {
         fn all(d: &Path, base: &Path, v: &mut Vec<String>) {
             for f in std::fs::read_dir(d).unwrap().flatten() {
@@ -130,6 +131,36 @@ fn downloads_and_names_files() {
     assert!(b.files().contains(&"Song.mp3".to_string()));
     v.clear_done();
     assert!(v.view().rows.is_empty() && b.files().len() == 4, "the files stay");
+    end(e, v);
+}
+
+#[test]
+fn does_more_than_whole_videos() {
+    let (at, _) = server(0, 0);
+    let b = Bench::new("extra");
+    let (e, v) = b.start(|_| {});
+    let with = |x: Extra| Wish { extra: x, ..b.wish() };
+    let en = Some(Subs { code: "en".into(), name: "English".into(), auto: true });
+    v.add(&[item(format!("{at}/ok?1"), "Words")], &Wish { quality: Quality::Subs, subs: en.clone(), ..b.wish() });
+    v.add(&[item(format!("{at}/silent?2"), "Nothing")], &Wish { quality: Quality::Subs, subs: en, ..b.wish() });
+    let long = Item { secs: Some(60), ..item(format!("{at}/ok?3"), "Long") };
+    v.add(std::slice::from_ref(&long), &with(Extra { part: Some((5, 20)), ..Extra::default() }));
+    // Another part of the same video is another download.
+    assert_eq!(v.add(&[long], &with(Extra { part: Some((30, 40)), ..Extra::default() })), 1);
+    let cut = Extra { sponsors: Sponsors::Cut, ..Extra::default() };
+    v.add(&[Item { secs: Some(60), ..item(format!("{at}/ok?4"), "Ads") }], &with(cut.clone()));
+    v.add(&[item(format!("{at}/sponsors?5"), "Still")], &with(cut));
+    v.add(&[item(format!("{at}/ok?6"), "Dubbed")], &with(Extra { voice: Some(Voice { code: "es".into(), name: "Spanish".into() }), ..Extra::default() }));
+    assert_eq!(v.add(&[item(format!("{at}/ok?7"), "Later")], &Wish { later: true, ..b.wish() }), 1);
+    let w = wait(&v, 30, "end", |w| w.rows.iter().filter(|r| r.j.title != "Later").all(|r| matches!(r.j.status, Status::Done | Status::Failed)));
+    let of = |t: &str| w.rows.iter().find(|r| r.j.title == t).unwrap().j.clone();
+    assert_eq!((of("Words").status, of("Words").kind()), (Status::Done, "Subtitles".to_string()));
+    assert_eq!((of("Nothing").status, of("Nothing").error.unwrap()), (Status::Failed, "There are no subtitles in that language".into()));
+    assert_eq!(of("Ads").info.unwrap(), "0:07 of sponsors cut out");
+    assert!(of("Still").status == Status::Done && of("Still").note.unwrap().contains("SponsorBlock"));
+    assert_eq!(of("Dubbed").note.unwrap(), "It isn't available in Spanish");
+    assert_eq!(of("Later").status, Status::Paused);
+    assert_eq!(b.files(), ["Ads.mp4", "Dubbed.mp4", "Long (0.05 - 0.20).mp4", "Long (0.30 - 0.40).mp4", "Still.mp4", "Words.srt"]);
     end(e, v);
 }
 

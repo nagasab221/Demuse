@@ -7,7 +7,7 @@ use crate::net;
 use base64::Engine as _;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -72,9 +72,9 @@ impl Relay {
         let Some((to, first)) = target(&text) else {
             return s.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         };
-        let mut up = match connect(&to) {
-            Ok(u) => u,
-            Err(_) => return s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        let mut up = match connect(&to, &meter.cancel) {
+            Some(u) => u,
+            None => return s.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
         };
         s.set_read_timeout(None)?;
         let _ = (s.set_nodelay(true), up.set_nodelay(true));
@@ -141,18 +141,13 @@ fn target(head: &str) -> Option<(String, Option<String>)> {
     Some((at, Some(format!("{method} {path} HTTP/1.1\r\n{lines}Connection: close\r\n\r\n"))))
 }
 
-fn connect(to: &str) -> io::Result<TcpStream> {
-    let mut all: Vec<SocketAddr> = to.to_socket_addrs()?.collect();
-    // IPv6 is often there in name only.
-    all.sort_by_key(|a| a.is_ipv6());
-    let mut last = io::ErrorKind::NotFound.into();
-    for a in all.iter().take(4) {
-        match TcpStream::connect_timeout(a, Duration::from_secs(8)) {
-            Ok(s) => return Ok(s),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+fn connect(to: &str, cancel: &AtomicBool) -> Option<TcpStream> {
+    let (host, port) = to.rsplit_once(':')?;
+    let p = net::Patience { cancel, connect: Duration::from_secs(8), stall: Duration::from_secs(15) };
+    let s = net::reach(host, port.parse().ok()?, p).ok()?;
+    // From here on, waiting is up to the two ends.
+    s.set_read_timeout(None).and_then(|_| s.set_write_timeout(None)).ok()?;
+    Some(s)
 }
 
 #[cfg(test)]

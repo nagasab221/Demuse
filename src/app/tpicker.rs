@@ -258,6 +258,7 @@ impl App {
                     self.wake(Side::Torrents);
                 }
                 loop {
+                self.used(&PathBuf::from(pk.dest.trim()));
                 match pk.add(later) {
                     Ok(id) => {
                         self.show_new();
@@ -314,7 +315,7 @@ impl App {
     }
 
     fn new_torrent(&mut self, ui: &mut Ui, p: &Palette, pk: &mut TPicker, busy: bool) -> Option<Choice> {
-        let bottom = 98.0;
+        let bottom = 113.0;
         let mut size = None;
         let mut film = false;
         let mut any = true;
@@ -387,41 +388,25 @@ impl App {
                     pk.sequential = !pk.sequential;
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let little = matches!((size, free), (Some(s), Some(f)) if s > f);
-                let s = [size.map(fmt::size), free.map(|f| format!("{} free", fmt::size(f)))].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                ui.label(RichText::new(s).color(if little { p.danger } else { p.sub }));
-            });
         });
         ui.add_space(4.0);
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Save to").color(p.sub));
-            ui.add_space(4.0);
-            w::field(ui, "tpick-dest", &mut pk.dest, "Folder", (ui.available_width() - 75.0).max(60.0));
-            if w::button(ui, "Browse", Kind::Soft, self.folder_choice.is_none()).clicked() {
-                self.choose_folder(ui.ctx(), &dest, Folder::TorrentPicker);
-            }
-        });
-        ui.add_space(8.0);
+        self.save_row(ui, "tpick-dest", &mut pk.dest, Folder::TorrentPicker, 0.0);
+        ui.add_space(12.0);
         let ready = any && dest.is_absolute() && matches!(pk.now, Now::Ready(..) | Now::Looking(_));
-        let enter = !busy && ui.ctx().memory(|m| m.focused()).is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            if w::button(ui, "Download", Kind::Primary, ready).clicked() || enter && ready {
-                return Some(Choice::Download { later: false, all: false });
-            }
-            let left = pk.queue.len();
-            if left > 0 && w::button(ui, &format!("Download all {}", left + 1), Kind::Soft, ready).clicked() {
-                return Some(Choice::Download { later: false, all: true });
-            }
-            if w::button(ui, "Download later", Kind::Soft, ready).on_hover_text("Puts it on the list, paused").clicked() {
-                return Some(Choice::Download { later: true, all: false });
-            }
-            if left > 0 && w::button(ui, "Skip", Kind::Soft, true).clicked() {
-                return Some(Choice::Skip);
-            }
-            w::button(ui, "Cancel", Kind::Soft, true).clicked().then_some(Choice::Cancel)
-        })
-        .inner
+        let little = matches!((size, free), (Some(s), Some(f)) if s > f);
+        let info = [size.map(fmt::size), free.map(|f| format!("{} free", fmt::size(f)))].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let left = pk.queue.len();
+        let (mut all, mut skip) = (false, false);
+        let go = foot(ui, p, (&info, if little { p.danger } else { p.sub }), true, ready, !busy, |ui| if left > 0 {
+            all = w::button(ui, &format!("Download all {}", left + 1), Kind::Soft, ready).clicked();
+            skip = w::button(ui, "Skip", Kind::Soft, true).clicked();
+        });
+        match go {
+            _ if skip => Some(Choice::Skip),
+            _ if all => Some(Choice::Download { later: false, all: true }),
+            Some(go) => Some(Choice::Download { later: go == Go::Later, all: false }),
+            None => None,
+        }
     }
 }
 

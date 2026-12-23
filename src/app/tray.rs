@@ -110,10 +110,8 @@ impl ksni::Tray for Tray {
             menu.push(item("Pause downloads", "media-playback-pause", |t| t.pause(true)));
         }
         menu.push(CheckmarkItem { label: "Snail mode".into(), checked: self.now.snail, activate: Box::new(|t: &mut Self| { t.parts.eng.set(|s| s.snail = !s.snail); t.refresh() }), ..Default::default() }.into());
-        match self.now.power {
-            Some(Power::Sleep) => menu.push(item("Don't sleep when finished", "dialog-cancel", |t| t.parts.eng.set_power(None))),
-            Some(Power::ShutDown) => menu.push(item("Don't shut down when finished", "dialog-cancel", |t| t.parts.eng.set_power(None))),
-            None => {}
+        if let Some(x) = self.now.power {
+            menu.push(item(x.not(), "dialog-cancel", |t| t.parts.eng.set_power(None)));
         }
         menu.extend([MenuItem::Separator, item("Quit", "application-exit", |t| t.post.send(Msg::Quit))]);
         menu
@@ -212,6 +210,16 @@ pub fn run(parts: Parts, link: Option<String>, inbox: single::Inbox, hidden: boo
         Err(_) => shown.store(false, Ordering::Relaxed),
     }
 
+    {
+        let parts = parts.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            loop {
+                super::upkeep::tidy(&parts, crate::now());
+                std::thread::sleep(Duration::from_secs(300));
+            }
+        });
+    }
     let app = Rc::new(RefCell::new(App::new(parts.clone(), link, rx, post.ctx.clone(), shown)));
     let mut result = Ok(());
     let mut open = !hidden;
@@ -261,7 +269,7 @@ fn options() -> eframe::NativeOptions {
             .with_icon(icon(ICONS[2]))
             .with_decorations(false)
             .with_inner_size([980.0, 640.0])
-            .with_min_inner_size([700.0, 400.0]),
+            .with_min_inner_size(super::LEAST),
         ..Default::default()
     };
     // Waiting for the screen would hang for as long as the window is minimized
@@ -296,6 +304,9 @@ impl App {
     fn attach(&mut self, ctx: &egui::Context) {
         crate::ui::theme::install_fonts(ctx);
         self.applied = None;
+        self.sized = 1.0;
+        // The keys for that are the app's own.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         self.next = None;
         self.thumbs.new_window();
         *self.window.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctx.clone());

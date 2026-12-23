@@ -9,7 +9,8 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use base64::Engine as _;
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(250);
@@ -18,6 +19,8 @@ const AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Fi
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum NetError {
     Cancelled,
+    /// The user's own proxy is in the way, and how.
+    Own(&'static str),
     /// Couldn't get through: refused, reset, timed out, bad proxy, bad TLS.
     Failed(String),
     /// Someone in between posed as the server, with a forged certificate.
@@ -29,6 +32,7 @@ impl std::fmt::Display for NetError {
         match self {
             NetError::Cancelled => write!(f, "cancelled"),
             NetError::Failed(s) => write!(f, "{s}"),
+            NetError::Own(s) => write!(f, "{s}"),
             NetError::Forged => write!(f, "forged certificate"),
         }
     }
@@ -91,6 +95,123 @@ impl ProxyAddr {
         }
         (addr.port() != 0).then_some(ProxyAddr { scheme, addr })
     }
+}
+
+/// A proxy of the user's own, which everything but MEGA goes through.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Own {
+    pub socks: bool,
+    pub host: String,
+    pub port: u16,
+    pub login: Option<(String, String)>,
+}
+
+static OWN: RwLock<(Option<Own>, u32)> = RwLock::new((None, 0));
+
+/// Changes the user's own proxy. Idle connections from before aren't used again.
+pub fn set_own(to: Option<Own>) {
+    let mut o = OWN.write().unwrap_or_else(|p| p.into_inner());
+    if o.0 != to {
+        *o = (to, o.1 + 1);
+    }
+}
+
+fn own_now() -> (Option<Own>, u32) {
+    OWN.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+pub fn own() -> Option<Own> {
+    own_now().0
+}
+
+impl Own {
+    /// `host:port`, whatever is written before and after it.
+    pub fn read(at: &str) -> Option<(String, u16)> {
+        let at = at.trim().trim_end_matches('/');
+        let at = at.split_once("://").map_or(at, |x| x.1);
+        let (host, port) = at.rsplit_once(':')?;
+        let host = host.trim_matches(['[', ']']);
+        let good = !host.is_empty() && host.len() < 254 && !host.contains(|c: char| c.is_whitespace() || "/@\"".contains(c));
+        Some((host.to_string(), port.parse().ok().filter(|p| *p > 0)?)).filter(|_| good)
+    }
+
+    /// The way that other programs want it.
+    pub fn link(&self) -> String {
+        let safe = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+        let login = self.login.as_ref().map(|(u, p)| format!("{}:{}@", safe(u), safe(p))).unwrap_or_default();
+        format!("{}://{login}{}", if self.socks { "socks5h" } else { "http" }, joined(&self.host, self.port))
+    }
+
+    /// A connection to a server through this proxy.
+    fn reach(&self, host: &str, port: u16, p: Patience) -> Res<TcpStream> {
+        const SILENT: NetError = NetError::Own("Your proxy doesn't answer");
+        let mut addrs: Vec<SocketAddr> = (self.host.as_str(), self.port).to_socket_addrs().map_err(|_| NetError::Own("Can't find your proxy"))?.collect();
+        addrs.sort_by_key(|a| a.is_ipv6());
+        let mut tcp = Err(SILENT);
+        for a in addrs.iter().take(3) {
+            tcp = match dial(*a, p) {
+                Err(NetError::Failed(_)) => continue,
+                x => x,
+            };
+            break;
+        }
+        let mut s = Stream::Plain(tcp?);
+        let there = |e| if let NetError::Failed(_) = e { SILENT } else { e };
+        if self.socks { socks_tunnel(&mut s, host, port, self.login.as_ref(), p) } else { http_tunnel(&mut s, host, port, self.login.as_ref(), p) }.map_err(there)?;
+        match s {
+            Stream::Plain(s) => Ok(s),
+            Stream::Tls(_) => unreachable!(),
+        }
+    }
+
+    /// Whether it works, and how long it takes to get to a site.
+    pub fn test(&self, p: Patience) -> Res<Duration> {
+        let t = Instant::now();
+        handshake(self.reach("www.wikipedia.org", 443, p)?, "www.wikipedia.org", p)?;
+        Ok(t.elapsed())
+    }
+}
+
+/// `host:port`, with brackets where they're needed.
+fn joined(host: &str, port: u16) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// Whether a name is about this computer or its own network, which no proxy
+/// would find.
+fn near(host: &str) -> bool {
+    match host.trim_matches(['[', ']']).parse() {
+        Ok(std::net::IpAddr::V4(a)) => a.is_loopback() || a.is_private() || a.is_link_local(),
+        Ok(std::net::IpAddr::V6(a)) => a.is_loopback() || a.segments()[0] & 0xfe00 == 0xfc00 || a.segments()[0] & 0xffc0 == 0xfe80,
+        Err(_) => host == "localhost" || host.ends_with(".local") || !host.contains('.'),
+    }
+}
+
+/// The user's own proxy, if a server is to be reached through it.
+pub fn own_for(host: &str) -> Option<Own> {
+    own().filter(|_| !near(host))
+}
+
+/// A connection to a server, by way of the user's own proxy if there is one.
+pub fn reach(host: &str, port: u16, p: Patience) -> Res<TcpStream> {
+    match own_for(host) {
+        Some(o) => o.reach(host.trim_matches(['[', ']']), port, p),
+        None => direct(host, port, p),
+    }
+}
+
+fn direct(host: &str, port: u16, p: Patience) -> Res<TcpStream> {
+    let mut addrs: Vec<SocketAddr> = (host.trim_matches(['[', ']']), port).to_socket_addrs().map_err(|e| NetError::Failed(format!("can't find {host}: {e}")))?.collect();
+    // IPv4 first: broken IPv6 is common and costs a full timeout.
+    addrs.sort_by_key(|a| a.is_ipv6());
+    let mut last = NetError::Failed("no address".into());
+    for a in addrs.iter().take(3) {
+        match dial(*a, p) {
+            Err(NetError::Failed(e)) => last = NetError::Failed(e),
+            x => return x,
+        }
+    }
+    Err(last)
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -244,6 +365,8 @@ pub struct Conn {
     closing: bool,
     /// It takes in little at a time, see [`sip`].
     small: bool,
+    /// Which of the user's own proxies it began with.
+    era: u32,
 }
 
 impl Conn {
@@ -252,40 +375,32 @@ impl Conn {
         let plain = via.is_some_and(|v| v.scheme == Scheme::Plain);
         let url = &if plain && url.tls { Url { tls: false, port: 80, ..url.clone() } } else { url.clone() };
         let tcp = match via {
-            None => {
-                let mut addrs: Vec<SocketAddr> = (url.host.as_str(), url.port)
-                    .to_socket_addrs()
-                    .map_err(|e| NetError::Failed(format!("can't find {}: {e}", url.host)))?
-                    .collect();
-                // IPv4 first: broken IPv6 is common and costs a full timeout.
-                addrs.sort_by_key(|a| a.is_ipv6());
-                let mut last = NetError::Failed("no address".into());
-                let mut ok = None;
-                for a in addrs.iter().take(3) {
-                    match dial(*a, p) {
-                        Ok(s) => {
-                            ok = Some(s);
-                            break;
-                        }
-                        Err(NetError::Cancelled) => return Err(NetError::Cancelled),
-                        Err(e) => last = e,
-                    }
-                }
-                ok.ok_or(last)?
-            }
+            None => direct(&url.host, url.port, p)?,
             Some(px) => {
                 let mut s = Stream::Plain(dial(px.addr, p)?);
-                match px.scheme {
-                    Scheme::Http => http_tunnel(&mut s, url, p)?,
-                    Scheme::Socks5 => socks_tunnel(&mut s, url, p)?,
-                    Scheme::Plain => {}
-                }
+                let led = match px.scheme {
+                    Scheme::Http => http_tunnel(&mut s, &url.host, url.port, None, p),
+                    Scheme::Socks5 => socks_tunnel(&mut s, &url.host, url.port, None, p),
+                    Scheme::Plain => Ok(()),
+                };
+                // These aren't the user's own; what they can't do is found out.
+                led.map_err(|e| if let NetError::Own(s) = e { NetError::Failed(s.into()) } else { e })?;
                 match s {
                     Stream::Plain(s) => s,
                     Stream::Tls(_) => unreachable!(),
                 }
             }
         };
+        Self::over(tcp, wanted, url, plain, 0, p)
+    }
+
+    /// The same by way of the user's own proxy, if there is one.
+    pub fn open_own(url: &Url, p: Patience) -> Res<Conn> {
+        let era = own_now().1;
+        Self::over(reach(&url.host, url.port, p)?, url, url, false, era, p)
+    }
+
+    fn over(tcp: TcpStream, wanted: &Url, url: &Url, plain: bool, era: u32, p: Patience) -> Res<Conn> {
         let stream = if url.tls { handshake(tcp, &url.host, p)? } else { Stream::Plain(tcp) };
         let authority = if url.port == if url.tls { 443 } else { 80 } { url.host.clone() } else { format!("{}:{}", url.host, url.port) };
         Ok(Conn {
@@ -301,6 +416,7 @@ impl Conn {
             chunk: false,
             closing: false,
             small: SIPPING.load(Ordering::Relaxed),
+            era,
         })
     }
 
@@ -320,6 +436,11 @@ impl Conn {
             self.closing |= !on;
         }
         on && waiting_in(tcp) > 2 * SIP as usize
+    }
+
+    /// Whether the user's own proxy is still the one from when it began.
+    pub fn current(&self) -> bool {
+        self.era == own_now().1
     }
 
     /// Whether another request for `url` can go down this connection.
@@ -612,9 +733,10 @@ fn recv_exact(s: &mut Stream, out: &mut [u8], p: Patience) -> Res<()> {
     Ok(())
 }
 
-fn http_tunnel(s: &mut Stream, url: &Url, p: Patience) -> Res<()> {
-    let at = format!("{}:{}", url.host, url.port);
-    send(s, format!("CONNECT {at} HTTP/1.1\r\nHost: {at}\r\n\r\n").as_bytes(), p)?;
+fn http_tunnel(s: &mut Stream, host: &str, port: u16, login: Option<&(String, String)>, p: Patience) -> Res<()> {
+    let at = joined(host, port);
+    let login = login.map(|(u, w)| format!("Proxy-Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{w}")))).unwrap_or_default();
+    send(s, format!("CONNECT {at} HTTP/1.1\r\nHost: {at}\r\n{login}\r\n").as_bytes(), p)?;
     // One byte at a time, so nothing that follows the header is swallowed.
     let mut head = Vec::new();
     while head_end(&head).is_none() {
@@ -627,28 +749,49 @@ fn http_tunnel(s: &mut Stream, url: &Url, p: Patience) -> Res<()> {
     }
     let line = String::from_utf8_lossy(&head);
     let line = line.lines().next().unwrap_or("");
-    if line.starts_with("HTTP/1.") && line.split(' ').nth(1) == Some("200") {
-        Ok(())
-    } else {
-        fail("proxy refused the tunnel")
+    match line.split(' ').nth(1).filter(|_| line.starts_with("HTTP/1.")) {
+        Some("200") => Ok(()),
+        Some("407") => Err(NetError::Own("Your proxy wants another name and password")),
+        Some("403" | "405") => Err(NetError::Own("Your proxy doesn't allow this")),
+        // It's there, but the site isn't.
+        Some("502" | "503" | "504") => Err(NetError::Own("Your proxy can't reach the site")),
+        _ => fail("proxy refused the tunnel"),
     }
 }
 
-fn socks_tunnel(s: &mut Stream, url: &Url, p: Patience) -> Res<()> {
-    send(s, &[5, 1, 0], p)?;
+fn socks_tunnel(s: &mut Stream, host: &str, port: u16, login: Option<&(String, String)>, p: Patience) -> Res<()> {
+    const LOGIN: NetError = NetError::Own("Your proxy wants another name and password");
+    let login = login.filter(|(u, w)| u.len() < 256 && w.len() < 256);
+    send(s, if login.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] }, p)?;
     let mut r = [0; 2];
     recv_exact(s, &mut r, p)?;
-    if r != [5, 0] {
-        return fail("proxy wants a login");
+    match (r, login) {
+        ([5, 0], _) => {}
+        ([5, 2], Some((u, w))) => {
+            let mut b = vec![1, u.len() as u8];
+            b.extend_from_slice(u.as_bytes());
+            b.push(w.len() as u8);
+            b.extend_from_slice(w.as_bytes());
+            send(s, &b, p)?;
+            recv_exact(s, &mut r, p)?;
+            if r[1] != 0 {
+                return Err(LOGIN);
+            }
+        }
+        ([5, _], _) => return Err(LOGIN),
+        _ => return fail("bad proxy answer"),
     }
-    let mut req = vec![5, 1, 0, 3, url.host.len() as u8];
-    req.extend_from_slice(url.host.as_bytes());
-    req.extend_from_slice(&url.port.to_be_bytes());
+    let mut req = vec![5, 1, 0, 3, host.len() as u8];
+    req.extend_from_slice(host.as_bytes());
+    req.extend_from_slice(&port.to_be_bytes());
     send(s, &req, p)?;
     let mut h = [0; 4];
     recv_exact(s, &mut h, p)?;
-    if h[0] != 5 || h[1] != 0 {
-        return fail("proxy refused the tunnel");
+    match h {
+        [5, 0, ..] => {}
+        [5, 2, ..] => return Err(NetError::Own("Your proxy doesn't allow this")),
+        [5, 3..=6, ..] => return Err(NetError::Own("Your proxy can't reach the site")),
+        _ => return fail("proxy refused the tunnel"),
     }
     let n = match h[3] {
         1 => 4,
@@ -682,11 +825,21 @@ fn handshake(mut tcp: TcpStream, host: &str, p: Patience) -> Res<Stream> {
     Ok(Stream::Tls(Box::new(rustls::StreamOwned::new(c, tcp))))
 }
 
+/// What to say when it isn't.
+pub fn offline() -> &'static str {
+    if own().is_some() { "Your proxy doesn't answer" } else { "No internet connection" }
+}
+
 /// Whether the internet is there at all, asked at most every few seconds.
 pub fn online() -> bool {
     static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((_, up)) = last.filter(|(t, _)| t.elapsed() < Duration::from_secs(4)) {
+        return up;
+    }
+    if let Some(o) = own() {
+        let up = (o.host.as_str(), o.port).to_socket_addrs().is_ok_and(|mut a| a.any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(2500)).is_ok()));
+        *last = Some((Instant::now(), up));
         return up;
     }
     let up = [[1, 1, 1, 1], [8, 8, 8, 8], [9, 9, 9, 9]].iter().any(|a| TcpStream::connect_timeout(&(*a, 443).into(), Duration::from_millis(2500)).is_ok());
@@ -702,9 +855,27 @@ pub fn fetch(method: &str, url: &Url, body: Option<&[u8]>, limit: usize, p: Pati
     Ok((head, data))
 }
 
+/// The same for a small file, by way of the user's own proxy.
+pub fn get(url: &Url, limit: usize, p: Patience) -> Res<(Head, Vec<u8>)> {
+    let mut c = Conn::open_own(url, p)?;
+    let head = c.request("GET", &url.path, None, p)?;
+    let data = c.read_all(&head, limit, p)?;
+    Ok((head, data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_address_of_an_own_proxy() {
+        for (s, want) in [("1.2.3.4:80", Some(("1.2.3.4", 80))), (" socks5://a.b:1080/ ", Some(("a.b", 1080))), ("[::1]:9", Some(("::1", 9))), ("a.b", None), (":80", None), ("a b:80", None), ("u:p@h:80", None), ("a:0", None), ("a:99999", None)] {
+            assert_eq!(Own::read(s), want.map(|(h, p)| (h.to_string(), p)), "{s}");
+        }
+        let o = Own { socks: true, host: "::1".into(), port: 9, login: Some(("a@b".into(), "c:d".into())) };
+        assert_eq!(o.link(), "socks5h://a%40b:c%3Ad@[::1]:9");
+        assert!(near("192.168.1.4") && near("localhost") && near("[::1]") && near("nas") && near("nas.local") && !near("example.org") && !near("8.8.8.8"));
+    }
 
     #[test]
     fn understands_sloppy_headers() {

@@ -3,22 +3,34 @@
 use super::*;
 use crate::engine::pool::State;
 use crate::engine::store::ProxyMode;
+use crate::engine::store::OwnProxy;
 use crate::install;
+use crate::net;
+
+/// How a test of the user's own proxy went.
+#[derive(Default, Clone, PartialEq)]
+pub(super) enum Tried {
+    #[default]
+    No,
+    Now,
+    Well(u64),
+    Badly(String),
+}
 
 impl App {
     pub(super) fn questions(&mut self, ctx: &egui::Context, p: &Palette, v: &View, lists: &[cards::Cards; 4]) {
         if let (Some(secs), Some(power)) = (v.power_in, v.power) {
             let r = w::modal("power", ctx).show(ctx, |ui| {
                 ui.set_width(330.0);
-                let sleep = power == Power::Sleep;
-                ui.heading(format!("{} in {secs} s", if sleep { "Going to sleep" } else { "Shutting down" }));
+                let (soon, now) = power.soon();
+                ui.heading(format!("{soon} in {secs} s"));
                 ui.add_space(2.0);
                 let failed = lists.iter().map(|b| b.failed()).sum::<usize>();
                 let note = if failed > 0 { format!(", but {failed} failed") } else { String::new() };
                 ui.label(RichText::new(format!("The downloads have finished{note}.")).color(p.sub));
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    if w::button(ui, if sleep { "Sleep now" } else { "Shut down now" }, Kind::Primary, true).clicked() {
+                    if w::button(ui, now, Kind::Primary, true).clicked() {
                         self.eng.power_now();
                     }
                     w::button(ui, "Cancel", Kind::Soft, true).clicked()
@@ -35,6 +47,7 @@ impl App {
                 ui.heading(gone.question);
                 ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(&gone.name).color(p.sub)).truncate());
+                let trash = !gone.trash.is_empty();
                 let lost = format!("{} of unfinished files will be deleted.", fmt::size(gone.lost));
                 let kept = if gone.kept == 1 { "The finished file stays in its folder.".into() } else { format!("The {} finished files stay in their folder.", gone.kept) };
                 for (_, text) in [(gone.lost > 0, lost), (gone.kept > 0, kept)].into_iter().filter(|(say, _)| *say) {
@@ -53,8 +66,10 @@ impl App {
                 }
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    let yes = w::button(ui, if gone.anew { "Start over" } else if gone.files == Some(true) { "Delete" } else { "Remove" }, Kind::Danger, true).clicked();
-                    if yes {
+                    let yes = w::button(ui, if trash { "Move to trash" } else if gone.anew { "Start over" } else if gone.files == Some(true) { "Delete" } else { "Remove" }, Kind::Danger, true).clicked();
+                    if yes && trash {
+                        self.trash(gone.trash.clone());
+                    } else if yes {
                         for (side, ids) in &gone.gone {
                             match side {
                                 _ if gone.anew => self.files.restart(ids),
@@ -168,18 +183,39 @@ impl App {
         ui.label(RichText::new("Happens once, when the whole list is done. Then it switches itself off.").color(p.sub));
         ui.add_space(12.0);
         self.after_choice(ui, v, ui.available_width());
+        if v.power == Some(Power::Command) {
+            ui.add_space(10.0);
+            let mut line = v.settings.after_command.clone();
+            let r = w::field(ui, "after-command", &mut line, "A command, as in a terminal", ui.available_width());
+            if r.changed() {
+                self.eng.set(|s| s.after_command = line);
+            }
+            ui.add_space(12.0);
+        }
         ui.add_space(14.0);
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| if w::button(ui, "Done", Kind::Primary, true).clicked() {
             self.tool = None;
+            if v.power == Some(Power::Command) && v.settings.after_command.trim().is_empty() {
+                self.eng.set_power(None);
+            }
         });
     }
 
     fn after_choice(&mut self, ui: &mut Ui, v: &View, width: f32) {
-        let r = w::drop_down(ui, v.power.map_or("Do nothing", power_name), width);
+        // It would switch itself off again at once.
+        if v.power.is_none() && self.eng.brief().files + self.vids.brief().3 + self.files.brief().3 + self.torrents.brief().3 == 0 {
+            ui.label(RichText::new("Nothing to wait for right now").font(theme::sans(12.5)).color(w::pal(ui).sub));
+            return;
+        }
+        let r = w::drop_down(ui, v.power.map_or("Do nothing", Power::name), width);
         w::menu(&r, width.max(150.0) - 6.0, false, |ui| {
-            for to in [None, Some(Power::Sleep), Some(Power::ShutDown)] {
-                if w::menu_item(ui, to.map_or("Do nothing", power_name), if v.power == to { Mark::Tick } else { Mark::None }) {
+            for to in std::iter::once(None).chain(Power::ALL.into_iter().filter(|x| x.possible()).map(Some)) {
+                if w::menu_item(ui, to.map_or("Do nothing", Power::name), if v.power == to { Mark::Tick } else { Mark::None }) {
                     self.eng.set_power(to);
+                    if to == Some(Power::Command) {
+                        // It still has to be typed.
+                        self.tool = Some(Tool::After);
+                    }
                 }
             }
         });
@@ -195,6 +231,9 @@ impl App {
     }
 
     pub(super) fn settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        if self.section != 1 {
+            self.keep_proxy();
+        }
         const SECTIONS: [&str; 6] = ["General", "Downloads", "Torrents", "Videos", "MEGA", "Appearance"];
         egui::Panel::left("sections").exact_size(150.0).resizable(false).frame(egui::Frame::NONE.fill(p.bar)).show_separator_line(false).show(ui, |ui| {
             let bar = ui.max_rect();
@@ -253,7 +292,88 @@ impl App {
                 self.eng.set(|s| s.extract = !s.extract);
             }
         });
-        setting(ui, p, "When everything has finished", "Once, then it switches itself off", |ui| self.after_choice(ui, v, 130.0));
+        setting(ui, p, "When everything has finished", "Once, then it switches itself off", |ui| self.after_choice(ui, v, 140.0));
+        self.proxy_settings(ui, p, v);
+    }
+
+    /// The user's own proxy. What's typed counts once it's complete.
+    fn proxy_settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
+        let mut o = self.own_proxy.clone().unwrap_or_else(|| v.settings.own_proxy.clone());
+        let old = o.clone();
+        let mut done = false;
+        group(ui, p, "Your own proxy");
+        setting(ui, p, "Use a proxy", "For files, videos and torrents. MEGA has proxies of its own", |ui| {
+            let at = if !o.on { 0 } else if o.socks { 2 } else { 1 };
+            if let Some(i) = w::segmented(ui, "own-proxy", &["Off", "HTTP", "SOCKS5"], at, 0.0) {
+                (o.on, done) = (i > 0, true);
+                if i > 0 {
+                    o.socks = i == 2;
+                }
+            }
+        });
+        if o.on {
+            let good = net::Own::read(&o.at).is_some();
+            setting(ui, p, "Address", if good { "" } else { "Nothing gets through until there's one" }, |ui| {
+                done |= w::field(ui, "proxy-at", &mut o.at, "proxy.example.com:1080", 248.0).lost_focus();
+            });
+            setting(ui, p, "Name and password", "If it asks for them", |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                done |= w::secret(ui, "proxy-password", &mut o.password, "Password", 120.0).lost_focus();
+                done |= w::field(ui, "proxy-name", &mut o.name, "Name", 120.0).lost_focus();
+            });
+            setting(ui, p, "Torrents as well", if o.socks { "" } else { "Few HTTP proxies let them through" }, |ui| {
+                if w::switch(ui, o.torrents).clicked() {
+                    (o.torrents, done) = (!o.torrents, true);
+                }
+            });
+            let tried = self.proxy_test.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let (says, color) = match &tried {
+                Tried::No => (String::new(), p.sub),
+                Tried::Now => ("Trying…".into(), p.sub),
+                Tried::Well(ms) => (format!("It works, and answers in {ms} ms"), p.ok),
+                Tried::Badly(e) => (e.clone(), p.danger),
+            };
+            setting(ui, p, "Test it", "", |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if w::button(ui, "Test", Kind::Soft, good && tried != Tried::Now).clicked() {
+                    done = true;
+                    self.try_proxy(ui.ctx(), &o);
+                }
+                ui.label(RichText::new(says).font(theme::sans(12.5)).color(color));
+            });
+        }
+        if o != old {
+            if self.proxy_test.lock().is_ok_and(|t| *t != Tried::Now) {
+                *self.proxy_test.lock().unwrap_or_else(|p| p.into_inner()) = Tried::No;
+            }
+            self.own_proxy = Some(o);
+        }
+        if done {
+            self.keep_proxy();
+        }
+    }
+
+    /// Goes on with what was typed about the proxy.
+    pub(super) fn keep_proxy(&mut self) {
+        if let Some(o) = self.own_proxy.take() {
+            self.eng.set(|s| s.own_proxy = o);
+        }
+    }
+
+    fn try_proxy(&self, ctx: &egui::Context, o: &OwnProxy) {
+        let Some(own) = o.own() else { return };
+        let (to, ctx) = (self.proxy_test.clone(), ctx.clone());
+        *to.lock().unwrap_or_else(|p| p.into_inner()) = Tried::Now;
+        crate::engine::spawn("proxy-test", move || {
+            let quit = std::sync::atomic::AtomicBool::new(false);
+            let r = own.test(net::Patience { cancel: &quit, connect: Duration::from_secs(8), stall: Duration::from_secs(12) });
+            *to.lock().unwrap_or_else(|p| p.into_inner()) = match r {
+                Ok(t) => Tried::Well(t.as_millis() as u64),
+                Err(net::NetError::Own(s)) => Tried::Badly(s.into()),
+                Err(_) => Tried::Badly("It answers, but nothing comes through".into()),
+            };
+            ctx.request_repaint();
+        });
     }
 
     fn video_settings(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
@@ -336,6 +456,19 @@ impl App {
                 self.eng.notify(format!("Can't change what starts at login: {e}"));
             }
         }
+        group(ui, p, "List");
+        setting(ui, p, "Take finished downloads off", "Only off the list, their files stay. “Keep on the list” in the menu makes exceptions", |ui| {
+            const AFTER: [(u32, &str); 5] = [(0, "Never"), (1, "After a day"), (7, "After a week"), (30, "After a month"), (90, "After 3 months")];
+            let now = AFTER.iter().find(|a| a.0 == s.tidy_days).map_or(format!("After {} days", s.tidy_days), |a| a.1.into());
+            let r = w::drop_down(ui, &now, 130.0);
+            w::menu(&r, 124.0, false, |ui| {
+                for (days, name) in AFTER {
+                    if w::menu_item(ui, name, if days == s.tidy_days { Mark::Tick } else { Mark::None }) {
+                        self.eng.set(|s| s.tidy_days = days);
+                    }
+                }
+            });
+        });
         group(ui, p, "Logins");
         setting(ui, p, "Use my browser's login", "Only for sites that ask for one, such as Instagram or private Drive files", |ui| {
             if w::switch(ui, s.login).clicked() {
@@ -370,6 +503,16 @@ impl App {
             if let Some(i) = w::segmented(ui, "theme", &["Dark", "Light", "System"], at, 0.0) {
                 self.eng.set(|s| s.theme = ThemeChoice::ALL[i].key().into());
             }
+        });
+        setting(ui, p, "Size", "Also with Ctrl and +, − or 0", |ui| {
+            let r = w::drop_down(ui, &format!("{} %", s.zoom), 90.0);
+            w::menu(&r, 84.0, false, |ui| {
+                for n in SIZES {
+                    if w::menu_item(ui, &format!("{n} %"), if n == s.zoom { Mark::Tick } else { Mark::None }) {
+                        self.eng.set(|s| s.zoom = n);
+                    }
+                }
+            });
         });
         setting(ui, p, "Accent", "", |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;

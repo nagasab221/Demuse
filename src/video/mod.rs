@@ -2,6 +2,7 @@
 //! and slots of their own, next to MEGA's, and share its speed limit. They
 //! never go through the free proxies.
 
+pub mod extra;
 pub mod link;
 pub mod relay;
 pub mod vod;
@@ -10,6 +11,7 @@ pub mod ytdlp;
 use crate::engine::store::{safe_name, Status, Store};
 use crate::engine::{average, disk_error, free_space, place, spawn, Engine, Stage};
 use crate::web::Kin;
+use extra::{Extra, Sponsors};
 use relay::{Meter, Relay};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
@@ -45,6 +47,8 @@ pub struct Job {
     pub quality: Quality,
     #[serde(default)]
     pub subs: Option<Subs>,
+    #[serde(default)]
+    pub extra: Extra,
     /// Opened with the user's login.
     #[serde(default)]
     pub login: bool,
@@ -92,12 +96,26 @@ pub struct Job {
 }
 
 impl Job {
+    /// What it's called on the list; parts of the same video differ.
+    pub fn label(&self) -> String {
+        match self.extra.part {
+            Some((a, b)) => format!("{} ({} to {})", self.title, crate::fmt::clock(a), crate::fmt::clock(b)),
+            None => self.title.clone(),
+        }
+    }
+
+    /// How long it is, or the part that's wanted.
+    pub fn length(&self) -> Option<u64> {
+        self.extra.part.map(|(a, b)| b - a).or(self.secs)
+    }
+
     /// What it is, in a word: its resolution, or the kind of sound file.
     pub fn kind(&self) -> String {
         let end = self.target.as_ref().and_then(|t| t.extension()).map(|e| e.to_string_lossy().to_lowercase());
         match end {
             // Some sites only have sound, whatever was asked for.
-            Some(e) if ["m4a", "mp3", "opus", "ogg", "aac", "flac", "wav"].contains(&e.as_str()) => e.to_uppercase(),
+            Some(e) if e == "srt" => "Subtitles".into(),
+            Some(e) if ["m4a", "mp3", "opus", "ogg", "aac", "flac", "wav"].contains(&e.as_str()) => if e == "opus" { "Opus".into() } else { e.to_uppercase() },
             _ => self.lines.map_or(self.quality, Quality::Lines).name(),
         }
     }
@@ -150,6 +168,16 @@ struct Got {
     files: Vec<PathBuf>,
     note: Option<String>,
     info: Option<String>,
+}
+
+/// What yt-dlp said about what it made.
+#[derive(Default)]
+struct Heard {
+    file: Option<PathBuf>,
+    secs: Option<f64>,
+    /// How long it is without what was cut out.
+    cut: Option<f64>,
+    language: Option<String>,
 }
 
 struct Slot {
@@ -220,6 +248,7 @@ pub fn open(s: Status) -> bool {
 pub struct Wish {
     pub quality: Quality,
     pub subs: Option<Subs>,
+    pub extra: Extra,
     pub dest: PathBuf,
     /// The playlist's name, to put them in a folder of their own.
     pub folder: Option<String>,
@@ -227,6 +256,8 @@ pub struct Wish {
     pub list: Option<String>,
     /// How many it has, those not chosen included.
     pub total: usize,
+    /// They only go on the list for now.
+    pub later: bool,
 }
 
 impl Wish {
@@ -239,7 +270,11 @@ impl Wish {
     fn name(&self, i: &Item) -> String {
         let title = if i.title.is_empty() { "Video" } else { &i.title };
         let width = self.total.to_string().len().max(2);
-        stem(&if self.folder.is_some() && i.place > 0 { format!("{:0width$} {title}", i.place) } else { title.into() })
+        let name = stem(&if self.folder.is_some() && i.place > 0 { format!("{:0width$} {title}", i.place) } else { title.into() });
+        match self.extra.part {
+            Some((a, b)) => format!("{name} ({} - {})", crate::fmt::clock(a), crate::fmt::clock(b)).replace(':', "."),
+            None => name,
+        }
     }
 }
 
@@ -296,16 +331,19 @@ impl Videos {
         let dest = w.folder();
         let before = g.jobs.len();
         for i in items {
-            if g.jobs.iter().any(|s| open(s.j.status) && s.j.url == i.url && s.j.index == i.index && s.j.quality == w.quality) {
+            if g.jobs.iter().any(|s| open(s.j.status) && s.j.url == i.url && s.j.index == i.index && s.j.quality == w.quality && s.j.extra == w.extra) {
                 continue;
             }
             let id = g.next_id;
             g.next_id += 1;
             let size = match w.quality {
-                Quality::M4a | Quality::Mp3 => i.audio,
+                Quality::Subs | Quality::Flac => None,
+                q if q.audio() => i.audio,
                 Quality::Best => i.choices.first().and_then(|c| c.size),
                 Quality::Lines(q) => i.choices.iter().find(|c| c.short <= q).and_then(|c| c.size),
+                _ => i.audio,
             };
+            let size = size.map(|n| share(n, w.extra.part, i.secs));
             let title = if i.title.is_empty() { "Video".to_string() } else { i.title.clone() };
             g.jobs.push(Slot {
                 j: Job {
@@ -319,12 +357,13 @@ impl Videos {
                     thumb: i.thumb.clone(),
                     quality: w.quality,
                     subs: w.subs.clone().filter(|_| !w.quality.audio()),
+                    extra: w.extra.clone(),
                     login: i.login,
                     set: set.clone(),
                     name: w.name(i),
                     work: dest.join(WORK).join(format!("{id}-{:08x}", fastrand::u32(..))),
                     dest: dest.clone(),
-                    status: Status::Queued,
+                    status: if w.later { Status::Paused } else { Status::Queued },
                     error: None,
                     done: 0,
                     size: size.unwrap_or(0),
@@ -353,9 +392,9 @@ impl Videos {
     pub fn have(&self, items: &[&Item], w: &Wish) -> Vec<bool> {
         let dir = w.folder();
         let ends: &[&str] = match w.quality {
-            Quality::M4a => &["m4a"],
-            Quality::Mp3 => &["mp3"],
-            _ => &["mp4", "mkv", "webm"],
+            Quality::Lines(_) | Quality::Best => &["mp4", "mkv", "webm"],
+            Quality::Subs => &["srt"],
+            q => &[q.sound().unwrap_or("m4a")],
         };
         let there: HashSet<std::ffi::OsString> = fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.file_name()).collect();
         items.iter().map(|i| {
@@ -625,6 +664,10 @@ impl Videos {
             let new = b.saturating_sub(std::mem::replace(&mut s.sampled, b));
             g.received += new;
             s.speed = s.speed * 0.7 + new as f64 / secs * 0.3;
+            // ffmpeg fetches those, and says nothing meanwhile.
+            if s.j.extra.part.is_some() {
+                s.j.done = b.min(s.j.size / 100 * 99);
+            }
         }
         g.samples.push_back((now, g.received));
         while g.samples.len() > 2 && now.duration_since(g.samples[0].0) > Duration::from_secs(3) {
@@ -675,6 +718,13 @@ impl Videos {
     /// One attempt at a video, from start to end.
     fn work(self: Arc<Self>, mut j: Job, run: Arc<Run>, attempt: u32) {
         let mut end = self.download(&j, &run, attempt);
+        if end == Err(Trouble::Sponsors) {
+            j.extra.sponsors = Sponsors::Keep;
+            end = self.download(&j, &run, attempt).map(|g| Got { note: Some("Its sponsors are still in it: SponsorBlock didn't answer".into()), ..g });
+        }
+        if end == Err(Trouble::Subs) && j.quality == Quality::Subs {
+            end = Err(Trouble::Passing(Trouble::Subs.to_string()));
+        }
         if end == Err(Trouble::Subs) {
             // The video matters more.
             j.subs = None;
@@ -734,7 +784,7 @@ impl Videos {
                     s.j.done = 0;
                 }
                 s.j.error = Some(match t {
-                    _ if offline => "No internet connection".into(),
+                    _ if offline => crate::net::offline().into(),
                     Trouble::Login if !j.login => "Needs a login. Turn on “Use my browser's login” in the settings".into(),
                     Trouble::Login => "Needs a login, and the browser's didn't do".into(),
                     _ => t.to_string(),
@@ -751,21 +801,47 @@ impl Videos {
 
     fn download(&self, j: &Job, run: &Arc<Run>, attempt: u32) -> Result<Got, Trouble> {
         fs::create_dir_all(&j.work).map_err(|e| Trouble::Final(disk_error(&e, &j.dest)))?;
+        // Only whole recordings come as they were sent.
+        let vod = j.vod && j.extra.part.is_none();
         let proxy = self.relay.admit(&run.meter);
         let common = self.eng.with_settings(|s| s.video_common);
-        let order = Order { url: &j.url, index: j.index, quality: j.quality, common, subs: j.subs.as_ref(), proxy: &proxy, work: &j.work, attempt, vod: j.vod };
+        let order = Order { url: &j.url, index: j.index, quality: j.quality, common, subs: j.subs.as_ref(), proxy: &proxy, work: &j.work, attempt, vod, extra: &j.extra };
         let mut c = self.tools().command(j.login);
         c.args(ytdlp::arguments(&order));
         let end = self.follow(run, &mut c);
         self.relay.dismiss(&run.meter);
-        let (file, secs) = end?;
-        if j.vod {
+        let said = end?;
+        if j.quality == Quality::Subs {
+            let found = fs::read_dir(&j.work).into_iter().flatten().flatten().map(|f| f.path());
+            let mut files: Vec<PathBuf> = found.filter(|f| f.extension().is_some_and(|e| ["srt", "vtt", "ass", "ttml"].iter().any(|k| e == *k))).collect();
+            files.sort();
+            files.truncate(1);
+            return if files.is_empty() { Err(Trouble::Final("There are no subtitles in that language".into())) } else { Ok(Got { files, ..Default::default() }) };
+        }
+        let mut file = said.file.ok_or(Trouble::Final("yt-dlp stopped without saying why".into()))?;
+        // As long as what's left of it, if anything was left out.
+        let (long, full) = (j.secs.map(|s| s as f64), said.secs);
+        let secs = match j.extra.part {
+            Some((a, b)) => Some(full.or(long).map_or(b, |s| b.min(s as u64)).saturating_sub(a) as f64),
+            None => said.cut.or(full),
+        };
+        if vod {
             return self.sync(j, run, file, secs.or(j.secs.map(|s| s as f64)));
         }
         if !ytdlp::whole(&self.tools, &file, secs.or(j.secs.map(|s| s as f64)), j.quality.audio(), &run.meter.cancel) {
             return Err(if run.meter.cancel.load(Ordering::Relaxed) { Trouble::Cancelled } else { Trouble::Incomplete });
         }
-        Ok(Got { files: vec![file], ..Default::default() })
+        if let (true, true, Some(t)) = (j.extra.cover, j.quality.audio(), &j.thumb) {
+            // A song without its cover is still one.
+            file = extra::picture(t).and_then(|p| extra::cover(&self.tools, &file, &p, &run.meter.cancel)).unwrap_or(file);
+        }
+        let other = |v: &extra::Voice| said.language.as_ref().is_some_and(|l| !l.split('+').any(|l| extra::root(l) == extra::root(&v.code)));
+        let note = j.extra.voice.as_ref().filter(|v| other(v)).map(|v| format!("It isn't available in {}", v.name));
+        let info = said.cut.filter(|_| j.extra.sponsors == Sponsors::Cut).map(|c| match full.or(long).map(|f| f - c) {
+            Some(s) if s >= 1.0 => format!("{} of sponsors cut out", crate::fmt::clock(s as u64)),
+            _ => "No sponsors marked in it".into(),
+        });
+        Ok(Got { files: vec![file], note, info })
     }
 
     /// Makes a live stream's recording fit for editing; see [`vod`].
@@ -778,11 +854,7 @@ impl Videos {
                 s.j.status = Status::Checking;
             }
         }
-        let sound = match j.quality {
-            Quality::M4a => Some("m4a"),
-            Quality::Mp3 => Some("mp3"),
-            _ => None,
-        };
+        let sound = j.quality.sound();
         let work = || -> Result<Result<Got, Trouble>, vod::Hitch> {
             let plan = vod::plan(&file, cancel, &tell(1.0, 10.0))?;
             if secs.is_some_and(|s| s > 60.0 && plan.length().1 < s * 0.8) {
@@ -814,7 +886,7 @@ impl Videos {
     }
 
     /// Runs yt-dlp and keeps the list up to date with what it says.
-    fn follow(&self, run: &Arc<Run>, c: &mut std::process::Command) -> Result<(PathBuf, Option<f64>), Trouble> {
+    fn follow(&self, run: &Arc<Run>, c: &mut std::process::Command) -> Result<Heard, Trouble> {
         let cancel = &run.meter.cancel;
         let mut child = ytdlp::launch(c).map_err(|_| Trouble::Missing)?;
         let (out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
@@ -831,7 +903,7 @@ impl Videos {
         };
         let (status, found) = std::thread::scope(|s| {
             let reader = s.spawn(|| {
-                let (mut file, mut length) = (None, None);
+                let mut heard = Heard::default();
                 for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
                     for said in ytdlp::hear(String::from_utf8_lossy(&line).trim_end()) {
                         match said {
@@ -844,16 +916,18 @@ impl Videos {
                                 };
                                 update(&|j| (j.done, j.size, j.status) = (d, n, Status::Active));
                             }
-                            Said::About { lines, secs } => {
-                                length = secs.or(length);
+                            Said::About { lines, secs, language } => {
+                                heard.secs = secs.or(heard.secs);
+                                heard.language = language;
                                 update(&|j| j.lines = lines.filter(|_| !j.quality.audio()));
                             }
                             Said::Finishing => update(&|j| j.status = Status::Checking),
-                            Said::Done(p) => file = Some(p),
+                            Said::Length(n) => heard.cut = Some(n),
+                            Said::Done(p) => heard.file = Some(p),
                         }
                     }
                 }
-                (file, length)
+                heard
             });
             let status = ytdlp::wait(&mut child, cancel, None);
             (status, reader.join().unwrap_or_default())
@@ -863,9 +937,17 @@ impl Videos {
             return Err(Trouble::Cancelled);
         }
         match (status, found) {
-            (Ok(Some(s)), (Some(f), secs)) if s.success() => Ok((f, secs)),
+            (Ok(Some(s)), heard) if s.success() => Ok(heard),
             _ => Err(ytdlp::judge(&err)),
         }
+    }
+}
+
+/// What a part of something this large takes up.
+pub fn share(size: u64, part: Option<(u64, u64)>, secs: Option<u64>) -> u64 {
+    match part.zip(secs.filter(|s| *s > 0)) {
+        Some(((a, b), all)) => (size as f64 * (b.min(all).saturating_sub(a) as f64 / all as f64)) as u64,
+        None => size,
     }
 }
 
@@ -913,6 +995,6 @@ pub fn picture(url: &str) -> Option<Vec<u8>> {
     use crate::net;
     let quit = AtomicBool::new(false);
     let p = net::Patience { cancel: &quit, connect: Duration::from_secs(8), stall: Duration::from_secs(12) };
-    let (head, body) = net::fetch("GET", &net::Url::parse(url)?, None, 8 << 20, p).ok()?;
+    let (head, body) = net::get(&net::Url::parse(url)?, 8 << 20, p).ok()?;
     (head.status == 200 && !body.is_empty()).then_some(body)
 }

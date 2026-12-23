@@ -20,6 +20,14 @@ link anywhere in the window and it asks what matters for that kind.
   click, or automatically. The archive is deleted only when the program reported no
   error, every file is there in its full size and all of it is safely on the disk;
   the list then points to the new folder. 3 GB always stay free.
+- Move finished files to the trash from the list, see when a file isn't where it was
+  put any more, and have old entries leave the list by themselves.
+- When everything has finished: sleep, hibernate, shut down, lock the screen or run a
+  command, once.
+- Your own HTTP or SOCKS5 proxy for files, videos and torrents, if you have one.
+  Nothing goes around it when it doesn't answer.
+- The folders used lately are one click away, and "Later" adds something paused.
+- Everything in the window can be 80 to 200 % large (Ctrl and +, − or 0).
 - Sites that need a login can use the one in your browser (Firefox, Chrome,
   Chromium, Brave, Edge, Vivaldi, Opera), if you allow it in the settings.
 
@@ -48,7 +56,12 @@ link anywhere in the window and it asks what matters for that kind.
 **Videos** from YouTube, Twitch, Kick, Instagram, Reddit and everything else
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) knows:
 
-- Pick a resolution with its size next to it, or sound only (M4A, MP3).
+- Pick a resolution with its size next to it, or sound only (M4A,
+  MP3, Opus, FLAC) with its cover, or only the subtitles.
+- Download just a part of a video, from one moment to another.
+- Choose the language that's spoken, where there are several.
+- Sponsored parts of YouTube videos can be marked as chapters or cut out, with
+  [SponsorBlock](https://sponsor.ajay.app).
 - Subtitles, playlists with a tick for each video, several links at once.
 - Files that play everywhere (H.264 in MP4) unless you'd rather have the best.
 - Recordings of live streams from Twitch and Kick come out ready for editing: one
@@ -75,7 +88,6 @@ Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
 - Sort by name, size or date, group by folder, search, select several files,
   right-click for what can be done with them.
 - **High priority** files start at once and get the connections first.
-- Can sleep or shut down once when everything has finished.
 - Every file is checked against MEGA's own checksum.
 
 The type is IBM Plex (OFL).

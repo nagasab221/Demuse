@@ -46,13 +46,20 @@ if kind == "vod":
     print("@I " + json.dumps({"format_id": "1080p60", "width": 320, "height": 1080, "duration": 27}))
     print("@D " + json.dumps(out))
     sys.exit()
+if "--skip-download" in a:
+    if kind != "silent":
+        with open(os.path.join(work, f"video.{val('--sub-langs').split(',')[0]}.srt"), "w") as f:
+            f.write("1\n00:00:01,000 --> 00:00:02,000\nHello\n")
+    sys.exit()
+if kind == "sponsors" and "--sponsorblock-remove" in a:
+    fail("Preprocessing: Unable to communicate with SponsorBlock API: HTTP Error 502")
 if kind == "subs" and "--write-subs" in a:
     fail("Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests")
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": val("--proxy")}))
 say = lambda s: print(s, flush=True)
 audio = "-x" in a
 parts = [("a", 1000000)] if audio else [("v", 3000000), ("a", 1000000)]
-say("@I " + json.dumps({"format_id": "+".join(p[0] for p in parts), "width": 1920, "height": 1080, "duration": 60}))
+say("@I " + json.dumps({"format_id": "+".join(p[0] for p in parts), "width": 1920, "height": 1080, "duration": 60, "language": "en"}))
 say("@R " + json.dumps([] if audio else [{"format_id": f, "filesize": n} for f, n in parts]))
 whole = b""
 for f, n in parts:
@@ -83,3 +90,5 @@ with open(out, "wb") as f:
     f.write(whole if kind != "short" or "proto:m3u8" in val("-S") else whole[:5000])
 say("@M MoveFiles|started")
 say("@D " + json.dumps(out))
+if "--sponsorblock-remove" in a:
+    say("@L 52.5")

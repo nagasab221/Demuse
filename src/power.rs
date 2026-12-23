@@ -1,21 +1,87 @@
-//! Putting the computer to sleep, or shutting it down.
+//! What can happen once everything has finished: putting the computer to
+//! sleep, shutting it down, or whatever a command does.
 
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Power {
     Sleep,
+    Hibernate,
     ShutDown,
+    Lock,
+    Command,
+}
+
+impl Power {
+    pub const ALL: [Power; 5] = [Power::Sleep, Power::Hibernate, Power::ShutDown, Power::Lock, Power::Command];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Power::Sleep => "Sleep",
+            Power::Hibernate => "Hibernate",
+            Power::ShutDown => "Shut down",
+            Power::Lock => "Lock the screen",
+            Power::Command => "Run a command",
+        }
+    }
+
+    pub fn failed(self) -> &'static str {
+        match self {
+            Power::Sleep => "Couldn't put the computer to sleep",
+            Power::Hibernate => "Couldn't hibernate",
+            Power::ShutDown => "Couldn't shut the computer down",
+            Power::Lock => "Couldn't lock the screen",
+            Power::Command => "The command for afterwards failed",
+        }
+    }
+
+    /// The way out of it.
+    pub fn not(self) -> &'static str {
+        match self {
+            Power::Sleep => "Don't sleep when finished",
+            Power::Hibernate => "Don't hibernate when finished",
+            Power::ShutDown => "Don't shut down when finished",
+            Power::Lock => "Don't lock when finished",
+            Power::Command => "Don't run the command when finished",
+        }
+    }
+
+    /// What's about to happen, and how to have it at once.
+    pub fn soon(self) -> (&'static str, &'static str) {
+        match self {
+            Power::Sleep => ("Going to sleep", "Sleep now"),
+            Power::Hibernate => ("Hibernating", "Hibernate now"),
+            Power::ShutDown => ("Shutting down", "Shut down now"),
+            Power::Lock => ("Locking the screen", "Lock now"),
+            Power::Command => ("Running your command", "Run it now"),
+        }
+    }
+
+    /// Hibernating takes swap space that many computers don't have.
+    pub fn possible(self) -> bool {
+        static CAN: OnceLock<bool> = OnceLock::new();
+        self != Power::Hibernate || *CAN.get_or_init(|| {
+            let o = Command::new("busctl").args(["call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "CanHibernate"]).stdin(Stdio::null()).output();
+            o.is_ok_and(|o| ["yes", "challenge"].iter().any(|w| String::from_utf8_lossy(&o.stdout).contains(w)))
+        })
+    }
 }
 
 pub fn run(p: Power) -> Result<(), String> {
     let ways: &[&[&str]] = match p {
         Power::Sleep => &[&["systemctl", "suspend"]],
+        Power::Hibernate => &[&["systemctl", "hibernate"]],
+        Power::Lock => &[
+            &["busctl", "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "Lock"],
+            &["loginctl", "lock-session"],
+        ],
         // Plasma's own way closes programs properly; the other always works.
         Power::ShutDown => &[
             &["busctl", "--user", "call", "org.kde.Shutdown", "/Shutdown", "org.kde.Shutdown", "logoutAndShutdown"],
             &["systemctl", "poweroff"],
         ],
+        Power::Command => return Ok(()),
     };
     let mut why = String::new();
     for w in ways {
@@ -26,4 +92,26 @@ pub fn run(p: Power) -> Result<(), String> {
         }
     }
     Err(why)
+}
+
+/// Runs what the user typed, as a terminal would.
+pub fn command(line: &str) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    if line.trim().is_empty() {
+        return Ok(());
+    }
+    let mut c = Command::new("sh");
+    c.args(["-c", line]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+    if let Some(h) = std::env::var_os("HOME") {
+        c.current_dir(h);
+    }
+    match c.status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(match s.code() {
+            Some(127) => "there's no such program".into(),
+            Some(n) => format!("it ended with error {n}"),
+            None => "it was stopped".into(),
+        }),
+        Err(e) => Err(e.to_string()),
+    }
 }

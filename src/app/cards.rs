@@ -46,6 +46,10 @@ pub struct Card {
     pub packed: bool,
     pub extracted: bool,
     pub unpack: Option<State>,
+    /// It finished, but isn't there any more.
+    pub gone: bool,
+    /// Whether it stays when the list is cleaned up, if that's done at all.
+    pub kept: Option<bool>,
 }
 
 impl Card {
@@ -62,9 +66,18 @@ impl Card {
         self.is(Status::Active) || self.is(Status::Checking) || self.extracting().is_some()
     }
 
+    /// What remembers it, or the folder that it came in, between sessions.
+    pub fn tag(&self) -> String {
+        let kind = ["files", "videos", "mega", "torrents"][self.side as usize];
+        match &self.set {
+            Some((id, _)) => format!("{kind} set {id}"),
+            None => format!("{kind} {}", self.id),
+        }
+    }
+
     /// What extracting it takes; a question if it needs a password.
     pub fn can_extract(&self) -> bool {
-        self.packed && !self.extracted && self.is(Status::Done) && self.extracting().is_none()
+        self.packed && !self.extracted && !self.gone && self.is(Status::Done) && self.extracting().is_none()
     }
 
     pub fn extracting(&self) -> Option<Progress> {
@@ -141,7 +154,7 @@ impl Cards {
             rows: v.rows.into_iter().map(|r| {
                 let j = r.j;
                 Card {
-                    side: Side::Videos, id: j.id, url: j.url.clone(), name: j.title.clone(), status: Some(j.status), error: j.error.clone(), note: j.note.clone(), size: j.size, done: j.done, speed: r.speed, again: r.again,
+                    side: Side::Videos, id: j.id, url: j.url.clone(), name: j.label(), status: Some(j.status), error: j.error.clone(), note: j.note.clone(), size: j.size, done: j.done, speed: r.speed, again: r.again,
                     task: r.synced.map(|n| ("Fixing the sync", n)), high: j.high, set: j.set.clone(), dest: j.dest.clone(), target: j.target.clone(), added: j.added, finished: j.finished, video: Some(Box::new(j)), ..Default::default()
                 }
             }).collect(),
@@ -439,11 +452,13 @@ pub fn look(p: &Palette, all: &Cards, name: &str, rows: &[&Card]) -> Look {
         if failed == 0 {
             let up: f64 = rows.iter().filter_map(|r| r.torrent.as_ref()).map(|t| t.up).sum();
             let shares = rows.iter().any(|r| r.shares()) && !all.paused;
-            l.stat = if shares { Stat::Word("Sharing".into(), p.ok) } else { Stat::Word(if rows.iter().all(|r| r.extracted) { "Extracted" } else { "Done" }.into(), p.sub) };
+            let gone = count(&|r| r.gone);
+            l.stat = if gone == n { Stat::Word(if one { "File missing" } else { "Files missing" }.into(), p.sub) } else if shares { Stat::Word("Sharing".into(), p.ok) } else { Stat::Word(if rows.iter().all(|r| r.extracted) { "Extracted" } else { "Done" }.into(), p.sub) };
             if shares && up > 512.0 {
                 l.speed = (format!("{} up", fmt::speed(up)), p.sub);
             }
             l.note = match rows.iter().find_map(|r| r.note.clone()) {
+                _ if gone > 0 && !one && gone < n => Some((format!("{} of {} {} missing", thousands(gone), thousands(n), things(r.side)), p.sub)),
                 Some(s) => Some((s, p.warn)),
                 None => far.map(|f| (f, p.sub)),
             };
@@ -580,7 +595,9 @@ pub enum Do {
     Move,
     Rename,
     /// With its files.
-    Delete,
+    Trash,
+    /// On the list, however old it gets.
+    Keep(bool),
 }
 
 /// The ids of each kind among these.
@@ -673,6 +690,7 @@ impl App {
         // For what only one kind can do.
         let ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
         match act {
+            Do::Open if first.gone => self.eng.notify(format!("{} isn't in its folder any more. It was moved, renamed or deleted.", first.name)),
             Do::Open => self.where_it_is(first).iter().for_each(|t| open_path(t)),
             Do::Folder => self.open_folder(rows),
             Do::Extract => match rows {
@@ -694,9 +712,19 @@ impl App {
                 self.panel.moving = ids;
                 self.choose_folder(ctx, &first.dest, Folder::Move);
             }
-            Do::Delete => {
-                let name = if rows.len() == 1 { first.name.clone() } else { format!("{} torrents", rows.len()) };
-                self.removing = Some(Removal { gone: each, question: "Delete with all files?", name, lost: 0, kept: 0, anew: false, files: Some(true) });
+            Do::Trash => {
+                let trash = self.rubbish(rows);
+                if rows.len() == 1 {
+                    self.trash(trash);
+                } else {
+                    let name = rows[0].set.as_ref().filter(|s| rows.iter().all(|r| r.side == first.side && r.set.as_ref().is_some_and(|x| x.0 == s.0))).map(|s| format!("{}, {} {}", s.1, thousands(rows.len()), things(first.side)));
+                    let name = name.unwrap_or_else(|| format!("{} {}", thousands(rows.len()), if each.len() == 1 { things(first.side) } else { "downloads" }));
+                    self.removing = Some(Removal { gone: each, question: "Move these to the trash?", name, lost: 0, kept: 0, anew: false, files: None, trash });
+                }
+            }
+            Do::Keep(on) => {
+                let tags: Vec<String> = rows.iter().map(|r| r.tag()).collect();
+                self.eng.set(|s| if on { s.kept.extend(tags) } else { s.kept.retain(|k| !tags.contains(k)) });
             }
             Do::Pause => each.iter().for_each(|(s, ids)| self.keeper(*s).pause(ids)),
             Do::Resume => self.start(all, rows),
@@ -704,7 +732,7 @@ impl App {
             Do::Next => each.iter().for_each(|(s, ids)| self.keeper(*s).move_to_top(ids)),
             Do::Restart => {
                 let (name, lost) = (if rows.len() == 1 { first.name.clone() } else { format!("{} files", rows.len()) }, rows.iter().map(|r| r.done).sum());
-                self.removing = Some(Removal { gone: each, question: "Start over?", name, lost, kept: 0, anew: true, files: None });
+                self.removing = Some(Removal { gone: each, question: "Start over?", name, lost, kept: 0, anew: true, files: None, trash: vec![] });
             }
             Do::Relink => self.relink = Some(relink::Relink::new(first.side, first.id, &first.name)),
             Do::CopyLink => ctx.copy_text(rows.iter().map(|r| r.url.as_str()).collect::<Vec<_>>().join("\n")),
@@ -733,7 +761,7 @@ impl App {
             None => format!("{} downloads", rows.len()),
         };
         let question = if rows.len() == 1 || set.is_some() { "Remove this download?" } else { "Remove these downloads?" };
-        self.removing = Some(Removal { gone, question, name, lost, kept: rows.len() - left.len(), anew: false, files });
+        self.removing = Some(Removal { gone, question, name, lost, kept: rows.len() - left.len(), anew: false, files, trash: vec![] });
     }
 }
 
@@ -753,22 +781,24 @@ pub(super) fn doable(all: &[Cards; 4], rows: &[&Card]) -> Vec<(&'static str, Do,
     let video = rows[0].side == Side::Videos;
     let whole = every(&|r| !r.extracted);
     let shares = some(&|r| r.shares());
-    let kept = |t: &torrent::Row| t.j.share == Some(crate::engine::store::Share::Forever);
+    let gone = every(&|r| r.gone);
+    let kept = rows[0].kept.map(|_| every(&|r| r.kept == Some(true)));
+    let forever = |t: &torrent::Row| t.j.share == Some(crate::engine::store::Share::Forever);
     let all_t = |f: &dyn Fn(&torrent::Row) -> bool| every(&|r| r.torrent.as_ref().is_some_and(|t| f(t)));
     let failed = every(&|r| r.is(Status::Failed));
     let links = every(&|r| !r.url.is_empty());
     [
         (some(&|r| r.extracting().is_some()), "Stop extracting", Do::StopExtracting, Mark::None),
         (some(&|r| r.can_extract()), "Extract", Do::Extract, Mark::None),
-        (one && torrent && whole && all_t(&|t| t.film), if all_done { "Play" } else { "Play while it downloads" }, Do::Play, Mark::None),
-        (one && all_done, if video { "Play" } else { "Open" }, Do::Open, Mark::None),
+        (one && torrent && whole && !gone && all_t(&|t| t.film), if all_done { "Play" } else { "Play while it downloads" }, Do::Play, Mark::None),
+        (one && all_done && !gone, if video { "Play" } else { "Open" }, Do::Open, Mark::None),
         (true, "Open folder", Do::Folder, Mark::None),
         (start, if failed { "Try again" } else { "Start" }, Do::Resume, Mark::None),
         (pause, "Pause", Do::Pause, Mark::None),
         (!coming.is_empty(), if high { "Normal priority" } else { "High priority" }, Do::High(!high), Mark::None),
         (some(&|r| r.is(Status::Queued) || r.is(Status::Paused)), "Download next", Do::Next, Mark::None),
         (torrent && all_done && whole, if shares { "Stop sharing" } else { "Share with others" }, Do::Share(!shares), Mark::None),
-        (torrent && whole, "Never stop sharing", Do::KeepSharing(!all_t(&kept)), if all_t(&kept) { Mark::Tick } else { Mark::None }),
+        (torrent && whole, "Never stop sharing", Do::KeepSharing(!all_t(&forever)), if all_t(&forever) { Mark::Tick } else { Mark::None }),
         (torrent && !all_done, "Download in order", Do::InOrder(!all_t(&|t| t.j.sequential)), if all_t(&|t| t.j.sequential) { Mark::Tick } else { Mark::None }),
         (torrent && (some(&|r| r.is(Status::Active)) || shares), "Look for more peers", Do::Announce, Mark::None),
         (torrent && whole, "Add trackers…", Do::Track, Mark::None),
@@ -779,7 +809,8 @@ pub(super) fn doable(all: &[Cards; 4], rows: &[&Card]) -> Vec<(&'static str, Do,
         (every(&|r| r.side == Side::Files && r.is(Status::Failed) && r.done > 0), "Start over", Do::Restart, Mark::None),
         (links, if one { "Copy link" } else { "Copy links" }, Do::CopyLink, Mark::None),
         (!links, if one { "Copy name" } else { "Copy names" }, Do::CopyName, Mark::None),
+        (all_done && kept.is_some(), "Keep on the list", Do::Keep(kept != Some(true)), if kept == Some(true) { Mark::Tick } else { Mark::None }),
         (true, if all_done { "Take off the list" } else { "Remove" }, Do::Remove, Mark::Key("Del")),
-        (torrent && all_done && whole, "Delete with files…", Do::Delete, Mark::None),
+        (all_done && some(&|r| !r.gone), "Move to trash", Do::Trash, Mark::None),
     ].into_iter().filter(|x| x.0).map(|x| (x.1, x.2, x.3)).collect()
 }

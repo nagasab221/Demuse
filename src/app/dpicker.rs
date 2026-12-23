@@ -8,6 +8,8 @@ use crate::web::{self, get::Source, Entry, Files, Found, Kin, Trouble};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Where the fields start, right of their names.
+const LABEL: f32 = 72.0;
 const ROW: f32 = 25.0;
 /// Of a folder with more files than this, not every size is looked up.
 const LOOKED_UP: usize = 300;
@@ -44,6 +46,8 @@ pub struct DPicker {
     /// The shared folder's name, if it's one.
     folder: Option<String>,
     search: String,
+    /// How high its dialog has to be.
+    tall: f32,
     dest: String,
     ready: bool,
 }
@@ -93,6 +97,7 @@ impl DPicker {
             pages: vec![],
             folder: None,
             search: String::new(),
+            tall: 200.0,
             dest: eng.with_settings(|s| s.file_dest.display().to_string()),
             ready: false,
         }
@@ -112,7 +117,7 @@ impl DPicker {
         match self.picks.len() {
             0 if self.left == 0 => vec2(480.0, 210.0),
             0 => vec2(460.0, 138.0),
-            1 if self.single() => vec2(560.0, 262.0),
+            1 if self.single() => vec2(540.0, self.tall),
             n => vec2(640.0, (n as f32 * ROW + 230.0).min(560.0)),
         }
     }
@@ -323,6 +328,7 @@ impl App {
 
     /// Returns true once it's done with.
     fn choose_files(&mut self, ui: &mut Ui, p: &Palette, pk: &mut DPicker, idle: bool) -> bool {
+        let top = ui.cursor().top();
         let one = pk.single();
         if one {
             header(ui, p, "Download file", "");
@@ -330,73 +336,62 @@ impl App {
         } else {
             self.many_files(ui, p, pk);
         }
-        w::hairline(ui);
-        ui.add_space(10.0);
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Save to").color(p.sub));
-            ui.add_space(4.0);
-            let r = w::field(ui, "dpick-dest", &mut pk.dest, "Folder", (ui.available_width() - 75.0).max(60.0));
-            if r.lost_focus() {
-                pk.recheck();
-            }
-            if w::button(ui, "Browse", Kind::Soft, self.folder_choice.is_none()).clicked() {
-                let d = PathBuf::from(&pk.dest);
-                self.choose_folder(ui.ctx(), &d, Folder::FilePicker);
-            }
-        });
-        ui.add_space(8.0);
+        if self.save_row(ui, "dpick-dest", &mut pk.dest, Folder::FilePicker, if one { LABEL } else { 0.0 }) {
+            pk.recheck();
+        }
+        ui.add_space(14.0);
         let on: Vec<&Pick> = pk.picks.iter().filter(|k| k.on).collect();
         // Only when it's known of all.
         let size: Option<u64> = on.iter().map(|k| k.e.size()).sum();
-        let mut label = match on.len() {
-            _ if one => "Download".into(),
+        let mut info = match on.len() {
             0 => "Nothing selected".into(),
-            1 => "Download 1 file".into(),
-            n => format!("Download {n} files"),
+            _ if one => String::new(),
+            1 => "1 file".into(),
+            n => format!("{n} files"),
         };
         if let Some(n) = size.filter(|n| *n > 0) {
-            label += &format!(" · {}", fmt::size(n));
+            info += &format!("{}{}", if one { "" } else { ", " }, fmt::size(n));
         }
         let can = !on.is_empty() && std::path::Path::new(pk.dest.trim()).is_absolute() && on.iter().all(|k| !k.e.name.trim().is_empty());
-        let enter = idle && ui.ctx().memory(|m| m.focused()).is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            if w::button(ui, &label, Kind::Primary, can).clicked() || enter && can {
-                let kins: Vec<(usize, Kin)> = pk.picks.iter().enumerate().filter(|(_, k)| k.on).filter_map(|(i, k)| Some((i, k.kin.clone()?))).collect();
-                if kins.is_empty() {
-                    self.add_files(pk, &[]);
-                    return true;
-                }
-                self.ask = Some(Ask { side: Side::Files, kins, then: true });
-            }
-            w::button(ui, "Cancel", Kind::Soft, true).clicked()
-        })
-        .inner
+        let go = foot(ui, p, (&info, p.sub), true, can, idle, |_| {});
+        pk.tall = ui.cursor().top() - top + 12.0;
+        let Some(go) = go else { return false };
+        let kins: Vec<(usize, Kin)> = pk.picks.iter().enumerate().filter(|(_, k)| k.on).filter_map(|(i, k)| Some((i, k.kin.clone()?))).collect();
+        if kins.is_empty() || go == Go::Later {
+            self.add_files(pk, &[], go == Go::Later);
+            return true;
+        }
+        self.ask = Some(Ask { side: Side::Files, kins, then: true });
+        false
     }
 
     fn one_file(&mut self, ui: &mut Ui, p: &Palette, pk: &mut DPicker) {
-        let tall = (ui.available_height() - 75.0).max(60.0);
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), tall), Sense::hover());
         let k = &mut pk.picks[0];
-        let tile = Rect::from_min_size(area.min + vec2(0.0, 4.0), egui::Vec2::splat(64.0));
-        ui.painter().rect_filled(tile, 12, p.pill);
-        icons::paint_large(ui.painter(), tile.center(), Icon::File, 2.4, p.sub);
-        let x = tile.right() + 16.0;
-        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(x, tile.top() + 3.0), pos2(area.right(), tile.top() + 33.0))));
-        w::field(&mut slot, "dpick-name", &mut k.e.name, "Name", area.right() - x);
-        let size = k.e.size().map_or("Size unknown".into(), fmt::size);
-        let about = format!("{size} · {} · {}", kind_of(&k.e.name), web::site(&k.e.link));
-        list::write(ui, pos2(x + 2.0, tile.bottom() - 11.0), area.right(), &about, theme::sans(12.5), p.sub);
         let resumes = k.e.source.as_ref().is_none_or(|s| s.ranges || s.size.is_some_and(|n| n < 8 << 20));
+        let line = |ui: &mut Ui, name: &str| {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+            ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, name, theme::sans(12.5), p.sub);
+            rect.with_min_x(rect.left() + LABEL)
+        };
+        let rect = line(ui, "Name");
+        let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("dpick-name").max_rect(rect));
+        w::field(&mut slot, "dpick-name", &mut k.e.name, "Name", rect.width());
+        ui.add_space(5.0);
+        let rect = line(ui, "From");
+        let about = format!("{}, {}", web::site(&k.e.link), kind_of(&k.e.name));
+        list::write(ui, rect.left_center(), rect.right(), &about, theme::sans(12.5), p.ink);
         let notes = [
             (k.have, "Already in the folder. This one gets another name.", p.warn),
             (!resumes, "This site can only send the file from its start. After a break, Demuse fetches that part again, but nothing you have is lost.", p.sub),
         ];
-        let at = Rect::from_min_max(pos2(area.left(), tile.bottom() + 14.0), area.max);
-        let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at));
         for (_, text, color) in notes.into_iter().filter(|n| n.0) {
-            slot.label(RichText::new(text).color(color));
-            slot.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(LABEL);
+                ui.add(egui::Label::new(RichText::new(text).font(theme::sans(12.5)).color(color)).wrap());
+            });
+            ui.add_space(4.0);
         }
+        ui.add_space(5.0);
     }
 
     fn many_files(&mut self, ui: &mut Ui, p: &Palette, pk: &mut DPicker) {
@@ -428,7 +423,7 @@ impl App {
         });
         ui.add_space(6.0);
         w::hairline(ui);
-        let tall = (ui.available_height() - 75.0).max(60.0);
+        let tall = (ui.available_height() - 91.0).max(60.0);
         egui::ScrollArea::vertical().id_salt("dpick").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show_rows(ui, ROW, lines.len(), |ui, range| {
             for l in &lines[range] {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
@@ -469,10 +464,14 @@ impl App {
 
     /// Puts what's ticked on the list, except for those that something else
     /// was done with.
-    fn add_files(&mut self, pk: &DPicker, except: &[usize]) {
+    fn add_files(&mut self, pk: &DPicker, except: &[usize], later: bool) {
         let all: Vec<Entry> = pk.picks.iter().enumerate().filter(|(i, k)| k.on && !except.contains(i)).map(|(_, k)| Entry { name: k.e.name.trim().into(), ..k.e.clone() }).collect();
-        self.wake(Side::Files);
-        self.files.add(&all, std::path::Path::new(pk.dest.trim()), pk.folder.as_deref());
+        if !later {
+            self.wake(Side::Files);
+        }
+        let dest = std::path::Path::new(pk.dest.trim());
+        self.used(dest);
+        self.files.put(&all, dest, pk.folder.as_deref(), later);
         self.show_new();
     }
 
@@ -484,7 +483,7 @@ impl App {
         }
         if ask.then {
             let except: Vec<usize> = if yes { ask.kins.iter().map(|k| k.0).collect() } else { vec![] };
-            self.add_files(&pk, &except);
+            self.add_files(&pk, &except, false);
         } else if !yes {
             pk.picks.iter_mut().for_each(|k| k.kin = None);
             self.dpicker = Some(pk);

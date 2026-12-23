@@ -2,6 +2,7 @@
 
 use super::thumbs::Key;
 use super::*;
+use crate::video::extra::{self, Extra, Sponsors, Voice};
 use crate::video::link;
 use crate::video::ytdlp::{self, Found, Item, Quality, Subs, Trouble};
 use crate::video::Wish;
@@ -11,7 +12,10 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 /// Offered for playlists, whose videos aren't looked at one by one.
-const USUAL: [Quality; 8] = [Quality::Best, Quality::Lines(2160), Quality::Lines(1080), Quality::Lines(720), Quality::Lines(480), Quality::Lines(360), Quality::M4a, Quality::Mp3];
+const USUAL: [Quality; 7] = [Quality::Best, Quality::Lines(2160), Quality::Lines(1440), Quality::Lines(1080), Quality::Lines(720), Quality::Lines(480), Quality::Lines(360)];
+const SOUNDS: [Quality; 4] = [Quality::M4a, Quality::Mp3, Quality::Opus, Quality::Flac];
+/// Where the choices start, right of their names.
+const LABEL: f32 = 92.0;
 const LANGUAGES: [(&str, &str); 12] = [("en", "English"), ("ar", "Arabic"), ("zh-Hans", "Chinese"), ("fr", "French"), ("de", "German"), ("hi", "Hindi"), ("it", "Italian"), ("ja", "Japanese"), ("ko", "Korean"), ("pt", "Portuguese"), ("ru", "Russian"), ("es", "Spanish")];
 const ROW: f32 = 46.0;
 
@@ -22,6 +26,15 @@ struct Pick {
     queued: bool,
     have: bool,
     kin: Option<Kin>,
+}
+
+/// What's known about a video's sponsors.
+enum Spots {
+    Unasked,
+    Asking(Receiver<Option<Vec<(f64, f64)>>>),
+    /// How many, and how long they are together.
+    Known(usize, u64),
+    Unknown,
 }
 
 pub struct VPicker {
@@ -41,7 +54,20 @@ pub struct VPicker {
     list: Option<String>,
     cut: bool,
     quality: Quality,
+    /// What was chosen last of each kind, for going back and forth.
+    picture: Quality,
+    sound: Quality,
     subs: Option<Subs>,
+    voice: Option<Voice>,
+    sponsors: Sponsors,
+    spots: Spots,
+    cover: bool,
+    /// Only a part of it, from and to as typed.
+    part: bool,
+    from: String,
+    to: String,
+    /// How high its dialog has to be.
+    tall: f32,
     /// The languages' filter, while their menu is open.
     find: String,
     search: String,
@@ -93,7 +119,17 @@ impl VPicker {
             list: None,
             cut: false,
             quality: s.video_quality,
+            picture: if matches!(s.video_quality, Quality::Best | Quality::Lines(_)) { s.video_quality } else { Quality::Lines(1080) },
+            sound: s.video_sound,
             subs: s.video_subs.clone(),
+            voice: s.video_voice.clone(),
+            sponsors: s.video_sponsors,
+            spots: Spots::Unasked,
+            cover: s.video_cover,
+            part: false,
+            from: "0:00".into(),
+            to: String::new(),
+            tall: 380.0,
             find: String::new(),
             search: String::new(),
             dest: s.video_dest.display().to_string(),
@@ -124,8 +160,8 @@ impl VPicker {
         match self.picks.len() {
             0 if self.left == 0 => vec2(520.0, 230.0),
             0 => vec2(460.0, 138.0),
-            1 => vec2(620.0, 540.0),
-            n => vec2(680.0, (n as f32 * ROW + 330.0).min(580.0)),
+            1 => vec2(600.0, self.tall),
+            n => vec2(680.0, (n as f32 * ROW + 340.0).min(590.0)),
         }
     }
 
@@ -160,6 +196,10 @@ impl VPicker {
             let i = self.picks[0].item.clone();
             self.quality = fitting(&i, self.quality);
             self.subs = eng.with_settings(|s| s.video_subs.clone()).and_then(|s| same_language(&i.subs, &s));
+            // The original goes without saying.
+            let want = self.voice.take();
+            self.voice = want.and_then(|w| i.voices.iter().skip(1).find(|v| v.code == w.code).or(i.voices.iter().skip(1).find(|v| extra::root(&v.code) == extra::root(&w.code))).cloned());
+            self.to = i.secs.map(fmt::clock).unwrap_or_default();
         }
         self.recheck(vids);
         true
@@ -182,8 +222,32 @@ impl VPicker {
         }
     }
 
+    /// Whether SponsorBlock knows any of them.
+    fn youtube(&self) -> bool {
+        self.picks.iter().any(|k| k.item.key.starts_with("Youtube:") || k.item.site == "YouTube")
+    }
+
+    /// The part that was typed in; `None` if that isn't one.
+    fn range(&self) -> Option<(u64, u64)> {
+        let (a, b) = (extra::seconds(&self.from)?, extra::seconds(&self.to)?);
+        let most = self.picks.first()?.item.secs.unwrap_or(u64::MAX);
+        (a < b && a < most).then_some((a, b.min(most)))
+    }
+
+    fn parted(&self) -> bool {
+        self.part && self.single() && self.quality != Quality::Subs
+    }
+
     fn wish(&self) -> Wish {
+        let part = self.range().filter(|_| self.parted());
         Wish {
+            later: false,
+            extra: Extra {
+                voice: self.voice.clone().filter(|_| self.quality != Quality::Subs),
+                part,
+                sponsors: if part.is_none() && self.quality != Quality::Subs && self.youtube() { self.sponsors } else { Sponsors::Keep },
+                cover: self.cover && self.quality.audio(),
+            },
             quality: self.quality,
             subs: self.subs.clone(),
             dest: PathBuf::from(self.dest.trim()),
@@ -198,7 +262,7 @@ impl VPicker {
 fn fitting(i: &Item, last: Quality) -> Quality {
     let best = i.choices.first().map(|c| c.short);
     match last {
-        q if q.audio() => q,
+        q if q.audio() || q == Quality::Subs => q,
         _ if best.is_none() && i.audio.is_some() => Quality::M4a,
         Quality::Lines(n) => i.choices.iter().find(|c| c.lines <= n).or(i.choices.last()).map_or(Quality::Best, |c| Quality::Lines(c.short)),
         _ => best.map_or(Quality::Best, Quality::Lines),
@@ -214,27 +278,35 @@ fn same_language(of: &[Subs], want: &Subs) -> Option<Subs> {
         .cloned()
 }
 
-/// One choice of quality, with its size under it.
-fn tile(ui: &mut Ui, name: &str, note: &str, on: bool, width: f32, height: f32) -> bool {
-    let p = w::pal(ui);
-    let (rect, r) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let t = w::hover_t(ui, &r, !on);
-    let k = ui.ctx().animate_bool_with_time(r.id.with("on"), on, 0.12);
-    ui.painter().rect_filled(rect, 9, mix(mix(p.sunken, p.pill, t), mix(p.card, p.accent, 0.2), k));
-    ui.painter().rect_stroke(rect, 9, Stroke::new(1.5, Color32::TRANSPARENT.lerp_to_gamma(p.accent, k)), egui::StrokeKind::Inside);
-    let c = rect.center();
-    let up = if note.is_empty() { 0.0 } else { 8.0 };
-    ui.painter().text(c - vec2(0.0, up), Align2::CENTER_CENTER, name, theme::medium(13.0), p.ink);
-    if !note.is_empty() {
-        ui.painter().text(c + vec2(0.0, 9.5), Align2::CENTER_CENTER, note, theme::sans(11.5), p.sub);
-    }
-    r.clicked()
+/// A choice with its name before it.
+fn line<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    ui.add_space(9.0);
+    beside(ui, rect, name, add)
 }
 
-fn caption(ui: &mut Ui, text: &str) {
+fn beside<R>(ui: &mut Ui, rect: Rect, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     let p = w::pal(ui);
-    ui.label(RichText::new(text).font(theme::sans(12.0)).color(p.sub));
-    ui.add_space(6.0);
+    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, name, theme::sans(12.5), p.sub);
+    let mut slot = ui.new_child(egui::UiBuilder::new().id_salt(name).max_rect(rect.with_min_x(rect.left() + LABEL)).layout(Layout::left_to_right(Align::Center)));
+    slot.spacing_mut().item_spacing.x = 8.0;
+    add(&mut slot)
+}
+
+/// A tick with words after it, which can be clicked as well.
+fn tick(ui: &mut Ui, on: bool, text: &str) -> bool {
+    let p = w::pal(ui);
+    let a = w::check(ui, on).clicked();
+    ui.add_space(-4.0);
+    a | ui.add(egui::Label::new(RichText::new(text).font(theme::sans(12.5)).color(p.ink)).selectable(false).sense(Sense::click())).clicked()
+}
+
+/// A sound file's name in the menu, with what isn't obvious about it.
+fn sound_name(q: Quality) -> String {
+    match q {
+        Quality::Flac => "FLAC, large and no better".into(),
+        q => q.name(),
+    }
 }
 
 impl App {
@@ -328,130 +400,248 @@ impl App {
 
     /// The page for a single video. Returns true once it's done with.
     fn pick_one(&mut self, ui: &mut Ui, p: &Palette, pk: &mut VPicker, menu: bool) -> bool {
+        let top = ui.cursor().top();
         header(ui, p, "Download video", "");
         let i = pk.picks[0].item.clone();
-        let bottom = 75.0;
-        let tall = (ui.available_height() - bottom).max(80.0);
-        egui::ScrollArea::vertical().id_salt("one-video").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show(ui, |ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 126.0), Sense::hover());
-            let pic = Rect::from_min_size(rect.min, vec2(224.0, 126.0));
-            ui.painter().rect_filled(pic, 10, p.sunken);
-            if !self.thumbs.paint(ui, pic, Key::Page(i.thumb.clone().unwrap_or_default(), true), i.thumb.as_deref(), 10) {
-                icons::paint_large(ui.painter(), pic.center(), Icon::Video, 1.6, p.faint);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 63.0), Sense::hover());
+        let pic = Rect::from_min_size(rect.min, vec2(112.0, 63.0));
+        ui.painter().rect_filled(pic, 4, p.sunken);
+        if !self.thumbs.paint(ui, pic, Key::Page(i.thumb.clone().unwrap_or_default(), true), i.thumb.as_deref(), 4) {
+            icons::paint(ui.painter(), pic.center(), Icon::Video, p.faint);
+        }
+        if let Some(s) = i.secs {
+            stamp(ui, pic, &fmt::clock(s), 10.5);
+        }
+        let x = pic.right() + 13.0;
+        let mut job = egui::text::LayoutJob::simple(list::legible(ui, &i.title, &theme::semibold(14.0)).into_owned(), theme::semibold(14.0), p.ink, rect.right() - x);
+        job.wrap.max_rows = 2;
+        let g = ui.painter().layout_job(job);
+        let y = rect.top() + 1.0 + g.size().y;
+        ui.painter().galley(pos2(x, rect.top() + 1.0), g, p.ink);
+        let note = match &pk.picks[0] {
+            k if k.queued => "Already on the list",
+            k if k.have => "Already in the folder",
+            _ => "",
+        };
+        let about = [i.by.as_str(), i.site.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let (_, right) = list::write(ui, pos2(x, y + 11.0), rect.right() - 130.0, &about, theme::sans(12.5), p.sub);
+        ui.painter().text(pos2(right + if about.is_empty() { 0.0 } else { 12.0 }, y + 11.0), Align2::LEFT_CENTER, note, theme::sans(12.5), p.warn);
+        if let Some(l) = pk.links.first().and_then(|l| link::playlist(l)).filter(|_| pk.links.len() == 1) {
+            let at = Rect::from_min_max(pos2(x, rect.bottom() - 13.0), pos2(rect.right(), rect.bottom() + 13.0));
+            let mut slot = ui.new_child(egui::UiBuilder::new().id_salt("whole-list").max_rect(at).layout(Layout::right_to_left(Align::Center)));
+            if w::button(&mut slot, "Show the whole playlist", Kind::Link, true).clicked() {
+                self.vpicker = Some(VPicker::open(&self.eng, &self.vids, vec![l], self.window.clone()));
             }
-            if let Some(s) = i.secs {
-                stamp(ui, pic, &fmt::clock(s), 11.5);
-            }
-            let x = pic.right() + 18.0;
-            let mut job = egui::text::LayoutJob::simple(list::legible(ui, &i.title, &theme::semibold(16.0)).into_owned(), theme::semibold(16.0), p.ink, rect.right() - x);
-            job.wrap.max_rows = 3;
-            let g = ui.painter().layout_job(job);
-            let y = rect.top() + 2.0 + g.size().y;
-            ui.painter().galley(pos2(x, rect.top()), g, p.ink);
-            let about = [i.by.as_str(), i.site.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-            list::write(ui, pos2(x, y + 13.0), rect.right(), &about, theme::sans(12.5), p.sub);
-            let note = match &pk.picks[0] {
-                k if k.queued => Some("Already on the list"),
-                k if k.have => Some("Already in the folder"),
-                _ => None,
-            };
-            if let Some(n) = note {
-                ui.painter().text(pos2(x, y + 34.0), Align2::LEFT_CENTER, n, theme::sans(12.5), p.warn);
-            }
-            if let Some(l) = pk.links.first().and_then(|l| link::playlist(l)).filter(|_| pk.links.len() == 1) {
-                let at = Rect::from_min_max(pos2(x, rect.bottom() - 28.0), rect.right_bottom());
-                let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(Layout::left_to_right(Align::Center)));
-                if w::button(&mut slot, "Show the whole playlist", Kind::Soft, true).clicked() {
-                    self.vpicker = Some(VPicker::open(&self.eng, &self.vids, vec![l], self.window.clone()));
-                }
-            }
-            ui.add_space(18.0);
-            if i.live {
-                ui.label(RichText::new("This is a live broadcast. It can be downloaded once it has ended.").color(p.warn));
-                return;
-            }
+        }
+        ui.add_space(16.0);
+        if i.live {
+            ui.label(RichText::new("This is a live broadcast. It can be downloaded once it has ended.").color(p.warn));
+            ui.add_space(12.0);
+        } else {
+            self.choices(ui, p, pk, &i);
+        }
+        if self.save_row(ui, "vpick-dest", &mut pk.dest, Folder::VideoPicker, LABEL) {
+            pk.recheck(&self.vids);
+        }
+        ui.add_space(14.0);
+        let size = match pk.quality {
+            Quality::Subs | Quality::Flac => None,
+            q if q.audio() => i.audio,
+            q => i.choices.iter().find(|c| Quality::Lines(c.short) == q).and_then(|c| c.size),
+        };
+        let part = pk.range().filter(|_| pk.parted());
+        let info = size.map(|n| format!("About {}", fmt::size(crate::video::share(n, part, i.secs)))).unwrap_or_default();
+        let end = self.go(ui, p, pk, &info, !i.live && (!pk.parted() || part.is_some()), menu);
+        pk.tall = ui.cursor().top() - top + 12.0;
+        end
+    }
 
-            let mut picture: Vec<(Quality, String, Option<u64>)> = i.choices.iter()
-                .map(|c| (Quality::Lines(c.short), format!("{}{}", Quality::Lines(c.lines).name(), if c.fps >= 48 { c.fps.to_string() } else { String::new() }), c.size)).collect();
-            if picture.is_empty() && i.audio.is_none() {
-                picture.push((Quality::Best, "Best".into(), None));
-            }
-            let sound = [(Quality::M4a, "M4A".to_string(), i.audio), (Quality::Mp3, "MP3".to_string(), None)];
-            for (name, some) in [("Video", &picture[..]), ("Sound only", &sound[..])] {
-                if some.is_empty() {
-                    continue;
-                }
-                caption(ui, name);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    for (q, name, size) in some {
-                        if tile(ui, name, &size.map(fmt::size).unwrap_or_default(), pk.quality == *q, 84.0, 46.0) {
-                            pk.quality = *q;
-                            pk.recheck(&self.vids);
+    /// What can be chosen for a single video.
+    fn choices(&mut self, ui: &mut Ui, p: &Palette, pk: &mut VPicker, i: &Item) {
+        const WIDE: f32 = 250.0;
+        let video = !i.choices.is_empty() || i.audio.is_none();
+        self.save_as(ui, pk, video, !i.subs.is_empty(), "Subtitles only");
+        let before = pk.quality;
+        if pk.quality.audio() {
+            line(ui, "Format", |ui| {
+                self.sounds(ui, pk, WIDE, i.audio);
+                self.covers(ui, pk);
+            });
+        } else if pk.quality != Quality::Subs && !i.choices.is_empty() {
+            let name = |c: &ytdlp::Choice| {
+                let n = format!("{}{}", Quality::Lines(c.lines).name(), if c.fps >= 48 { c.fps.to_string() } else { String::new() });
+                c.size.map_or(n.clone(), |s| format!("{n} · {}", fmt::size(s)))
+            };
+            line(ui, "Quality", |ui| {
+                let now = i.choices.iter().find(|c| Quality::Lines(c.short) == pk.quality).or(i.choices.first());
+                let r = w::drop_down(ui, &now.map(name).unwrap_or_default(), WIDE);
+                w::menu(&r, WIDE - 6.0, false, |ui| {
+                    for c in &i.choices {
+                        let q = Quality::Lines(c.short);
+                        if w::menu_item(ui, &name(c), if q == pk.quality { Mark::Tick } else { Mark::None }) {
+                            pk.quality = q;
                             // Remembered by its common name, for other videos.
-                            let common = i.choices.iter().find(|c| Quality::Lines(c.short) == *q).map_or(*q, |c| Quality::Lines(c.lines));
-                            self.eng.set(|s| s.video_quality = common);
+                            pk.picture = Quality::Lines(c.lines);
+                            self.eng.set(|s| s.video_quality = pk.picture);
                         }
                     }
                 });
-                ui.add_space(12.0);
-            }
-            if !pk.quality.audio() && !i.subs.is_empty() {
-                self.subtitles(ui, pk, &i.subs);
+            });
+        }
+        if pk.quality != Quality::Subs && !i.voices.is_empty() {
+            line(ui, "Language", |ui| self.languages(ui, pk, &i.voices, WIDE));
+        }
+        if !pk.quality.audio() && !i.subs.is_empty() {
+            line(ui, "Subtitles", |ui| self.subtitles(ui, pk, &i.subs, WIDE));
+        }
+        if let (Some(secs), true) = (i.secs.filter(|s| *s > 1), pk.quality != Quality::Subs) {
+            line(ui, "Part", |ui| part(ui, p, pk, secs));
+        }
+        if pk.youtube() && pk.quality != Quality::Subs {
+            line(ui, "Sponsors", |ui| {
+                // Its marks are for the whole of it.
+                if pk.part {
+                    ui.label(RichText::new("Kept, as it's only a part").font(theme::sans(12.5)).color(p.faint));
+                    return;
+                }
+                self.sponsors(ui, pk, &["Keep", "Mark as chapters", "Cut out"]);
+                let text = pk.spotted(i);
+                ui.label(RichText::new(text).font(theme::sans(12.5)).color(p.sub));
+            });
+        }
+        if before != pk.quality {
+            pk.recheck(&self.vids);
+        }
+    }
+
+    fn save_as(&mut self, ui: &mut Ui, pk: &mut VPicker, video: bool, subs: bool, text: &str) {
+        line(ui, "Save as", |ui| self.kinds(ui, pk, video, subs, text));
+    }
+
+    /// Picture and sound, only sound, or only the subtitles.
+    fn kinds(&mut self, ui: &mut Ui, pk: &mut VPicker, video: bool, subs: bool, text: &str) {
+        let all: Vec<(&str, u8)> = [("Video", 0, video), ("Sound", 1, true), (text, 2, subs)].into_iter().filter(|k| k.2).map(|k| (k.0, k.1)).collect();
+        let now = if pk.quality.audio() { 1 } else if pk.quality == Quality::Subs { 2 } else { 0 };
+        let names: Vec<&str> = all.iter().map(|k| k.0).collect();
+        let Some(i) = w::segmented(ui, "save-as", &names, all.iter().position(|k| k.1 == now).unwrap_or(0), 0.0) else { return };
+        pk.quality = match all[i].1 {
+            0 if pk.single() => fitting(&pk.picks[0].item, pk.picture),
+            0 => pk.picture,
+            1 => pk.sound,
+            _ => Quality::Subs,
+        };
+        if pk.quality == Quality::Subs && pk.subs.is_none() {
+            pk.subs = if pk.single() { pk.picks[0].item.subs.first().cloned() } else { Some(usual_subs().remove(0)) };
+        }
+        if pk.quality != Quality::Subs {
+            let q = if pk.quality.audio() { pk.sound } else { pk.picture };
+            self.eng.set(|s| s.video_quality = q);
+        }
+        pk.recheck(&self.vids);
+    }
+
+    fn sounds(&mut self, ui: &mut Ui, pk: &mut VPicker, width: f32, size: Option<u64>) {
+        let name = |q: Quality| match size.filter(|_| q != Quality::Flac) {
+            Some(n) => format!("{} · {}", sound_name(q), fmt::size(n)),
+            None => sound_name(q),
+        };
+        let r = w::drop_down(ui, &name(pk.quality), width);
+        w::menu(&r, width.max(190.0) - 6.0, false, |ui| {
+            for q in SOUNDS {
+                if w::menu_item(ui, &name(q), if q == pk.quality { Mark::Tick } else { Mark::None }) {
+                    (pk.quality, pk.sound) = (q, q);
+                    self.eng.set(|s| (s.video_quality, s.video_sound) = (q, q));
+                    pk.recheck(&self.vids);
+                }
             }
         });
-        let label = match i.choices.iter().find(|c| Quality::Lines(c.short) == pk.quality).map_or(i.audio.filter(|_| pk.quality == Quality::M4a), |c| c.size) {
-            Some(n) => format!("Download · {}", fmt::size(n)),
-            None => "Download".into(),
-        };
-        self.go(ui, p, pk, &label, !i.live, menu)
+    }
+
+    fn covers(&mut self, ui: &mut Ui, pk: &mut VPicker) {
+        if tick(ui, pk.cover, "With cover") {
+            pk.cover = !pk.cover;
+            let on = pk.cover;
+            self.eng.set(|s| s.video_cover = on);
+        }
+    }
+
+    fn sponsors(&mut self, ui: &mut Ui, pk: &mut VPicker, names: &[&str]) {
+        const ALL: [Sponsors; 3] = [Sponsors::Keep, Sponsors::Mark, Sponsors::Cut];
+        if let Some(i) = w::segmented(ui, "sponsors", names, ALL.iter().position(|a| *a == pk.sponsors).unwrap_or(0), 0.0) {
+            pk.sponsors = ALL[i];
+            self.eng.set(|s| s.video_sponsors = ALL[i]);
+        }
+    }
+
+    /// The language it's spoken in. The first of `all` is the original.
+    fn languages(&mut self, ui: &mut Ui, pk: &mut VPicker, all: &[Voice], width: f32) {
+        let one = pk.single();
+        let first = if one { format!("{} (original)", all[0].name) } else { "Original".to_string() };
+        let r = w::drop_down(ui, pk.voice.as_ref().map_or(&first, |v| &v.name), width);
+        let mut chosen = None;
+        w::menu(&r, width.max(190.0) - 6.0, false, |ui| {
+            egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                if w::menu_item(ui, &first, if pk.voice.is_none() { Mark::Tick } else { Mark::None }) {
+                    chosen = Some(None);
+                }
+                for v in all.iter().skip(one as usize) {
+                    if w::menu_item(ui, &v.name, if pk.voice.as_ref() == Some(v) { Mark::Tick } else { Mark::None }) {
+                        chosen = Some(Some(v.clone()));
+                    }
+                }
+            });
+        });
+        if let Some(v) = chosen {
+            pk.voice = v.clone();
+            self.eng.set(|s| s.video_voice = v);
+        }
     }
 
     /// The language of the subtitles.
-    fn subtitles(&mut self, ui: &mut Ui, pk: &mut VPicker, all: &[Subs]) {
+    fn subtitles(&mut self, ui: &mut Ui, pk: &mut VPicker, all: &[Subs], width: f32) {
         let p = w::pal(ui);
-        ui.allocate_ui_with_layout(vec2(ui.available_width().min(400.0), 28.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Subtitles").font(theme::sans(12.5)).color(p.sub));
-            ui.add_space(4.0);
-            let title = |s: &Subs, flag: bool| if s.auto && flag { format!("{} (automatic)", s.name) } else { s.name.clone() };
-            // Which are automatic isn't known for a whole playlist.
-            let told = pk.single();
-            let r = w::drop_down(ui, &pk.subs.as_ref().map_or("None".into(), |s| title(s, told)), 0.0);
-            let mut chosen = None;
-            let open = w::menu(&r, 230.0, true, |ui| {
-                if all.len() > 12 {
-                    w::field(ui, "subs-find", &mut pk.find, "Find a language", ui.available_width());
-                    ui.add_space(3.0);
+        let title = |s: &Subs, flag: bool| if s.auto && flag { format!("{} (automatic)", s.name) } else { s.name.clone() };
+        // Which are automatic isn't known for a whole playlist.
+        let told = pk.single();
+        let only = pk.quality == Quality::Subs;
+        let r = w::drop_down(ui, &pk.subs.as_ref().map_or("None".into(), |s| title(s, told)), width);
+        let mut chosen = None;
+        let open = w::menu(&r, width.max(190.0) - 6.0, true, |ui| {
+            if all.len() > 12 {
+                w::field(ui, "subs-find", &mut pk.find, "Find a language", ui.available_width());
+                ui.add_space(3.0);
+            }
+            let find = pk.find.trim().to_lowercase();
+            egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                if find.is_empty() && !only && w::menu_item(ui, "None", if pk.subs.is_none() { Mark::Tick } else { Mark::None }) {
+                    chosen = Some(None);
                 }
-                let find = pk.find.trim().to_lowercase();
-                egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                    if find.is_empty() && w::menu_item(ui, "None", if pk.subs.is_none() { Mark::Tick } else { Mark::None }) {
-                        chosen = Some(None);
+                let mut lined = false;
+                for s in all.iter().filter(|s| find.is_empty() || s.name.to_lowercase().contains(&find) || s.code.starts_with(&find)) {
+                    if told && s.auto && !std::mem::replace(&mut lined, true) {
+                        w::menu_line(ui);
+                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                        ui.painter().text(pos2(rect.left() + 9.0, rect.center().y), Align2::LEFT_CENTER, "Written by a machine", theme::sans(11.5), p.sub);
                     }
-                    let mut lined = false;
-                    for s in all.iter().filter(|s| find.is_empty() || s.name.to_lowercase().contains(&find) || s.code.starts_with(&find)) {
-                        if told && s.auto && !std::mem::replace(&mut lined, true) {
-                            w::menu_line(ui);
-                            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-                            ui.painter().text(pos2(rect.left() + 9.0, rect.center().y), Align2::LEFT_CENTER, "Written by a machine", theme::sans(11.5), p.sub);
-                        }
-                        if w::menu_item(ui, &s.name, if pk.subs.as_ref() == Some(s) { Mark::Tick } else { Mark::None }) {
-                            chosen = Some(Some(s.clone()));
-                        }
+                    if w::menu_item(ui, &s.name, if pk.subs.as_ref() == Some(s) { Mark::Tick } else { Mark::None }) {
+                        chosen = Some(Some(s.clone()));
                     }
-                });
-                if chosen.is_some() {
-                    ui.close();
                 }
             });
-            if !open {
-                pk.find.clear();
-            }
-            if let Some(s) = chosen {
-                pk.subs = s.clone();
-                self.eng.set(|x| x.video_subs = s);
+            if chosen.is_some() {
+                ui.close();
             }
         });
+        if !open {
+            pk.find.clear();
+        }
+        if let Some(s) = chosen {
+            pk.subs = s.clone();
+            // Subtitles alone say nothing about wanting them in a video.
+            if !only {
+                self.eng.set(|x| x.video_subs = s);
+            }
+        }
     }
 
     /// The page for a playlist, or for several links.
@@ -488,8 +678,7 @@ impl App {
         });
         ui.add_space(6.0);
         w::hairline(ui);
-        let audio = pk.quality.audio();
-        let tall = (ui.available_height() - 75.0 - 98.0).max(ROW);
+        let tall = (ui.available_height() - 193.0).max(ROW);
         egui::ScrollArea::vertical().id_salt("vpick").max_height(tall).min_scrolled_height(tall).auto_shrink(false).show_rows(ui, ROW, shown.len(), |ui, range| {
             for i in &shown[range] {
                 self.pick_row(ui, p, &mut pk.picks[*i]);
@@ -497,43 +686,65 @@ impl App {
         });
         w::hairline(ui);
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let wide = ((ui.available_width() - 7.0 * 6.0) / 8.0).min(92.0);
-            for q in USUAL {
-                if tile(ui, &q.name(), "", pk.quality == q, wide, 30.0) {
-                    pk.quality = q;
-                    self.eng.set(|s| s.video_quality = q);
-                    pk.recheck(&self.vids);
-                }
-            }
-        });
-        ui.add_space(8.0);
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
-            if !audio {
-                let all: Vec<Subs> = LANGUAGES.iter().map(|(c, n)| Subs { code: c.to_string(), name: n.to_string(), auto: true }).collect();
-                self.subtitles(ui, pk, &all);
-            }
-            if pk.list.is_some() {
-                ui.add_space(if audio { 0.0 } else { 14.0 });
-                let r = w::check(ui, pk.folder).clicked();
-                let l = ui.add(egui::Label::new(RichText::new("In a folder of its own, numbered").font(theme::sans(12.5)).color(p.sub)).selectable(false).sense(Sense::click()));
-                if r || l.clicked() {
-                    pk.folder = !pk.folder;
-                    let on = pk.folder;
-                    self.eng.set(|s| s.video_folder = on);
-                    pk.recheck(&self.vids);
-                }
-            }
-        });
-        ui.add_space(8.0);
-        let on = pk.picks.iter().filter(|k| k.on).count();
-        let label = match on {
-            0 => "Nothing selected".into(),
-            1 => "Download 1 video".into(),
-            n => format!("Download {n} videos"),
+        const WIDE: f32 = 204.0;
+        let pair = |ui: &mut Ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+            ui.add_space(8.0);
+            let half = rect.width() / 2.0 + 14.0;
+            (rect.with_max_x(rect.left() + half - 14.0), rect.with_min_x(rect.left() + half))
         };
-        self.go(ui, p, pk, &label, on > 0, menu)
+        let (a, b) = pair(ui);
+        beside(ui, a, "Save as", |ui| self.kinds(ui, pk, true, true, "Subtitles"));
+        match pk.quality {
+            Quality::Subs => {}
+            q if q.audio() => beside(ui, b, "Format", |ui| self.sounds(ui, pk, WIDE, None)),
+            q => beside(ui, b, "Quality", |ui| {
+                let r = w::drop_down(ui, &q.name(), WIDE);
+                w::menu(&r, WIDE - 6.0, false, |ui| {
+                    for q in USUAL {
+                        if w::menu_item(ui, &q.name(), if q == pk.quality { Mark::Tick } else { Mark::None }) {
+                            (pk.quality, pk.picture) = (q, q);
+                            self.eng.set(|s| s.video_quality = q);
+                            pk.recheck(&self.vids);
+                        }
+                    }
+                });
+            }),
+        }
+        let (a, b) = pair(ui);
+        if pk.quality.audio() {
+            beside(ui, a, "Cover", |ui| self.covers(ui, pk));
+        } else {
+            beside(ui, a, "Subtitles", |ui| self.subtitles(ui, pk, &usual_subs(), WIDE));
+        }
+        if pk.quality != Quality::Subs {
+            let all: Vec<Voice> = LANGUAGES.iter().map(|(c, n)| Voice { code: extra::root(c).into(), name: n.to_string() }).collect();
+            beside(ui, b, "Language", |ui| self.languages(ui, pk, &all, WIDE));
+        }
+        let (a, b) = pair(ui);
+        let sponsors = pk.youtube() && pk.quality != Quality::Subs;
+        if sponsors {
+            beside(ui, a, "Sponsors", |ui| self.sponsors(ui, pk, &["Keep", "Mark", "Cut out"]));
+        }
+        if pk.list.is_some() {
+            beside(ui, if sponsors { b } else { a }, "Folder", |ui| if tick(ui, pk.folder, "Its own, numbered") {
+                pk.folder = !pk.folder;
+                let on = pk.folder;
+                self.eng.set(|s| s.video_folder = on);
+                pk.recheck(&self.vids);
+            });
+        }
+        if self.save_row(ui, "vpick-dest", &mut pk.dest, Folder::VideoPicker, LABEL) {
+            pk.recheck(&self.vids);
+        }
+        ui.add_space(12.0);
+        let on = pk.picks.iter().filter(|k| k.on).count();
+        let info = match on {
+            0 => "Nothing selected".into(),
+            1 => "1 video".into(),
+            n => format!("{n} videos"),
+        };
+        self.go(ui, p, pk, &info, on > 0, menu)
     }
 
     fn pick_row(&mut self, ui: &mut Ui, p: &Palette, k: &mut Pick) {
@@ -567,45 +778,27 @@ impl App {
         }
     }
 
-    /// Where to save, and the button that starts it.
-    fn go(&mut self, ui: &mut Ui, p: &Palette, pk: &mut VPicker, label: &str, can: bool, busy: bool) -> bool {
-        w::hairline(ui);
-        ui.add_space(10.0);
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Save to").color(p.sub));
-            ui.add_space(4.0);
-            let r = w::field(ui, "vpick-dest", &mut pk.dest, "Folder", (ui.available_width() - 75.0).max(60.0));
-            if r.lost_focus() {
-                pk.recheck(&self.vids);
-            }
-            if w::button(ui, "Browse", Kind::Soft, self.folder_choice.is_none()).clicked() {
-                let d = PathBuf::from(&pk.dest);
-                self.choose_folder(ui.ctx(), &d, Folder::VideoPicker);
-            }
-        });
-        ui.add_space(8.0);
+    /// The last line, with the buttons that end it.
+    fn go(&mut self, ui: &mut Ui, p: &Palette, pk: &mut VPicker, info: &str, can: bool, busy: bool) -> bool {
         let can = can && std::path::Path::new(pk.dest.trim()).is_absolute();
-        // With nothing being typed or open, Enter is enough.
-        let enter = !busy && ui.ctx().memory(|m| m.focused()).is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            let start = w::button(ui, label, Kind::Primary, can).clicked() || enter && can;
-            if start {
-                let kins: Vec<(usize, Kin)> = pk.picks.iter().enumerate().filter(|(_, k)| k.on).filter_map(|(i, k)| Some((i, k.kin.clone()?))).collect();
-                if !kins.is_empty() {
-                    self.ask = Some(Ask { side: Side::Videos, kins, then: true });
-                    return false;
-                }
-                self.add_videos(pk, &[]);
-            }
-            start | w::button(ui, "Cancel", Kind::Soft, true).clicked()
-        })
-        .inner
+        let Some(go) = foot(ui, p, (info, p.sub), true, can, !busy, |_| {}) else { return false };
+        let kins: Vec<(usize, Kin)> = pk.picks.iter().enumerate().filter(|(_, k)| k.on).filter_map(|(i, k)| Some((i, k.kin.clone()?))).collect();
+        if !kins.is_empty() && go == Go::Now {
+            self.ask = Some(Ask { side: Side::Videos, kins, then: true });
+            return false;
+        }
+        self.add_videos(pk, &[], go == Go::Later);
+        true
     }
 
-    fn add_videos(&mut self, pk: &VPicker, except: &[usize]) {
+    fn add_videos(&mut self, pk: &VPicker, except: &[usize], later: bool) {
         let items: Vec<Item> = pk.picks.iter().enumerate().filter(|(i, k)| k.on && !except.contains(i)).map(|(_, k)| k.item.clone()).collect();
-        self.wake(Side::Videos);
-        if self.vids.add(&items, &pk.wish()) == 0 && except.is_empty() {
+        if !later {
+            self.wake(Side::Videos);
+        }
+        let wish = Wish { later, ..pk.wish() };
+        self.used(&wish.dest);
+        if self.vids.add(&items, &wish) == 0 && except.is_empty() {
             self.eng.notify("That's already on the list, in the same quality.".into());
         }
         self.show_new();
@@ -619,11 +812,83 @@ impl App {
         }
         if ask.then {
             let except: Vec<usize> = if yes { ask.kins.iter().map(|k| k.0).collect() } else { vec![] };
-            self.add_videos(&pk, &except);
+            self.add_videos(&pk, &except, false);
         } else if !yes {
             pk.picks.iter_mut().for_each(|k| k.kin = None);
             self.vpicker = Some(pk);
         }
+    }
+}
+
+impl VPicker {
+    /// How much of it is marked as sponsored; asked once that matters.
+    fn spotted(&mut self, i: &Item) -> String {
+        if self.sponsors == Sponsors::Keep {
+            return String::new();
+        }
+        if let (Spots::Unasked, Some(id)) = (&self.spots, i.key.strip_prefix("Youtube:")) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let id = id.to_string();
+            std::thread::spawn(move || tx.send(extra::sponsored(&id)));
+            self.spots = Spots::Asking(rx);
+        }
+        if let Spots::Asking(rx) = &self.spots {
+            match rx.try_recv() {
+                Ok(Some(s)) => self.spots = Spots::Known(s.len(), s.iter().map(|s| s.1 - s.0).sum::<f64>().round() as u64),
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.spots = Spots::Unknown,
+                _ => {}
+            }
+        }
+        match self.spots {
+            Spots::Known(0, _) => "None found".into(),
+            Spots::Known(n, s) => format!("{n} found, {}", fmt::clock(s)),
+            Spots::Unknown => "SponsorBlock doesn't answer".into(),
+            _ => "Looking".into(),
+        }
+    }
+}
+
+fn usual_subs() -> Vec<Subs> {
+    LANGUAGES.iter().map(|(c, n)| Subs { code: c.to_string(), name: n.to_string(), auto: true }).collect()
+}
+
+/// From when to when, typed or drawn on a bar.
+fn part(ui: &mut Ui, p: &Palette, pk: &mut VPicker, secs: u64) {
+    if tick(ui, pk.part, if pk.part { "Only from" } else { "Only a part of it" }) {
+        pk.part = !pk.part;
+    }
+    if !pk.part {
+        return;
+    }
+    w::field(ui, "part-from", &mut pk.from, "0:00", 62.0);
+    ui.label(RichText::new("to").font(theme::sans(12.5)).color(p.sub));
+    w::field(ui, "part-to", &mut pk.to, &fmt::clock(secs), 62.0);
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click_and_drag());
+    let bar = Rect::from_min_max(pos2(rect.left() + 6.0, rect.center().y - 2.5), pos2(rect.right() - 6.0, rect.center().y + 2.5));
+    let range = pk.range();
+    if let Some(at) = r.interact_pointer_pos() {
+        let s = (((at.x - bar.left()) / bar.width()).clamp(0.0, 1.0) as f64 * secs as f64).round() as u64;
+        let (a, b) = range.unwrap_or((0, secs));
+        let id = r.id.with("end");
+        // The nearer end follows the mouse, and stays the one until it's let go.
+        if r.drag_started() || r.clicked() {
+            ui.data_mut(|d| d.insert_temp(id, s.abs_diff(b) < s.abs_diff(a) || a == b));
+        }
+        if ui.data(|d| d.get_temp(id)).unwrap_or(false) {
+            pk.to = fmt::clock(s.max(a + 1).min(secs));
+        } else {
+            pk.from = fmt::clock(s.min(b.saturating_sub(1)));
+        }
+    }
+    if r.hovered() || r.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    ui.painter().rect_filled(bar, 2, p.track);
+    let Some((a, b)) = pk.range() else { return };
+    let x = |s: u64| egui::lerp(bar.x_range(), s as f32 / secs as f32);
+    ui.painter().rect_filled(Rect::from_min_max(pos2(x(a), bar.top()), pos2(x(b).max(x(a) + 2.0), bar.bottom())), 2, p.accent);
+    for s in [a, b] {
+        ui.painter().circle_filled(pos2(x(s), bar.center().y), 5.0, p.ink);
     }
 }
 

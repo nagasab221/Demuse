@@ -6,7 +6,7 @@ pub mod meta;
 pub mod native;
 pub mod stream;
 
-use crate::engine::store::{safe_name, Encrypt, Settings, Share, Status, Store};
+use crate::engine::store::{safe_name, Encrypt, OwnProxy, Settings, Share, Status, Store};
 use crate::engine::{average, disk_error, free_space, spawn, Engine, Stage};
 use meta::{prio_of, wants, Info, There};
 use native::{Dict, Session, Value};
@@ -367,6 +367,17 @@ fn conf(s: &Settings) -> Dict {
         .with("connections_limit", s.torrent_conns).with("connection_speed", 12i64).with("torrent_connect_boost", 12i64)
         .with("announce_to_all_tiers", true).with("aio_threads", 4i64).with("hashing_threads", 2i64)
         .with("upload_rate_limit", up)
+        .over(&way(&s.own_proxy))
+}
+
+/// The user's own proxy for torrents.
+fn way(p: &OwnProxy) -> Dict {
+    let Some(o) = p.own().filter(|_| p.torrents) else { return Dict::default().with("proxy_type", 0i64) };
+    let (name, word) = o.login.clone().unwrap_or_default();
+    Dict::default()
+        .with("proxy_type", if o.socks { 2i64 } else { 4 } + o.login.is_some() as i64)
+        .with("proxy_hostname", o.host.as_str()).with("proxy_port", o.port as i64).with("proxy_username", name.as_str()).with("proxy_password", word.as_str())
+        .with("proxy_hostnames", true).with("proxy_peer_connections", true).with("proxy_tracker_connections", true)
 }
 
 impl Torrents {
@@ -709,6 +720,23 @@ impl Torrents {
             s.info = self.store.read(&format!("{}.torrent", s.j.id)).and_then(|b| Info::read(&b).ok()).map(Arc::new);
         }
         s.info.clone()
+    }
+
+    /// Where the files of a torrent are, but for those that another one on the
+    /// list has as well.
+    pub fn own_files(&self, id: u64) -> Vec<PathBuf> {
+        let mut g = self.lock();
+        let mut all = vec![];
+        for s in g.jobs.iter_mut().filter(|s| s.j.id == id && s.j.placed) {
+            all = self.info(s).map(|i| meta::places(&i, &s.j.names, &s.j.prio, &s.j.dest)).unwrap_or_default();
+        }
+        for s in g.jobs.iter_mut().filter(|s| s.j.id != id) {
+            if let Some(i) = self.info(s) {
+                let theirs: std::collections::HashSet<PathBuf> = meta::places(&i, &s.j.names, &s.j.prio, &s.j.dest).into_iter().collect();
+                all.retain(|f| !theirs.contains(f));
+            }
+        }
+        all
     }
 
     pub fn contents(&self, id: u64) -> Option<(Job, Arc<Info>)> {

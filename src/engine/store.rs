@@ -3,11 +3,14 @@
 
 use crate::mega::crypto::{b64, to_b64, FileKey};
 use crate::order::{Order, Sort, SortBy};
+use crate::video::extra::{Sponsors, Voice};
 use crate::video::ytdlp::{Quality, Subs};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{HashMap, HashSet};
+use crate::net::Own;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -55,6 +58,11 @@ pub struct Settings {
     /// What was last chosen for a video.
     pub video_quality: Quality,
     pub video_subs: Option<Subs>,
+    /// The same for only the sound, and for what else can be chosen.
+    pub video_sound: Quality,
+    pub video_voice: Option<Voice>,
+    pub video_sponsors: Sponsors,
+    pub video_cover: bool,
     /// A playlist's videos get a folder of their own and are numbered.
     pub video_folder: bool,
     /// Prefer H.264 in MP4, which plays everywhere.
@@ -66,6 +74,8 @@ pub struct Settings {
     pub browser: String,
     /// Where ordinary downloads go, how many run at a time, and how.
     pub file_dest: PathBuf,
+    /// The folders that were chosen last, for all kinds of downloads.
+    pub recent: Vec<PathBuf>,
     pub max_downloads: usize,
     pub conns_per_download: usize,
     pub downloads_paused: bool,
@@ -102,6 +112,43 @@ pub struct Settings {
     pub torrent_asked: bool,
     /// Finished archives are extracted, and deleted once that worked.
     pub extract: bool,
+    /// The user's own proxy, for everything but MEGA.
+    pub own_proxy: OwnProxy,
+    /// What runs once everything has finished, if that was chosen.
+    pub after_command: String,
+    /// Finished downloads leave the list after so many days, 0 for never,
+    /// except for these.
+    pub tidy_days: u32,
+    pub kept: BTreeSet<String>,
+    /// How large everything in the window is, in percent.
+    pub zoom: u32,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnProxy {
+    pub on: bool,
+    pub socks: bool,
+    /// `host:port`
+    pub at: String,
+    pub name: String,
+    pub password: String,
+    pub torrents: bool,
+}
+
+impl Default for OwnProxy {
+    fn default() -> Self {
+        OwnProxy { on: false, socks: true, at: String::new(), name: String::new(), password: String::new(), torrents: true }
+    }
+}
+
+impl OwnProxy {
+    /// One without a proper address leads nowhere, rather than around it.
+    pub fn own(&self) -> Option<Own> {
+        let (host, port) = Own::read(&self.at).unwrap_or_default();
+        let login = (!self.name.is_empty()).then(|| (self.name.clone(), self.password.clone()));
+        self.on.then_some(Own { socks: self.socks, host, port, login })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -149,12 +196,17 @@ impl Default for Settings {
             max_videos: 2,
             videos_paused: false,
             video_quality: Quality::Lines(1080),
+            video_sound: Quality::M4a,
+            video_voice: None,
+            video_sponsors: Sponsors::Keep,
+            video_cover: true,
             video_subs: None,
             video_folder: true,
             video_common: true,
             login: false,
             browser: String::new(),
             file_dest: home.join("Downloads"),
+            recent: vec![],
             max_downloads: 3,
             conns_per_download: 8,
             downloads_paused: false,
@@ -179,6 +231,11 @@ impl Default for Settings {
             torrent_tidy: false,
             torrent_asked: false,
             extract: false,
+            own_proxy: OwnProxy::default(),
+            after_command: String::new(),
+            tidy_days: 0,
+            kept: BTreeSet::new(),
+            zoom: 100,
         }
     }
 }
@@ -315,7 +372,8 @@ impl Store {
     pub fn write(&self, name: &str, data: &[u8]) -> io::Result<()> {
         let path = self.dir.join(name);
         let tmp = path.with_extension("tmp");
-        let mut f = fs::File::create(&tmp)?;
+        // Some of it is nobody else's business.
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         fs::rename(tmp, path)

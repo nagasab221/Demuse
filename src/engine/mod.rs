@@ -809,6 +809,7 @@ impl Engine {
         change(&mut g.settings);
         self.limiter.set(g.settings.limit, g.settings.snail);
         net::sip(g.settings.snail);
+        net::set_own(g.settings.own_proxy.own());
         g.save_settings = true;
     }
 
@@ -998,7 +999,8 @@ impl Engine {
             }
             let ended = g.items.iter().any(|i| matches!(i.e.status, Status::Done | Status::Failed) && before.contains(&i.e.id));
             if ended || g.outside.iter().any(|(id, s)| *s == Stage::Ended && before.contains(id)) {
-                g.power_at = Some(Instant::now() + COUNTDOWN);
+                // A command may be anything, and isn't in anyone's way.
+                g.power_at = Some(Instant::now() + if power == Power::Command { Duration::ZERO } else { COUNTDOWN });
             }
             match g.power_at {
                 Some(t) if t <= Instant::now() => {}
@@ -1016,9 +1018,13 @@ impl Engine {
         let me = self.clone();
         spawn("power", move || {
             me.save(true);
-            let done = (me.act.lock().unwrap())(power);
+            let done = match power {
+                // It may take as long as it likes.
+                Power::Command => crate::power::command(&me.with_settings(|s| s.after_command.clone())),
+                p => (me.act.lock().unwrap())(p),
+            };
             if let Err(e) = done {
-                me.notify(format!("Couldn't {}: {e}", if power == Power::Sleep { "put the computer to sleep" } else { "shut the computer down" }));
+                me.notify(format!("{}: {e}", power.failed()));
             }
         });
     }
@@ -1525,7 +1531,7 @@ impl From<NetError> for End {
     fn from(e: NetError) -> End {
         match e {
             NetError::Cancelled => End::Cancelled,
-            NetError::Failed(_) => End::Net,
+            NetError::Failed(_) | NetError::Own(_) => End::Net,
             NetError::Forged => End::Forged,
         }
     }
