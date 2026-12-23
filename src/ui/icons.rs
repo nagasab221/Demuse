@@ -2,7 +2,7 @@
 
 use super::theme::Palette;
 use super::widgets as w;
-use eframe::egui::{vec2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
+use eframe::egui::{vec2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use std::f32::consts::TAU;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,22 +24,45 @@ pub enum Icon {
     High,
     Right,
     Down,
+    Video,
+    /// MEGA's round M.
+    Mega,
+    Sound,
 }
 
 /// Draws `icon` about 12 points wide around `c`.
 pub fn paint(p: &Painter, c: Pos2, icon: Icon, color: Color32) {
+    paint_large(p, c, icon, 1.0, color);
+}
+
+/// The same, `k` times as large. Only some icons grow.
+pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
     let s = Stroke::new(1.4, color);
     let line = |pts: &[(f32, f32)]| {
         p.add(Shape::line(pts.iter().map(|(x, y)| c + vec2(*x, *y)).collect(), s));
     };
     match icon {
+        Icon::Video => {
+            let s = Stroke::new(1.6, color);
+            p.rect_stroke(Rect::from_center_size(c, vec2(17.0, 13.0) * k), 3.0 * k, s, StrokeKind::Middle);
+            p.add(Shape::convex_polygon([(-2.0, -3.1), (3.3, 0.0), (-2.0, 3.1)].map(|(x, y)| c + vec2(x, y) * k).to_vec(), color, Stroke::NONE));
+        }
+        Icon::Mega => {
+            let s = Stroke::new(1.7, color);
+            p.circle_stroke(c, 8.0, s);
+            p.add(Shape::line([(-3.6, 3.4), (-3.6, -3.0), (0.0, 0.8), (3.6, -3.0), (3.6, 3.4)].map(|(x, y)| c + vec2(x, y)).to_vec(), s));
+        }
+        Icon::Sound => {
+            p.circle_filled(c + vec2(-2.6, 3.8), 2.4, color);
+            line(&[(-0.4, 3.8), (-0.4, -5.6), (4.4, -4.0), (4.4, -1.0)]);
+        }
         Icon::Pause => {
             for x in [-2.8, 2.8] {
                 p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(2.6, 9.5)), 1, color);
             }
         }
         Icon::Play => {
-            p.add(Shape::convex_polygon(vec![c + vec2(-3.2, -5.0), c + vec2(5.0, 0.0), c + vec2(-3.2, 5.0)], color, Stroke::NONE));
+            p.add(Shape::convex_polygon(vec![c + vec2(-3.2, -5.0) * k, c + vec2(5.0, 0.0) * k, c + vec2(-3.2, 5.0) * k], color, Stroke::NONE));
         }
         Icon::Retry => {
             let at = |a: f32| c + vec2(a.cos(), a.sin()) * 4.6;

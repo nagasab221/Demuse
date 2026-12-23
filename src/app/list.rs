@@ -34,7 +34,7 @@ pub struct List {
 
 /// A folder's files, those that are hidden included.
 #[derive(Default)]
-struct Folder {
+struct Dir {
     files: usize,
     ended: usize,
     size: u64,
@@ -122,7 +122,7 @@ impl App {
         w::hairline(ui);
 
         let group = v.settings.order.group;
-        let mut folders: HashMap<(u64, &Path), Folder> = HashMap::new();
+        let mut folders: HashMap<(u64, &Path), Dir> = HashMap::new();
         if group {
             for r in &v.rows {
                 let f = folders.entry((r.op, &r.folder)).or_default();
@@ -455,7 +455,7 @@ impl App {
                 None if rows.len() == 1 => ("Remove this file?", rows[0].name.clone()),
                 None => ("Remove these files?", format!("{} files", rows.len())),
             };
-            self.removing = Some(Removal { ids, question, name, lost: done, kept: rows.len() - open.len() });
+            self.removing = Some(Removal { ids, question, name, lost: done, kept: rows.len() - open.len(), videos: false });
         } else {
             self.eng.remove(&ids);
         }
@@ -556,7 +556,7 @@ impl App {
         hit
     }
 
-    fn folder_row(&mut self, ui: &mut Ui, p: &Palette, v: &View, (op, path): (u64, &Path), f: &Folder, shown: &[&Row]) -> Option<Hit> {
+    fn folder_row(&mut self, ui: &mut Ui, p: &Palette, v: &View, (op, path): (u64, &Path), f: &Dir, shown: &[&Row]) -> Option<Hit> {
         let (full, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
         let rect = full.with_min_x(full.left() + INDENT);
         let resp = ui.interact(rect, egui::Id::new(("folder", op, path)), Sense::click());
@@ -841,7 +841,7 @@ impl Cols {
 }
 
 /// What's behind a row.
-fn backdrop(ui: &Ui, p: &Palette, rect: Rect, heading: bool, over: bool, selected: bool) {
+pub(super) fn backdrop(ui: &Ui, p: &Palette, rect: Rect, heading: bool, over: bool, selected: bool) {
     if heading {
         ui.painter().rect_filled(rect, 0, p.sunken);
     }
@@ -853,7 +853,7 @@ fn backdrop(ui: &Ui, p: &Palette, rect: Rect, heading: bool, over: bool, selecte
 }
 
 /// Writes a name from `at` up to `end`; returns whether it had to be cut.
-fn name(ui: &Ui, at: egui::Pos2, end: f32, text: &str, font: egui::FontId, color: Color32) -> bool {
+pub(super) fn name(ui: &Ui, at: egui::Pos2, end: f32, text: &str, font: egui::FontId, color: Color32) -> bool {
     let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width((end - at.x).max(30.0));
     let g = ui.painter().layout_job(job);
@@ -863,7 +863,7 @@ fn name(ui: &Ui, at: egui::Pos2, end: f32, text: &str, font: egui::FontId, color
 }
 
 /// Progress along the line under a heading.
-fn under(ui: &Ui, p: &Palette, rect: Rect, id: impl Hash + std::fmt::Debug, done: u64, size: u64, color: Color32) {
+pub(super) fn under(ui: &Ui, p: &Palette, rect: Rect, id: impl Hash + std::fmt::Debug, done: u64, size: u64, color: Color32) {
     let line = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.right_bottom());
     let part = if size == 0 { 0.0 } else { (done as f64 / size as f64) as f32 };
     let part = ui.ctx().animate_value_with_time(egui::Id::new(id), part, 0.25);
@@ -879,7 +879,7 @@ fn buttons(ui: &mut Ui, rect: Rect, id: impl Hash + std::fmt::Debug) -> Ui {
     child
 }
 
-fn so_far(done: u64, size: u64) -> String {
+pub(super) fn so_far(done: u64, size: u64) -> String {
     if done == 0 { fmt::size(size) } else { format!("{} / {}", fmt::size(done), fmt::size(size)) }
 }
 
@@ -903,6 +903,6 @@ fn folder_name(v: &View, path: &Path) -> String {
 }
 
 /// Opens a file or folder with whatever the desktop uses for it.
-fn open_path(path: &Path) {
+pub(super) fn open_path(path: &Path) {
     let _ = std::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }

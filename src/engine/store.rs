@@ -3,6 +3,7 @@
 
 use crate::mega::crypto::{b64, to_b64, FileKey};
 use crate::order::{Order, SortBy};
+use crate::video::ytdlp::{Quality, Subs};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -40,6 +41,21 @@ pub struct Settings {
     /// How the download list is ordered, and the list of a link's files.
     pub order: Order,
     pub pick_order: Order,
+    /// Where videos go, and how many download at a time.
+    pub video_dest: PathBuf,
+    pub max_videos: usize,
+    pub videos_paused: bool,
+    /// What was last chosen for a video.
+    pub video_quality: Quality,
+    pub video_subs: Option<Subs>,
+    /// A playlist's videos get a folder of their own and are numbered.
+    pub video_folder: bool,
+    /// Prefer H.264 in MP4, which plays everywhere.
+    pub video_common: bool,
+    /// Sites that ask for a login may have Firefox's.
+    pub video_login: bool,
+    /// The page that was open last is the videos'.
+    pub on_videos: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +77,15 @@ impl Default for Settings {
             start_hidden: true,
             order: Order::default(),
             pick_order: Order { by: SortBy::Name, desc: false, group: true },
+            video_dest: home.join("Videos"),
+            max_videos: 2,
+            videos_paused: false,
+            video_quality: Quality::Lines(1080),
+            video_subs: None,
+            video_folder: true,
+            video_common: true,
+            video_login: false,
+            on_videos: false,
         }
     }
 }

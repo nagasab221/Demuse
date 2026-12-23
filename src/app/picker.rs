@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 enum Line {
     /// A folder heading: its path and the files under it.
-    Folder(String, Vec<usize>),
+    Dir(String, Vec<usize>),
     File(usize),
 }
 
@@ -253,11 +253,11 @@ impl Picker {
             let path = (f.listing, f.f.path.clone());
             if order.group && last.as_ref() != Some(&path) {
                 if self.listings[f.listing].is_folder {
-                    out.push(Line::Folder(self.folder_of(i), vec![]));
+                    out.push(Line::Dir(self.folder_of(i), vec![]));
                 }
                 last = Some(path);
             }
-            if let Some(Line::Folder(_, v)) = out.iter_mut().rev().find(|l| matches!(l, Line::Folder(..))) {
+            if let Some(Line::Dir(_, v)) = out.iter_mut().rev().find(|l| matches!(l, Line::Dir(..))) {
                 v.push(i);
             }
             out.push(Line::File(i));
@@ -268,10 +268,7 @@ impl Picker {
 
 impl App {
     pub(super) fn pick(&mut self, ui: &mut Ui, p: &Palette) {
-        let Some(mut pk) = self.picker.take() else {
-            self.page = Page::Downloads;
-            return;
-        };
+        let Some(mut pk) = self.picker.take() else { return };
         pk.poll(&self.eng);
         // Escape closes an open menu first.
         let menu = pk.menu.is_some() || egui::Popup::is_any_open(ui.ctx());
@@ -290,10 +287,7 @@ impl App {
         } else {
             close |= self.pick_files(ui, p, &mut pk);
         }
-        if close {
-            self.link.clear();
-            self.page = Page::Downloads;
-        } else {
+        if !close {
             self.picker = Some(pk);
         }
     }
@@ -375,7 +369,7 @@ impl App {
             }
             if w::button(ui, "Browse", Kind::Soft, self.folder_choice.is_none()).clicked() {
                 let d = PathBuf::from(&pk.dest);
-                self.choose_folder(ui.ctx(), &d, true);
+                self.choose_folder(ui.ctx(), &d, Folder::MegaPicker);
             }
         });
         ui.add_space(8.0);
@@ -441,7 +435,7 @@ fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line, order: Order
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let (on, name, note, indent, ink) = match line {
-        Line::Folder(label, files) => {
+        Line::Dir(label, files) => {
             let size = files.iter().map(|i| pk.files[*i].f.size).sum::<u64>();
             (pk.all_ticked(files), label.clone(), format!("{}, {}", count(files.len()), fmt::size(size)), 0.0, p.sub)
         }
@@ -468,7 +462,7 @@ fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line, order: Order
     painter.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, ink);
     if ticked || resp.clicked() {
         match line {
-            Line::Folder(_, files) => pk.toggle(files, !on),
+            Line::Dir(_, files) => pk.toggle(files, !on),
             Line::File(i) if !pk.files[*i].queued => {
                 // Ticking one by hand counts even for a copy.
                 if on { pk.picked.remove(i) } else { pk.picked.insert(*i) };
@@ -480,7 +474,7 @@ fn pick_row(ui: &mut Ui, p: &Palette, pk: &mut Picker, line: &Line, order: Order
     if right {
         pk.menu = resp.interact_pointer_pos();
         pk.menu_for = match line {
-            Line::Folder(_, files) => files.clone(),
+            Line::Dir(_, files) => files.clone(),
             Line::File(i) => vec![*i],
         };
     }

@@ -13,10 +13,10 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub const HELP: &str = "\
-Demuse, a MEGA downloader
+Demuse, a downloader for videos and MEGA. The commands are for MEGA links
 
   demuse                         open the window
-  demuse <link>                  open the window with a link
+  demuse <link>                  open the window with a MEGA or video link
   demuse --hidden                start with only the tray icon
   demuse ls <link>               list what a link holds
   demuse copies <link>           list the files it holds more than once

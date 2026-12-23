@@ -13,3 +13,4 @@ pub mod power;
 pub mod single;
 #[cfg(feature = "gui")]
 pub mod ui;
+pub mod video;

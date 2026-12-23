@@ -1,0 +1,96 @@
+//! Telling video links from MEGA links and from plain text.
+
+/// Sites whose links count even without their "https://".
+const KNOWN: [&str; 12] = ["youtube.com/", "youtu.be/", "instagram.com/", "reddit.com/", "redd.it/", "tiktok.com/", "twitter.com/", "x.com/", "vimeo.com/", "facebook.com/", "fb.watch/", "twitch.tv/"];
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '|')).filter(|w| !w.is_empty())
+}
+
+/// Whether this is about MEGA, even if the link in it is incomplete.
+pub fn mega(text: &str) -> bool {
+    words(text).any(|w| ["mega.nz/", "mega.co.nz/", "mega.io/"].iter().any(|m| host(w).is_some_and(|h| h.starts_with(m))) || w.starts_with("mega:"))
+}
+
+/// The link from its host on, without "www." and the like.
+fn host(w: &str) -> Option<&str> {
+    let w = w.strip_prefix("https://").or(w.strip_prefix("http://")).unwrap_or(w);
+    Some(["www.", "m.", "old.", "music."].iter().find_map(|p| w.strip_prefix(p)).unwrap_or(w)).filter(|h| h.contains('.'))
+}
+
+/// Every web link in `text` that isn't MEGA's, in order, without repeats.
+pub fn find_all(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for w in words(text).filter(|w| !mega(w)) {
+        let w = w.trim_start_matches(['(', '[', '\'']).trim_end_matches([',', ';', ')', ']', '\'', '.']);
+        let whole = w.starts_with("https://") || w.starts_with("http://");
+        let known = host(w).is_some_and(|h| KNOWN.iter().any(|k| h.starts_with(k)));
+        if !(whole && w.split('/').nth(2).is_some_and(|h| h.contains('.')) || known) {
+            continue;
+        }
+        let l = tidy(&if whole { w.to_string() } else { format!("https://{w}") });
+        if !out.contains(&l) {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// A channel's front page only holds its tabs; what's meant are its videos.
+fn tidy(l: &str) -> String {
+    let path = |h: &str| h.strip_prefix("youtube.com/").map(|p| p.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').to_string());
+    let Some(p) = host(l).and_then(path) else { return l.into() };
+    let front = match p.split('/').collect::<Vec<_>>()[..] {
+        [a] => a.starts_with('@') && a.len() > 1,
+        ["channel" | "c" | "user", name] => !name.is_empty(),
+        _ => false,
+    };
+    if front { format!("https://www.youtube.com/{p}/videos") } else { l.into() }
+}
+
+fn query<'a>(l: &'a str, name: &str) -> Option<&'a str> {
+    l.split_once('?')?.1.split(['&', '#']).find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).filter(|v| !v.is_empty())
+}
+
+/// The playlist that a link to one video was opened from. YouTube's endless
+/// mixes don't count.
+pub fn playlist(l: &str) -> Option<String> {
+    let h = host(l)?;
+    let one = h.starts_with("youtube.com/watch") && query(l, "v").is_some() || h.starts_with("youtu.be/");
+    let id = query(l, "list").filter(|i| one && !i.starts_with("RD"))?;
+    Some(format!("https://www.youtube.com/playlist?list={id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_video_links() {
+        let one = |s: &str| find_all(s).pop();
+        assert_eq!(one("https://www.youtube.com/watch?v=abc&t=3"), Some("https://www.youtube.com/watch?v=abc&t=3".into()));
+        assert_eq!(one("youtu.be/abc"), Some("https://youtu.be/abc".into()));
+        assert_eq!(one("see (https://vimeo.com/1)."), Some("https://vimeo.com/1".into()));
+        assert_eq!(one("https://mega.nz/file/AbCd1234#x"), None);
+        assert_eq!(one("just words e.g. this"), None);
+        assert_eq!(one("netflix.com/title"), None, "not without https");
+        assert_eq!(one("https://nothing"), None);
+        assert_eq!(find_all("https://a.b/1\nhttps://a.b/2 https://a.b/1").len(), 2);
+        assert_eq!(one("https://youtube.com/@NASA?si=x"), Some("https://www.youtube.com/@NASA/videos".into()));
+        assert_eq!(one("https://www.youtube.com/@NASA/streams"), Some("https://www.youtube.com/@NASA/streams".into()));
+        assert_eq!(one("https://www.youtube.com/channel/UC1/"), Some("https://www.youtube.com/channel/UC1/videos".into()));
+    }
+
+    #[test]
+    fn knows_mega() {
+        assert!(mega("https://mega.nz/folder/x") && mega("mega.nz/#!a") && !mega("https://a.b/?u=mega.nz") && !mega("https://omega.nz/x"));
+    }
+
+    #[test]
+    fn finds_the_playlist_around_a_video() {
+        assert_eq!(playlist("https://www.youtube.com/watch?v=a&list=PL1&index=2").as_deref(), Some("https://www.youtube.com/playlist?list=PL1"));
+        assert_eq!(playlist("https://youtu.be/a?list=PL1").as_deref(), Some("https://www.youtube.com/playlist?list=PL1"));
+        assert_eq!(playlist("https://www.youtube.com/watch?v=a&list=RDa"), None);
+        assert_eq!(playlist("https://www.youtube.com/playlist?list=PL1"), None);
+    }
+}

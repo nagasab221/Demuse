@@ -42,7 +42,7 @@ pub fn set_autostart(on: bool, hidden: bool) -> io::Result<()> {
     fs::write(
         f,
         format!(
-            "[Desktop Entry]\nType=Application\nName=Demuse\nComment=Download MEGA files and folders\nExec=\"{}\"{}\nIcon=demuse\nTerminal=false\n",
+            "[Desktop Entry]\nType=Application\nName=Demuse\nComment=Download videos and MEGA files\nExec=\"{}\"{}\nIcon=demuse\nTerminal=false\n",
             bin.display(),
             if hidden { " --hidden" } else { "" }
         ),
@@ -78,7 +78,7 @@ pub fn install() -> io::Result<()> {
     fs::write(
         entry,
         format!(
-            "[Desktop Entry]\nType=Application\nName=Demuse\nGenericName=MEGA downloader\nComment=Download MEGA files and folders\nExec=\"{}\" %u\nIcon=demuse\nTerminal=false\nCategories=Network;FileTransfer;\nStartupWMClass=demuse\n",
+            "[Desktop Entry]\nType=Application\nName=Demuse\nGenericName=Downloader\nComment=Download videos and MEGA files\nExec=\"{}\" %u\nIcon=demuse\nTerminal=false\nCategories=Network;FileTransfer;\nStartupWMClass=demuse\n",
             bin.display()
         ),
     )?;

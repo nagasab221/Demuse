@@ -93,7 +93,8 @@ mod tests {
     #[test]
     fn tells_the_living_from_the_dead() {
         let up = TcpListener::bind("127.0.0.1:0").unwrap();
-        let down = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        // Not a port that was just let go: another test may have taken it.
+        let down = "127.0.0.1:1".parse().unwrap();
         let list: Vec<ProxyAddr> =
             [up.local_addr().unwrap(), down].map(|addr| ProxyAddr { scheme: Scheme::Http, addr }).to_vec();
         let mut seen = vec![];

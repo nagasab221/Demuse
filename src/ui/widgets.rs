@@ -148,7 +148,10 @@ pub fn menu_item(ui: &mut Ui, text: &str, mark: Mark) -> bool {
     let t = hover_t(ui, &r, true);
     let paint = ui.painter();
     paint.rect_filled(rect, 7, p.pill.gamma_multiply(t));
-    paint.text(pos2(rect.left() + 9.0, rect.center().y), egui::Align2::LEFT_CENTER, text, theme::sans(12.5), p.ink);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), theme::sans(12.5), p.ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - if mark == Mark::None { 18.0 } else { 32.0 });
+    let g = paint.layout_job(job);
+    paint.galley(pos2(rect.left() + 9.0, rect.center().y - g.size().y / 2.0), g, p.ink);
     let c = pos2(rect.right() - 14.0, rect.center().y);
     let arrow = |up: f32| {
         let s = Stroke::new(1.4, p.accent);

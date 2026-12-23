@@ -155,6 +155,8 @@ struct Inner {
     power_at: Option<Instant>,
     /// The files that `power` waits for.
     pending: Vec<u64>,
+    /// The videos' part in that.
+    outside: Vec<(u64, Stage)>,
     proxy_conns: usize,
     offline: bool,
     checking_net: bool,
@@ -202,6 +204,17 @@ pub struct Engine {
     saving: Mutex<()>,
     act: Mutex<Act>,
 }
+
+/// How far something that isn't MEGA's is, for `power`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    Coming,
+    Paused,
+    Ended,
+}
+
+/// Sets the videos' numbers apart from MEGA's files.
+const OUTSIDE: u64 = 1 << 63;
 
 type Act = Box<dyn Fn(Power) -> Result<(), String> + Send>;
 
@@ -423,6 +436,7 @@ impl Engine {
                 power: None,
                 power_at: None,
                 pending: vec![],
+                outside: vec![],
                 proxy_conns: 0,
                 offline: false,
                 checking_net: false,
@@ -652,6 +666,19 @@ impl Engine {
         g.save_settings = true;
     }
 
+    pub fn with_settings<T>(&self, look: impl FnOnce(&Settings) -> T) -> T {
+        look(&self.lock().settings)
+    }
+
+    pub fn limiter(&self) -> &Limiter {
+        &self.limiter
+    }
+
+    /// The videos, which `power` waits for as well.
+    pub fn set_outside(&self, all: Vec<(u64, Stage)>) {
+        self.lock().outside = all;
+    }
+
     /// Looks for more proxies now, whether or not more are needed.
     pub fn find_proxies(&self) {
         self.lock().finder.asked = true;
@@ -816,14 +843,15 @@ impl Engine {
                 g.power_at = None;
                 return;
             }
-            if g.items.iter().any(|i| matches!(i.e.status, Status::Done | Status::Failed) && before.contains(&i.e.id)) {
+            let ended = g.items.iter().any(|i| matches!(i.e.status, Status::Done | Status::Failed) && before.contains(&i.e.id));
+            if ended || g.outside.iter().any(|(id, s)| *s == Stage::Ended && before.contains(&(id | OUTSIDE))) {
                 g.power_at = Some(Instant::now() + COUNTDOWN);
             }
             match g.power_at {
                 Some(t) if t <= Instant::now() => {}
                 Some(_) => return,
                 None => {
-                    if !g.items.iter().any(|i| i.e.status == Status::Paused) {
+                    if !g.items.iter().any(|i| i.e.status == Status::Paused) && !g.outside.iter().any(|(_, s)| *s == Stage::Paused) {
                         g.power = None; // nothing left to wait for
                     }
                     return;
@@ -1221,7 +1249,8 @@ fn proxies_open(g: &Inner) -> bool {
 
 /// The files that are still on their way.
 fn pending(g: &Inner) -> Vec<u64> {
-    g.items.iter().filter(|i| matches!(i.e.status, Status::Queued | Status::Active | Status::Checking)).map(|i| i.e.id).collect()
+    let own = g.items.iter().filter(|i| matches!(i.e.status, Status::Queued | Status::Active | Status::Checking)).map(|i| i.e.id);
+    own.chain(g.outside.iter().filter(|(_, s)| *s == Stage::Coming).map(|(id, _)| id | OUTSIDE)).collect()
 }
 
 fn countdown(g: &Inner) -> Option<u64> {
@@ -1271,7 +1300,7 @@ fn numbered(name: &str, n: usize) -> String {
 }
 
 /// Moves a finished file to its place without replacing anything there.
-fn place(part: &Path, target: &Path) -> io::Result<PathBuf> {
+pub(crate) fn place(part: &Path, target: &Path) -> io::Result<PathBuf> {
     if let Some(d) = target.parent() {
         fs::create_dir_all(d)?;
     }
@@ -1286,7 +1315,7 @@ fn place(part: &Path, target: &Path) -> io::Result<PathBuf> {
     Ok(to)
 }
 
-fn disk_error(e: &io::Error, at: &Path) -> String {
+pub(crate) fn disk_error(e: &io::Error, at: &Path) -> String {
     match e.kind() {
         io::ErrorKind::StorageFull => "The disk is full".into(),
         io::ErrorKind::PermissionDenied => format!("Not allowed to write to {}", at.display()),
@@ -1296,7 +1325,7 @@ fn disk_error(e: &io::Error, at: &Path) -> String {
     }
 }
 
-fn free_space(dir: &Path) -> Option<u64> {
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };

@@ -89,6 +89,32 @@ impl Script {
     }
 }
 
+pub fn demo_videos() -> crate::video::View {
+    use crate::video::{ytdlp::Quality, Job, Row, View};
+    const MB: u64 = 1 << 20;
+    let set = Some((90, "MIT 6.034 Artificial Intelligence, Fall 2010".to_string()));
+    let samples = [
+        ("Drugs of Abuse (Mechanism, Intoxication, Withdrawal, & Associations)", "Dirty Medicine", "YouTube", Status::Active, 45, 98, 1_270_000.0, None, None),
+        ("1. Introduction and Scope", "MIT OpenCourseWare", "YouTube", Status::Checking, 140, 140, 0.0, None, set.clone()),
+        ("2. Reasoning: Goal Trees and Problem Solving, with a title that goes on for much longer than there is any room for in this list", "MIT OpenCourseWare", "YouTube", Status::Active, 0, 0, 0.0, None, set.clone()),
+        ("3. Reasoning: Goal Trees and Rule-Based Expert Systems", "MIT OpenCourseWare", "YouTube", Status::Queued, 0, 0, 0.0, None, set.clone()),
+        ("4. Search: Depth-First, Hill Climbing, Beam", "MIT OpenCourseWare", "YouTube", Status::Done, 131, 131, 0.0, None, set),
+        ("A clip", "someone", "Instagram", Status::Queued, 3, 12, 0.0, Some("Can't reach the site"), None),
+        ("Paused one", "r/videos", "Reddit", Status::Paused, 20, 61, 0.0, None, None),
+        ("Members only", "Someone", "YouTube", Status::Failed, 0, 0, 0.0, Some("Needs a login. Turn on “Use my Firefox login” in the settings"), None),
+        ("Song", "Artist", "SoundCloud", Status::Done, 5, 5, 0.0, None, None),
+    ];
+    let rows = samples.into_iter().enumerate().map(|(i, s)| Row {
+        speed: s.6, again: (i == 5).then_some(12),
+        j: Job {
+            id: i as u64 + 1, url: "https://x.y/z".into(), index: None, title: s.0.into(), by: s.1.into(), site: s.2.into(), secs: Some(37 << i.min(7)), thumb: None,
+            quality: if i == 8 { Quality::Mp3 } else { Quality::Lines(1080) }, subs: None, login: false, set: s.8, name: s.0.into(), dest: "/tmp".into(), work: "/tmp/x".into(),
+            status: s.3, error: s.7.map(String::from), done: s.4 * MB, size: s.5 * MB, lines: None, target: Some("/tmp/x".into()), high: i == 0, note: None,
+        },
+    }).collect();
+    View { rows, speed: 1_276_000.0, history: (0..120).map(|i| 1.1e6 + ((i as f32) * 0.21).sin() * 2.4e5).collect() }
+}
+
 pub fn demo(mut v: View) -> View {
     const MB: u64 = 1 << 20;
     let sample = [

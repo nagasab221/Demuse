@@ -37,6 +37,7 @@ fn window(link: &str, hidden: bool) -> Result<(), String> {
     let Some(inbox) = demuse::single::claim(&tag, (!hidden).then_some(link)) else { return Ok(()) };
     let store = Store::open(Store::default_dir()).map_err(|e| format!("can't use the data folder: {e}"))?;
     let eng = Engine::start(store, Default::default()).map_err(|e| e.to_string())?;
+    let vids = demuse::video::Videos::start(Store::open(Store::default_dir()).map_err(|e| e.to_string())?, eng.clone()).map_err(|e| format!("can't get ready for videos: {e}"))?;
     let link = Some(link.to_string()).filter(|l| !l.is_empty());
-    demuse::app::tray::run(eng, link, inbox, hidden)
+    demuse::app::tray::run(eng, vids, link, inbox, hidden)
 }

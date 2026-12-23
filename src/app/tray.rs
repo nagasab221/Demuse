@@ -7,6 +7,7 @@ use crate::engine::{Brief, Engine};
 use crate::fmt;
 use crate::power::Power;
 use crate::single;
+use crate::video::Videos;
 use eframe::egui;
 use ksni::blocking::TrayMethods;
 use ksni::menu::StandardItem;
@@ -58,6 +59,7 @@ struct Tray {
     icons: Vec<Icon>,
     shown: Arc<AtomicBool>,
     eng: Arc<Engine>,
+    vids: Arc<Videos>,
     now: Now,
 }
 
@@ -128,19 +130,37 @@ impl ksni::Tray for Tray {
 impl Tray {
     fn pause(&mut self, on: bool) {
         self.eng.pause_all(on);
-        self.now = Now::of(&self.eng.brief());
+        self.vids.pause_all(on);
+        self.now = Now::of(&brief(&self.eng, &self.vids));
         if let Some(c) = &*self.post.ctx.lock().unwrap_or_else(|p| p.into_inner()) {
             c.request_repaint();
         }
     }
 }
 
+/// MEGA and the videos taken together.
+fn brief(eng: &Engine, vids: &Videos) -> Brief {
+    let mut b = eng.brief();
+    let (speed, average, left, n) = vids.brief();
+    let held = eng.with_settings(|s| s.videos_paused);
+    b.paused = match (b.files, n) {
+        (_, 0) => b.paused,
+        (0, _) => held,
+        _ => b.paused && held,
+    };
+    b.speed += speed;
+    b.average += average;
+    b.left += left;
+    b.files += n;
+    b
+}
+
 /// Keeps the icon's words current, and brings the window up before the
 /// computer sleeps or shuts down, so that can still be stopped.
-fn keep_current(tray: ksni::blocking::Handle<Tray>, eng: Arc<Engine>, post: Post) {
+fn keep_current(tray: ksni::blocking::Handle<Tray>, eng: Arc<Engine>, vids: Arc<Videos>, post: Post) {
     let (mut said, mut warned) = (Now::default(), false);
     while !tray.is_closed() {
-        let b = eng.brief();
+        let b = brief(&eng, &vids);
         let now = Now::of(&b);
         if now != said {
             said = now.clone();
@@ -159,7 +179,7 @@ fn icon(png: &[u8]) -> egui::IconData {
 }
 
 /// Runs Demuse until it's quit. `hidden` starts it with the tray icon only.
-pub fn run(eng: Arc<Engine>, link: Option<String>, inbox: single::Inbox, hidden: bool) -> Result<(), String> {
+pub fn run(eng: Arc<Engine>, vids: Arc<Videos>, link: Option<String>, inbox: single::Inbox, hidden: bool) -> Result<(), String> {
     let (tx, rx) = channel();
     let post = Post { tx, ctx: Default::default() };
     let p = post.clone();
@@ -169,17 +189,17 @@ pub fn run(eng: Arc<Engine>, link: Option<String>, inbox: single::Inbox, hidden:
         Icon { width: i.width as i32, height: i.height as i32, data: i.rgba.chunks_exact(4).flat_map(|c| [c[3], c[0], c[1], c[2]]).collect() }
     };
     let shown = Arc::new(AtomicBool::new(true));
-    let tray = Tray { post: post.clone(), icons: ICONS.iter().map(argb).collect(), shown: shown.clone(), eng: eng.clone(), now: Now::of(&eng.brief()) };
+    let tray = Tray { post: post.clone(), icons: ICONS.iter().map(argb).collect(), shown: shown.clone(), eng: eng.clone(), vids: vids.clone(), now: Now::of(&brief(&eng, &vids)) };
     let tray = tray.assume_sni_available(true).spawn();
     match &tray {
         Ok(t) => {
-            let (t, e, p) = (t.clone(), eng.clone(), post.clone());
-            std::thread::spawn(move || keep_current(t, e, p));
+            let (t, e, v, p) = (t.clone(), eng.clone(), vids.clone(), post.clone());
+            std::thread::spawn(move || keep_current(t, e, v, p));
         }
         Err(_) => shown.store(false, Ordering::Relaxed),
     }
 
-    let app = Rc::new(RefCell::new(App::new(eng.clone(), link, rx, post.ctx.clone(), shown)));
+    let app = Rc::new(RefCell::new(App::new(eng.clone(), vids.clone(), link, rx, post.ctx.clone(), shown)));
     let mut result = Ok(());
     let mut open = !hidden;
     loop {
@@ -206,6 +226,7 @@ pub fn run(eng: Arc<Engine>, link: Option<String>, inbox: single::Inbox, hidden:
             Next::Hide => open = false,
         }
     }
+    vids.shutdown();
     eng.shutdown();
     if let Ok(t) = tray {
         t.shutdown().wait();
@@ -220,13 +241,15 @@ fn options() -> eframe::NativeOptions {
             .with_app_id("demuse")
             .with_icon(icon(ICONS[2]))
             .with_decorations(false)
-            .with_inner_size([820.0, 520.0])
+            .with_inner_size([860.0, 560.0])
             .with_min_inner_size([660.0, 320.0]),
         ..Default::default()
     };
     // Waiting for the screen would hang for as long as the window is minimized
     // or covered, deaf to the tray and to closing. Shell::ui paces it instead.
     o.glow_options.vsync = false;
+    // With the rest of the data, so that a test run has a window size of its own.
+    o.persistence_path = Some(crate::engine::store::Store::default_dir().join("app.ron"));
     o
 }
 
@@ -255,6 +278,7 @@ impl App {
         crate::ui::theme::install_fonts(ctx);
         self.applied = None;
         self.next = None;
+        self.thumbs.new_window();
         *self.window.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctx.clone());
     }
 

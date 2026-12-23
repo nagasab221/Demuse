@@ -44,7 +44,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     let yes = w::button(ui, "Remove", Kind::Danger, true).clicked();
                     if yes {
-                        self.eng.remove(&gone.ids);
+                        if gone.videos { self.vids.remove(&gone.ids) } else { self.eng.remove(&gone.ids) }
                     }
                     yes | w::button(ui, "Keep", Kind::Soft, true).clicked()
                 })
@@ -69,7 +69,7 @@ impl App {
 
     pub(super) fn proxies(&mut self, ui: &mut Ui, p: &Palette, v: &View) {
         let note = if v.finder.running { format!("checked {} of {}", v.finder.tested, v.finder.total) } else { String::new() };
-        header(ui, p, "Smart proxy", &note);
+        header(ui, p, "Proxies for MEGA", &note);
         let modes = [ProxyMode::Auto, ProxyMode::Always, ProxyMode::Off];
         let at = modes.iter().position(|m| *m == v.settings.proxy_mode).unwrap_or(0);
         if let Some(i) = w::segmented(ui, "proxy-mode", &["Automatic", "Proxies only", "Off"], at, ui.available_width()) {
@@ -77,8 +77,8 @@ impl App {
         }
         ui.add_space(9.0);
         ui.label(RichText::new(match v.settings.proxy_mode {
-            ProxyMode::Auto => "Your own connection and proxies together. At MEGA's limit, the proxies carry on alone",
-            ProxyMode::Always => "Never downloads over your own connection",
+            ProxyMode::Auto => "Your own connection and proxies together. At MEGA's limit, the proxies carry on alone. Videos never use them",
+            ProxyMode::Always => "MEGA never downloads over your own connection. Videos always do, as sites block these proxies",
             ProxyMode::Off => "Waits for MEGA's limit to reset instead of using proxies",
         }).small().color(p.sub));
 
@@ -153,14 +153,33 @@ impl App {
         header(ui, p, "Settings", concat!("demuse ", env!("CARGO_PKG_VERSION")));
         let s = &v.settings;
         let auto = install::autostart();
-        let overflows = (9 + auto as usize) as f32 * 48.0 > ui.available_height();
         egui::ScrollArea::vertical().id_salt("settings").auto_shrink(false).show(ui, |ui| {
-            if overflows {
-                ui.set_max_width(ui.available_width() - 12.0); // the scroll bar's
-            }
+            ui.set_max_width(ui.available_width() - 12.0); // the scroll bar's
+            group(ui, p, "Videos");
+            setting(ui, p, "Save to", &s.video_dest.display().to_string(), |ui| {
+                if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
+                    self.choose_folder(ui.ctx(), &s.video_dest, Folder::Video);
+                }
+            });
+            setting(ui, p, "Videos at the same time", "", |ui| {
+                if let Some(n) = stepper(ui, p, s.max_videos, 1, 6, 1) {
+                    self.eng.set(|s| s.max_videos = n);
+                }
+            });
+            setting(ui, p, "Files that play everywhere", "Picks H.264 up to 1080p. Off: whatever looks best, for modern players", |ui| {
+                if w::switch(ui, s.video_common).clicked() {
+                    self.eng.set(|s| s.video_common = !s.video_common);
+                }
+            });
+            setting(ui, p, "Use my Firefox login", "Only for sites that ask for one, such as Instagram and Reddit", |ui| {
+                if w::switch(ui, s.video_login).clicked() {
+                    self.eng.set(|s| s.video_login = !s.video_login);
+                }
+            });
+            group(ui, p, "MEGA");
             setting(ui, p, "Save to", &s.dest.display().to_string(), |ui| {
                 if w::button(ui, "Change", Kind::Soft, self.folder_choice.is_none()).clicked() {
-                    self.choose_folder(ui.ctx(), &s.dest, false);
+                    self.choose_folder(ui.ctx(), &s.dest, Folder::Mega);
                 }
             });
             setting(ui, p, "Completed folder", "Finished files from a folder link move into “Completed”", |ui| {
@@ -183,6 +202,7 @@ impl App {
                     self.eng.set(|s| s.proxy_conns = n);
                 }
             });
+            group(ui, p, "Demuse");
             setting(ui, p, "Close to the tray", "The X hides the window and downloads carry on. Quit from the tray icon", |ui| {
                 if w::switch(ui, s.tray).clicked() {
                     self.eng.set(|s| s.tray = !s.tray);
@@ -233,11 +253,17 @@ impl App {
     }
 }
 
+/// The name of a few settings that belong together.
+fn group(ui: &mut Ui, p: &Palette, name: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    ui.painter().text(rect.left_bottom() - vec2(0.0, 6.0), Align2::LEFT_BOTTOM, name, theme::semibold(13.0), p.accent);
+}
+
 /// One line of the settings page: a name, what it does, its control.
 fn setting(ui: &mut Ui, p: &Palette, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
-    let mut slot = ui.new_child(egui::UiBuilder::new().id_salt(name).max_rect(rect).layout(Layout::right_to_left(Align::Center)));
+    let mut slot = ui.new_child(egui::UiBuilder::new().id_salt((name, rect.top() as i32)).max_rect(rect).layout(Layout::right_to_left(Align::Center)));
     control(&mut slot);
     let room = (slot.min_rect().left() - rect.left() - 16.0).max(60.0);
     let y = rect.center().y;

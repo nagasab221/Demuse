@@ -1,6 +1,22 @@
 # Demuse
 
-A small, fast MEGA downloader for Linux, written in Rust with egui.
+A small, fast downloader for Linux, for videos and for MEGA, written in Rust with
+egui. Paste a link anywhere in the window and it opens the right page.
+
+**Videos** from YouTube, Instagram, Reddit and everything else
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) knows:
+
+- Pick a resolution with its size next to it, or sound only (M4A, MP3).
+- Subtitles, playlists with a tick for each video, several links at once.
+- Files that play everywhere (H.264 in MP4) unless you'd rather have the best.
+- Pause, resume, retry; every file is checked to play until its end.
+- Sites that want a login can use Firefox's, if you allow it.
+- Never goes through the free proxies.
+
+Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
+`python-curl_cffi`.
+
+**MEGA**:
 
 - Paste a file or folder link, tick what you want, download.
 - Every link is a download of its own, with its files under it and its own
@@ -39,7 +55,8 @@ The look follows [Ohman](https://github.com/P4R1H/Ohman); the type is IBM Plex (
 
 ## Development
 
-`src/engine` downloads, `src/mega` speaks MEGA's API and crypto, `src/net.rs` is
-the HTTP and proxy client, `src/app` is the window. `cargo test` runs the engine
-against a fake MEGA server and fake proxies. Debug builds take scripted input for
-off-screen UI checks; see `src/app/testing.rs`.
+`src/video` runs yt-dlp, `src/engine` downloads from MEGA, `src/mega` speaks its
+API and crypto, `src/net.rs` is the HTTP and proxy client, `src/app` is the
+window. `cargo test` runs the engine against a fake MEGA server and fake proxies,
+and the videos against a stand-in for yt-dlp. Debug builds take scripted input
+for off-screen UI checks; see `src/app/testing.rs`.

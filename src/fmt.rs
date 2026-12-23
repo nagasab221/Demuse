@@ -57,6 +57,11 @@ pub fn date(unix: u64) -> String {
 }
 
 /// `45 s`, `12 min`, `3 h 20 min`, `2 d 4 h`.
+/// How long a video is: "4:05", "1:02:33".
+pub fn clock(s: u64) -> String {
+    if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
+}
+
 pub fn time(secs: u64) -> String {
     match secs {
         0..=59 => format!("{secs} s"),
