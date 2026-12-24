@@ -1,8 +1,35 @@
 # Demuse
 
 A small, fast download manager for Linux and Windows: ordinary links and Google Drive,
-torrents, videos and MEGA, all on one list. Written in Rust with egui. Paste a
-link anywhere in the window and it asks what matters for that kind.
+torrents, videos and MEGA, all on one list. Written in Rust with egui. Free, no ads,
+no accounts.
+
+![The list with files, torrents and videos in progress, and the speed below](docs/img/list.png)
+
+Paste a link anywhere in the window and it asks what matters for that kind.
+
+## Install
+
+**Windows** 10 or 11, 64-bit: download `Demuse-Setup-x.y.z.exe` from the
+[latest release](https://github.com/nagasab221/Demuse/releases/latest) and run it.
+
+**Linux**, 64-bit: paste this into a terminal.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/nagasab221/Demuse/main/get.sh | sh
+```
+
+Both install for your user only, without an administrator or root. More about
+[Windows](#more-about-windows) and [Linux](#more-about-linux) is below.
+
+## What it does
+
+| | |
+|---|---|
+| ![Files of a MEGA folder, with a tick for each](docs/img/pick.png) | ![The Proxies page in the settings](docs/img/proxies.png) |
+| Tick what you want before it's downloaded | Proxies: off, smart or your own |
+
+![The same list in light colours](docs/img/light.png)
 
 **Everything**:
 
@@ -78,11 +105,9 @@ link anywhere in the window and it asks what matters for that kind.
 - Recordings of live streams from Twitch and Kick come out ready for editing: one
   MP4 that starts at zero, with sound and picture in sync. Pauses in the stream
   are cut out of both, silence fills what's missing from only the sound, and
-  Kick's opening advert is left out. The picture isn't encoded again.
+  Kick's opening advert is left out. The picture isn't encoded again. Their size
+  is asked for piece by piece, so it's right from the start.
 - Every file is checked to play until its end.
-
-Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
-`python-curl_cffi`.
 
 **MEGA**:
 
@@ -98,15 +123,11 @@ Needs `yt-dlp` and `ffmpeg`, and for YouTube `deno`. Some sites also need
 - **High priority** files start at once and get the connections first.
 - Every file is checked against MEGA's own checksum.
 
-The type is IBM Plex (OFL).
+## More about Windows
 
-## Install on Windows
-
-Run `Demuse-Setup-x.y.z.exe` from the [releases](../../releases). It needs Windows
-10 or 11 (64-bit) and no administrator, and brings all it needs: yt-dlp (which keeps
-itself up to date), FFmpeg, Deno and 7-Zip. Running a newer one updates Demuse and
-keeps the list and the settings.
-
+- The installer brings all that Demuse needs: yt-dlp (which keeps itself up to date),
+  FFmpeg, Deno and 7-Zip. Running a newer one updates Demuse and keeps the list and
+  the settings.
 - The installer isn't signed, so Windows may say that it protected your PC: "More
   info", then "Run anyway".
 - With the first torrent, Windows asks whether Demuse may be reached from the
@@ -114,16 +135,28 @@ keeps the list and the settings.
 - "Default torrent app" opens Windows' own settings, where Demuse can be picked.
 - Logins only come from Firefox and its relatives there; Chrome and Edge lock theirs.
 
-## Install on Linux
+## More about Linux
+
+The one line downloads the finished program into `~/.local/bin` and adds it to the app
+menu. The same line updates it. It needs glibc 2.35 and OpenSSL 3 or newer, which
+Ubuntu 22.04, Debian 12 and everything since have. To take it off again, put
+`-s -- --remove` after `sh`; the list and the settings stay.
+
+It uses these programs from your system, and tells you which are missing:
+
+| Program | For |
+|---|---|
+| `yt-dlp`, `ffmpeg` | Videos, converting |
+| `deno` | YouTube |
+| `python-curl_cffi` | Some other sites |
+| `7z` (7zip), `bsdtar` | Extracting archives |
+
+To build it yourself, you need [Rust](https://rustup.rs), a C++ compiler, CMake and the
+headers of OpenSSL (Boost's are fetched if they're missing):
 
     ./scripts/torrent-engine.sh          # once: builds libtorrent, takes a few minutes
     cargo build --release
     ./target/release/demuse install      # app menu entry, ~/.local/bin/demuse
-
-Building needs a C++ compiler, CMake and OpenSSL's headers. Extracting uses `7z`
-(package 7zip) and `bsdtar`.
-
-`demuse uninstall` takes it out again.
 
 ## Firefox extension
 
@@ -169,8 +202,8 @@ a download until it's finished.
 This works on Linux and installs nothing: a compiler, OpenSSL and all else go into
 `~/.cache/demuse-build/windows`. It needs CMake, `7z`, and either `makensis` or Wine
 for the installer. The workflow "Windows" on GitHub does the same, then installs
-the result on a real Windows and runs all tests there. A tag such as `v0.2.0` also
-makes a release of it.
+the result on a real Windows and runs all tests there. It also builds the package for
+Linux (`scripts/linux.sh`). A tag such as `v0.2.0` makes a release of both.
 
 ## Development
 
@@ -182,3 +215,15 @@ window. What differs between Linux and Windows is in `src/sys`. `cargo test` run
 proxies, a web server that misbehaves in many ways, a stand-in for yt-dlp, and pairs of
 Demuses that share torrents with each other. Debug builds take scripted input
 for off-screen UI checks; see `src/app/testing.rs`.
+
+## Good to know
+
+Demuse isn't made or approved by MEGA, Google, YouTube or any other site it can
+download from. Please only download what you're allowed to, and mind the rules of the
+site. The smart proxies are free public ones run by strangers; turn them off in the
+settings if you don't want them.
+
+## License
+
+[MIT](LICENSE). The fonts, IBM Plex and Noto Sans, are under the
+[OFL](assets/fonts/OFL-IBMPlex.txt).
