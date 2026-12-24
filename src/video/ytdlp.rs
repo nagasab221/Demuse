@@ -587,7 +587,7 @@ pub fn arguments(o: &Order) -> Vec<String> {
         "--newline", "--progress", "--progress-delta", "0.3", "--no-simulate", "--no-warnings",
         "--progress-template", "download:@P %(info.format_id)s|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
         "--progress-template", "postprocess:@M %(progress.postprocessor)s|%(progress.status)s",
-        "--print", "before_dl:@I %(.{format_id,filesize,filesize_approx,width,height,duration,language})j",
+        "--print", "before_dl:@I %(.{format_id,filesize,filesize_approx,width,height,duration,language,protocol,url})j",
         "--print", "before_dl:@R %(requested_formats.:.{format_id,filesize,filesize_approx,width,height})j",
         "--print", "after_move:@D %(filepath)j",
         "--retries", "5", "--fragment-retries", "8", "-N", "4", "-o", "video.%(ext)s",
@@ -663,7 +663,10 @@ pub enum Said {
     About { lines: Option<u32>, secs: Option<f64>, language: Option<String> },
     /// How long it is once parts were cut out of it.
     Length(f64),
-    Progress { format: String, done: u64, total: Option<u64>, finished: bool },
+    /// `pieces`: how many of them are finished, and how many there are.
+    Progress { format: String, done: u64, total: Option<u64>, pieces: Option<(u64, u64)>, finished: bool },
+    /// Where the list of its pieces is, for one that comes in pieces.
+    Stream(String),
     /// It's putting the file together.
     Finishing,
     Done(PathBuf),
@@ -677,7 +680,9 @@ pub fn hear(line: &str) -> Vec<Said> {
     match mark {
         "@I " => {
             let v = json();
-            vec![Said::Parts(part(&v).into_iter().collect()), Said::About { lines: dims(&v), secs: num(&v, "duration"), language: text(&v, "language") }]
+            let stream = text(&v, "url").filter(|_| text(&v, "protocol").is_some_and(|p| p.starts_with("m3u8")));
+            let about = Said::About { lines: dims(&v), secs: num(&v, "duration"), language: text(&v, "language") };
+            [Said::Parts(part(&v).into_iter().collect()), about].into_iter().chain(stream.map(Said::Stream)).collect()
         }
         "@R " => {
             let v = json();
@@ -693,10 +698,10 @@ pub fn hear(line: &str) -> Vec<Said> {
             }
             let n = |s: &str| s.parse::<f64>().ok().filter(|n| *n >= 0.0);
             let done = n(done).unwrap_or(0.0);
-            // Guesses from the pieces so far beat the site's own.
-            let pieces = n(at).zip(n(of)).filter(|(a, _)| *a >= 1.0).map(|(a, o)| done * (o / a).max(1.0));
-            let total = n(total).or(pieces).or(n(guess));
-            vec![Said::Progress { format: format.into(), done: done as u64, total: total.map(|t| t as u64), finished: status == "finished" }]
+            // With pieces, yt-dlp's guess jumps with each of them.
+            let pieces = n(at).zip(n(of)).filter(|(_, o)| *o >= 1.0).map(|(a, o)| (a as u64, o as u64));
+            let total = n(total).or(n(guess).filter(|_| pieces.is_none()));
+            vec![Said::Progress { format: format.into(), done: done as u64, total: total.map(|t| t as u64), pieces, finished: status == "finished" }]
         }
         "@M " if rest.contains("started") && !rest.starts_with("MoveFiles") => vec![Said::Finishing],
         "@L " => rest.trim().parse().map(|n| vec![Said::Length(n)]).unwrap_or_default(),
@@ -804,8 +809,10 @@ mod tests {
 
     #[test]
     fn follows_the_progress() {
-        assert_eq!(hear("@P 137|downloading|500|1000|NA|NA|NA\n"), [Said::Progress { format: "137".into(), done: 500, total: Some(1000), finished: false }]);
-        assert_eq!(hear("@P 616|downloading|500|NA|9000|5|10"), [Said::Progress { format: "616".into(), done: 500, total: Some(1000), finished: false }]);
+        assert_eq!(hear("@P 137|downloading|500|1000|NA|NA|NA\n"), [Said::Progress { format: "137".into(), done: 500, total: Some(1000), pieces: None, finished: false }]);
+        assert_eq!(hear("@P 616|downloading|500|NA|9000|5|10"), [Said::Progress { format: "616".into(), done: 500, total: None, pieces: Some((5, 10)), finished: false }]);
+        let at = |p: &str| hear(&format!(r#"@I {{"format_id": "1", "protocol": "{p}", "url": "https://a.b/c"}}"#));
+        assert!(at("m3u8_native").contains(&Said::Stream("https://a.b/c".into())) && at("https").len() == 2);
         assert_eq!(hear("@P NA|finished|416|416|NA|NA|NA"), []);
         assert_eq!(hear("@R []"), []);
         assert_eq!(hear("@R [{\"format_id\": \"1\", \"filesize\": 5}, {\"format_id\": \"2\"}]"), [Said::Parts(vec![("1".into(), Some(5)), ("2".into(), None)])]);

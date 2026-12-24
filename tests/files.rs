@@ -254,7 +254,8 @@ fn an_expired_link_is_replaced_by_a_new_one() {
     let r = b.failed(id);
     assert!(r.j.stale && r.j.error.as_ref().unwrap().contains("new one"), "{r:#?}");
     let had = r.j.done;
-    assert!((3_000_000..8_000_000).contains(&had), "{had}");
+    // What was only on its way at that moment may be missing.
+    assert!((2_900_000..8_000_000).contains(&had), "{had}");
 
     // Files that only look alike aren't taken for it.
     assert_eq!(b.files.kin(&b.look(&s.link("other.mkv")), &no), None);

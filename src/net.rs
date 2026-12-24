@@ -499,6 +499,9 @@ impl Conn {
             let head = self.head(p)?;
             // "Go on" and early hints come before the real answer.
             if !(100..200).contains(&head.status) {
+                if method == "HEAD" {
+                    self.left = 0; // it only says how long it would be
+                }
                 return Ok(head);
             }
         }

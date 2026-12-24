@@ -35,8 +35,8 @@ impl Address {
         Some(Address { url, auth })
     }
 
-    /// Where a redirect from here goes.
-    fn join(&self, to: &str) -> Option<Address> {
+    /// Where a redirect from here goes, or a link in what's there.
+    pub fn join(&self, to: &str) -> Option<Address> {
         let u = &self.url;
         let scheme = if u.tls { "https" } else { "http" };
         let host = origin(u);

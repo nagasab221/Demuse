@@ -167,7 +167,8 @@ fn tells_how_far_it_is() {
     let d = dir("meter");
     std::fs::create_dir(d.join("in")).unwrap();
     std::fs::write(d.join("in/big"), data(60 << 20, 5)).unwrap();
-    pack(&d.join("in"), &["7z", "a", "-mx1", "../a.7z", "big"]);
+    // Bzip2 is slow to unpack, so that there's something to see in between.
+    pack(&d.join("in"), &["7z", "a", "-mx1", "-m0=bzip2", "../a.7z", "big"]);
     pack(&d.join("in"), &["tar", "-czf", "../b.tar.gz", "big"]);
     pack(&d.join("in"), &["tar", "-cjf", "../c.tar.bz2", "big"]);
     for n in ["a.7z", "b.tar.gz", "c.tar.bz2"] {

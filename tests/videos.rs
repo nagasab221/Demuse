@@ -417,6 +417,72 @@ fn a_recording_comes_out_in_sync() {
     end(e, v);
 }
 
+/// Serves a list of 100 pieces and says how large each is, but only if it's
+/// asked for no more than that.
+fn stream() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            std::thread::spawn(move || -> Option<()> {
+                let mut out = s.try_clone().ok()?;
+                let mut r = BufReader::new(s);
+                loop {
+                    let mut lines: Vec<String> = vec![];
+                    while lines.last().is_none_or(|l| l != "\r\n") {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).ok()? == 0 { return None }
+                        lines.push(h);
+                    }
+                    let (what, path) = lines[0].split_once(' ')?;
+                    let path = path.split(' ').next()?;
+                    let size = |n: usize| if n < 10 { 2_000_000 } else { 6_000_000 };
+                    let (status, length, body) = if path.ends_with("pieces.m3u8") {
+                        let list = format!("#EXTM3U\n{}", (0..100).map(|n| format!("#EXTINF:10.0,\n{n}.ts\n")).collect::<String>());
+                        ("200 OK", list.len(), list)
+                    } else if let Some(n) = path.trim_start_matches('/').strip_suffix(".ts").and_then(|n| n.parse().ok()) {
+                        assert_eq!(what, "HEAD", "only the sizes");
+                        std::thread::sleep(Duration::from_millis(30));
+                        ("200 OK", size(n), String::new())
+                    } else {
+                        ("403 Forbidden", 0, String::new())
+                    };
+                    write!(out, "HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n{body}").ok()?;
+                }
+            });
+        }
+    });
+    at
+}
+
+#[test]
+fn a_recordings_size_stays() {
+    const ALL: u64 = 10 * 2_000_000 + 90 * 6_000_000;
+    let at = stream();
+    let b = Bench::new("size");
+    let (e, v) = b.start(|_| {});
+    let sizes = |kind: &str| {
+        let i = Item { vod: true, secs: Some(1000), ..item(format!("{at}/{kind}"), kind) };
+        v.add(&[i], &b.wish());
+        let mut seen = vec![];
+        let w = wait(&v, 20, "progress", |w| {
+            let j = &w.rows[0].j;
+            if j.size > 0 && seen.last() != Some(&j.size) { seen.push(j.size) }
+            j.done > 280_000_000
+        });
+        v.remove(&[w.rows[0].j.id]);
+        (seen, w.rows[0].j.sure)
+    };
+    // Those that say how large their pieces are: nearly right, and then right.
+    let (seen, sure) = sizes("pieces");
+    assert!(sure && seen.len() <= 2 && seen.last() == Some(&ALL) && seen[0].abs_diff(ALL) < ALL / 20, "{seen:?}");
+    // Others can only be guessed, but the guess doesn't jump with every piece.
+    let (seen, sure) = sizes("secret");
+    let back = seen.windows(2).filter(|w| w[1] < w[0]).count();
+    assert!(!sure && seen.len() < 15 && back <= 1 && seen.last().unwrap().abs_diff(ALL) < ALL / 8, "{seen:?}");
+    end(e, v);
+}
+
 #[test]
 fn another_link_to_the_same_video_continues_it() {
     let (at, _) = server(1_500_000, 0);

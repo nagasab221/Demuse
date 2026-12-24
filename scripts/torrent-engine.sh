@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds libtorrent, the engine for torrents, as a static library that goes
 # into Demuse itself. Needed once; takes a few minutes. Uses Boost's headers
-# from the system, or fetches them (Arch only) without installing anything.
+# from the system if they're new enough, or fetches them without installing
+# anything.
 set -eu
 V=2.1.3
 SUM=de05681acc564651211b4351af7d633a7a225587f0604611d657729dec299ae6
@@ -11,16 +12,23 @@ OUT=$BASE/libtorrent-$V-split
 mkdir -p "$BASE"
 WORK=$(mktemp -d "$BASE/work.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
-if [ -d /usr/include/boost ]; then
+if [ -f /usr/include/boost/json.hpp ]; then
     BOOST=/usr/include
 else
     BOOST=$BASE/boost/usr/include
     if [ ! -d "$BOOST/boost" ]; then
         URL=$(pacman -Sp boost 2>/dev/null | grep '/boost-[0-9]' | head -n1) || true
-        [ -n "$URL" ] || { echo "Please install Boost's headers first (package boost or libboost-dev)" >&2; exit 1; }
-        curl -fL -o "$WORK/boost.pkg" "$URL"
-        mkdir -p "$BASE/boost"
-        bsdtar -xf "$WORK/boost.pkg" -C "$BASE/boost" usr/include
+        if [ -n "$URL" ]; then
+            curl -fL -o "$WORK/boost.pkg" "$URL"
+            mkdir -p "$BASE/boost"
+            bsdtar -xf "$WORK/boost.pkg" -C "$BASE/boost" usr/include
+        else
+            curl -fL -o "$WORK/boost.tar.bz2" https://archives.boost.io/release/1.83.0/source/boost_1_83_0.tar.bz2
+            echo "6478edfe2f3305127cffe8caf73ea0176c53769f4bf1585be237eb30798c3b8e  $WORK/boost.tar.bz2" | sha256sum -c - >/dev/null
+            tar -xjf "$WORK/boost.tar.bz2" -C "$WORK" boost_1_83_0/boost
+            mkdir -p "$BOOST"
+            mv "$WORK/boost_1_83_0/boost" "$BOOST/boost"
+        fi
     fi
 fi
 curl -fL -o "$WORK/lt.tar.gz" "https://github.com/arvidn/libtorrent/releases/download/v$V/libtorrent-rasterbar-$V.tar.gz"

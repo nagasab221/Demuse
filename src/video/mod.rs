@@ -6,6 +6,7 @@ pub mod extra;
 pub mod link;
 pub mod relay;
 pub mod vod;
+pub mod weigh;
 pub mod ytdlp;
 
 use crate::engine::store::{safe_name, Status, Store};
@@ -82,6 +83,9 @@ pub struct Job {
     /// The recording of a live stream.
     #[serde(default)]
     pub vod: bool,
+    /// Its size is what the site said, not a guess.
+    #[serde(default)]
+    pub sure: bool,
     /// What was done to it, if that's worth knowing.
     #[serde(default)]
     pub info: Option<String>,
@@ -130,6 +134,18 @@ struct Run {
     parts: Mutex<Parts>,
     /// How far the sync is fixed, in percent from 1 on.
     synced: AtomicU32,
+    size: Mutex<Weight>,
+}
+
+/// What's known about the size of a recording.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Weight {
+    /// Only what the progress lets guess.
+    #[default]
+    Unknown,
+    /// It's being asked for, so nothing is guessed meanwhile.
+    Asked,
+    Known(u64),
 }
 
 /// The streams of one video: picture and sound are often apart.
@@ -141,14 +157,20 @@ struct Part {
     format: String,
     done: u64,
     size: u64,
+    /// How many of its pieces were finished when its size was last guessed.
+    pieces: u64,
 }
+
+/// Pieces that are being fetched count among the bytes, but not among those
+/// that are finished: with four at a time, about this many.
+const UNDERWAY: f64 = 1.5;
 
 impl Parts {
     fn expect(&mut self, of: Vec<(String, Option<u64>)>) {
-        self.0 = of.into_iter().map(|(format, s)| Part { format, done: 0, size: s.unwrap_or(0) }).collect();
+        self.0 = of.into_iter().map(|(format, s)| Part { format, size: s.unwrap_or(0), ..Default::default() }).collect();
     }
 
-    fn progress(&mut self, format: String, done: u64, total: Option<u64>, finished: bool) {
+    fn progress(&mut self, format: String, done: u64, total: Option<u64>, pieces: Option<(u64, u64)>, finished: bool) {
         let p = match self.0.iter_mut().position(|p| p.format == format) {
             Some(i) => &mut self.0[i],
             None => {
@@ -157,7 +179,14 @@ impl Parts {
             }
         };
         p.done = p.done.max(done);
-        p.size = if finished { done } else { total.unwrap_or(p.size).max(p.done) };
+        // Only when a piece is finished, and only if it changes something: a
+        // size that's a bit off is better than one that never rests.
+        let guess = pieces.filter(|(at, _)| *at > 0 && *at != p.pieces).map(|(at, of)| {
+            p.pieces = at;
+            (p.done as f64 * (of as f64 / (at as f64 + UNDERWAY)).max(1.0)) as u64
+        });
+        let guess = guess.filter(|n| n.abs_diff(p.size) > p.size / 20);
+        p.size = if finished { done } else { total.or(guess).unwrap_or(p.size).max(p.done) };
     }
 
     fn sum(&self) -> (u64, u64) {
@@ -375,6 +404,7 @@ impl Videos {
                     high: false,
                     note: None,
                     vod: i.vod,
+                    sure: false,
                     added: crate::now(),
                     finished: 0,
                     took: 0,
@@ -427,6 +457,7 @@ impl Videos {
         let Some(n) = g.jobs.iter().position(|s| s.j.id == id) else { return };
         if g.jobs[n].j.url != i.url {
             halt(&mut g, n);
+            g.jobs[n].j.sure = false;
         }
         let s = &mut g.jobs[n];
         (s.j.url, s.j.login) = (i.url.clone(), i.login);
@@ -636,8 +667,11 @@ impl Videos {
             let running = g.jobs.iter().filter(|s| s.run.is_some() && !s.j.high).count();
             let next = g.jobs.iter().position(|s| s.j.high && ready(s)).or_else(|| g.jobs.iter().position(ready).filter(|_| running < most));
             let Some(i) = next else { return };
-            let run = Arc::new(Run { meter: Arc::default(), parts: Mutex::default(), synced: AtomicU32::new(0) });
+            let run = Arc::new(Run { meter: Arc::default(), parts: Mutex::default(), synced: AtomicU32::new(0), size: Mutex::default() });
             let s = &mut g.jobs[i];
+            if s.j.sure && s.j.size > 0 {
+                *run.size.lock().unwrap() = Weight::Known(s.j.size);
+            }
             (s.run, s.sampled, s.after, s.j.status, s.j.error) = (Some(run.clone()), 0, None, Status::Active, None);
             let (me, j, n) = (self.clone(), s.j.clone(), s.tries);
             g.busy.insert(j.work.clone());
@@ -816,7 +850,7 @@ impl Videos {
         let order = Order { url: &j.url, index: j.index, quality: j.quality, common, subs: j.subs.as_ref(), proxy: &proxy, work: &j.work, attempt, vod, extra: &j.extra };
         let mut c = self.tools().command(j.login);
         c.args(ytdlp::arguments(&order));
-        let end = self.follow(run, &mut c);
+        let end = self.follow(run, &mut c, vod);
         self.relay.dismiss(&run.meter);
         let said = end?;
         if j.quality == Quality::Subs {
@@ -894,7 +928,7 @@ impl Videos {
     }
 
     /// Runs yt-dlp and keeps the list up to date with what it says.
-    fn follow(&self, run: &Arc<Run>, c: &mut std::process::Command) -> Result<Heard, Trouble> {
+    fn follow(&self, run: &Arc<Run>, c: &mut std::process::Command, vod: bool) -> Result<Heard, Trouble> {
         let cancel = &run.meter.cancel;
         let mut child = ytdlp::launch(c).map_err(|_| Trouble::Missing)?;
         let (out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
@@ -909,6 +943,16 @@ impl Videos {
                 f(&mut s.j);
             }
         };
+        let over = AtomicBool::new(false);
+        let weigh = &|link: String| {
+            let known = weigh::weigh(&link, &over, &|n, sure| {
+                *run.size.lock().unwrap() = Weight::Known(n);
+                update(&|j| (j.size, j.sure) = (n.max(j.done), sure));
+            });
+            if !known {
+                *run.size.lock().unwrap() = Weight::Unknown;
+            }
+        };
         let (status, found) = std::thread::scope(|s| {
             let reader = s.spawn(|| {
                 let mut heard = Heard::default();
@@ -916,13 +960,38 @@ impl Videos {
                     for said in ytdlp::hear(String::from_utf8_lossy(&line).trim_end()) {
                         match said {
                             Said::Parts(p) => run.parts.lock().unwrap().expect(p),
-                            Said::Progress { format, done, total, finished } => {
+                            Said::Stream(link) => {
+                                let fresh = vod && {
+                                    let mut w = run.size.lock().unwrap();
+                                    let fresh = *w == Weight::Unknown;
+                                    if fresh {
+                                        *w = Weight::Asked;
+                                    }
+                                    fresh
+                                };
+                                if fresh {
+                                    // What the site says about a recording may be half of it.
+                                    update(&|j| if j.done == 0 { j.size = 0 });
+                                    s.spawn(move || weigh(link));
+                                }
+                            }
+                            Said::Progress { format, done, total, pieces, finished } => {
                                 let (d, n) = {
                                     let mut p = run.parts.lock().unwrap();
-                                    p.progress(format, done, total, finished);
+                                    p.progress(format, done, total, pieces, finished);
                                     p.sum()
                                 };
-                                update(&|j| (j.done, j.size, j.status) = (d, n, Status::Active));
+                                let w = *run.size.lock().unwrap();
+                                update(&|j| {
+                                    let n = match w {
+                                        _ if finished => n,
+                                        Weight::Unknown => n,
+                                        Weight::Asked if j.size == 0 => 0,
+                                        Weight::Asked => j.size.max(d),
+                                        Weight::Known(n) => n.max(d),
+                                    };
+                                    (j.done, j.size, j.status) = (d, n, Status::Active);
+                                });
                             }
                             Said::About { lines, secs, language } => {
                                 heard.secs = secs.or(heard.secs);
@@ -938,6 +1007,7 @@ impl Videos {
                 heard
             });
             let status = ytdlp::wait(&mut child, cancel, None);
+            over.store(true, Ordering::Relaxed);
             (status, reader.join().unwrap_or_default())
         });
         let err = err.join().unwrap_or_default();

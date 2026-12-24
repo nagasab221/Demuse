@@ -46,6 +46,17 @@ if kind == "vod":
     print("@I " + json.dumps({"format_id": "1080p60", "width": 320, "height": 1080, "duration": 27}))
     print("@D " + json.dumps(out))
     sys.exit()
+if kind in ("pieces", "secret"):
+    # A stream in 100 pieces, four at a time: what's underway counts as bytes,
+    # but not as pieces, and the first ten are small.
+    print("@I " + json.dumps({"format_id": "1080p60", "height": 1080, "duration": 1000, "protocol": "m3u8_native", "url": url.replace(kind, kind + ".m3u8")}), flush=True)
+    sizes = [2_000_000 if n < 10 else 6_000_000 for n in range(100)]
+    for n in range(60):
+        for part in (0.5, 1.5, 2.5):
+            done = sum(sizes[:n]) + int(part * sizes[n])
+            print(f"@P 1080p60|downloading|{done}|NA|{done * 100 // (n + 1)}|{n}|100", flush=True)
+            time.sleep(0.02)
+    time.sleep(60)
 if "--skip-download" in a:
     if kind != "silent":
         with open(os.path.join(work, f"video.{val('--sub-langs').split(',')[0]}.srt"), "w") as f:

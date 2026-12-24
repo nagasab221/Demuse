@@ -109,7 +109,7 @@ pub fn demo_videos() -> crate::video::View {
         j: Job {
             id: i as u64 + 1, url: "https://x.y/z".into(), index: None, title: s.0.into(), by: s.1.into(), site: s.2.into(), secs: Some(37 << i.min(7)), thumb: None,
             quality: if i == 8 { Quality::Mp3 } else { Quality::Lines(1080) }, subs: None, extra: Default::default(), login: false, set: s.8, name: s.0.into(), dest: "/tmp".into(), work: "/tmp/x".into(),
-            status: s.3, error: s.7.map(String::from), done: s.4 * MB, size: s.5 * MB, lines: None, target: Some("/tmp/x".into()), high: i == 0, note: None, vod: i == 1, info: None, key: String::new(), added: crate::now() - 300 - i as u64 * 4100, finished: 0, took: 0,
+            status: s.3, error: s.7.map(String::from), done: s.4 * MB, size: s.5 * MB, lines: None, target: Some("/tmp/x".into()), high: i == 0, note: None, vod: i == 1, sure: false, info: None, key: String::new(), added: crate::now() - 300 - i as u64 * 4100, finished: 0, took: 0,
         },
     }).collect();
     View { rows, speed: 1_276_000.0, history: (0..120).map(|i| 1.1e6 + ((i as f32) * 0.21).sin() * 2.4e5).collect() }
