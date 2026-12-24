@@ -90,6 +90,7 @@ jobs:
       - name: Install and remove it
         run: |
           ldd target/release/demuse
+          ! ldd target/release/demuse | grep -E "not found|libssl"
           export HOME="$(mktemp -d)"
           export DEMUSE_FILE="$(ls "$PWD"/target/linux/demuse-*.tar.gz)"
           sh < get.sh
@@ -104,8 +105,42 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+  linux-try:
+    # The package on systems that differ from the one it was built on.
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "debian:12", "debian:13", "fedora:latest", "archlinux:latest"]
+    container: ${{ matrix.image }}
+    steps:
+      - name: What a desktop has
+        run: |
+          if command -v apt-get; then apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq curl ca-certificates xvfb x11-utils dbus-x11 libgl1 libegl1 libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 fontconfig procps strace
+          elif command -v dnf; then dnf install -yq curl tar gzip xorg-x11-server-Xvfb xwininfo dbus-x11 mesa-dri-drivers mesa-libGL mesa-libEGL libxkbcommon-x11 libXcursor libXi libXrandr fontconfig procps-ng strace
+          else pacman -Syu --noconfirm curl xorg-server-xvfb xorg-xwininfo dbus mesa libxkbcommon-x11 libxcursor libxi libxrandr fontconfig procps-ng strace; fi
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
+      - name: Install it, open the window, remove it
+        run: |
+          DEMUSE_FILE="$(ls "$PWD"/demuse-*.tar.gz)" sh < get.sh
+          Xvfb :9 -screen 0 1280x800x24 & sleep 2
+          export DISPLAY=:9 LIBGL_ALWAYS_SOFTWARE=1
+          eval "$(dbus-launch --sh-syntax)"
+          strace -f -e trace=openat -o files.txt "$HOME/.local/bin/demuse" > log.txt 2>&1 & sleep 20
+          cat log.txt
+          xwininfo -root -tree | grep -i demuse
+          grep -E "(ca-certificates.crt|ca-bundle.crt|cert.pem).*= [0-9]" files.txt | head -n1 | grep .
+          pkill -x demuse; sleep 2
+          sh -s -- --remove < get.sh
+          test ! -e "$HOME/.local/bin/demuse"
+
   release:
-    needs: [try, linux]
+    needs: [try, linux, linux-try]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:

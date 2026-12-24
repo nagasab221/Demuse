@@ -19,6 +19,19 @@ pub const TO_TRASH: &str = "Move to trash";
 /// What gets the programs that videos need.
 pub const INSTALL: &str = "sudo pacman -S --needed yt-dlp ffmpeg deno python-curl_cffi";
 
+/// The OpenSSL that's built into the package looks for certificates where the
+/// system has them that it was built on. Others have them elsewhere. Has to be
+/// called before there are threads.
+pub fn certificates() {
+    if option_env!("DEMUSE_STATIC_SSL").is_none() || std::env::var_os("SSL_CERT_FILE").is_some() {
+        return;
+    }
+    let known = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem", "/etc/ssl/ca-bundle.pem"];
+    if let Some(f) = known.iter().find(|f| Path::new(f).is_file()) {
+        std::env::set_var("SSL_CERT_FILE", f);
+    }
+}
+
 // ── Places ───────────────────────────────────────────────────────────────────
 
 pub fn home() -> Option<PathBuf> {

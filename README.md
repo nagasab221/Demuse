@@ -138,7 +138,7 @@ Both install for your user only, without an administrator or root. More about
 ## More about Linux
 
 The one line downloads the finished program into `~/.local/bin` and adds it to the app
-menu. The same line updates it. It needs glibc 2.35 and OpenSSL 3 or newer, which
+menu. The same line updates it. It needs glibc 2.35 or newer, which
 Ubuntu 22.04, Debian 12 and everything since have. To take it off again, put
 `-s -- --remove` after `sh`; the list and the settings stay.
 

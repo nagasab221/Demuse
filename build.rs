@@ -9,6 +9,7 @@ const VERSION: &str = "2.1.3";
 fn main() {
     println!("cargo:rerun-if-changed=native/torrent.cpp");
     println!("cargo:rerun-if-env-changed=DEMUSE_NATIVE");
+    println!("cargo:rerun-if-env-changed=DEMUSE_STATIC_SSL");
     let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|o| o == "windows");
     let cache = || std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")).join("demuse-build");
     let base = std::env::var_os("DEMUSE_NATIVE").map(PathBuf::from).unwrap_or_else(cache).join(if windows { "windows" } else { "" });
@@ -52,8 +53,14 @@ fn main() {
         }
         about(&base);
     } else {
+        // For other computers it's built in: which one they have differs.
+        let ours = std::env::var("DEMUSE_STATIC_SSL").ok();
+        if let Some(dir) = &ours {
+            println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-env=DEMUSE_STATIC_SSL=1");
+        }
         for l in ["ssl", "crypto"] {
-            println!("cargo:rustc-link-lib=dylib={l}");
+            println!("cargo:rustc-link-lib={}={l}", if ours.is_some() { "static" } else { "dylib" });
         }
     }
 }

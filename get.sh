@@ -43,7 +43,7 @@ main() {
     fi
     mkdir "$dir/new"
     tar -xzf "$dir/d.tar.gz" -C "$dir/new" --strip-components=1 || fail "The download is damaged. Try again."
-    "$dir/new/demuse" help >/dev/null 2>&1 || fail "Demuse doesn't start on this system. It needs glibc 2.35 and OpenSSL 3, or newer (such as Ubuntu 22.04 or Debian 12)."
+    "$dir/new/demuse" help >/dev/null 2>&1 || fail "Demuse doesn't start on this system. It needs glibc 2.35 or newer (such as Ubuntu 22.04 or Debian 12)."
     "$dir/new/demuse" install
 
     # What Demuse uses, but doesn't bring along.
