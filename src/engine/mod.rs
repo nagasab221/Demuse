@@ -815,7 +815,13 @@ impl Engine {
         spawn("cleaner", move || {
             for it in gone {
                 if it.e.status != Status::Done {
-                    let _ = fs::remove_file(&it.e.part);
+                    // Virus scanners hold on to new files for a moment.
+                    for wait in [50, 200, 800, 3000, 0] {
+                        match fs::remove_file(&it.e.part) {
+                            Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(wait)),
+                            _ => break,
+                        }
+                    }
                     me.lock().cleaning.remove(&it.e.part);
                 }
                 me.store.drop_progress(it.e.id);

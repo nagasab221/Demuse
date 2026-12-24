@@ -497,8 +497,11 @@ fn expired_links_bad_checksums_and_removal() {
     e.resume(&[bad.id]);
     wait(&e, 20, "a retry", |v| v.rows.iter().any(|r| r.id == bad.id && r.done > 0 && r.status == Status::Active));
     e.remove(&[bad.id]);
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(!b.out().join("Test share/bad.bin.part").exists());
+    let t = Instant::now();
+    while b.out().join("Test share/bad.bin.part").exists() {
+        assert!(t.elapsed() < Duration::from_secs(8), "left behind");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert_eq!(e.view().rows.len(), 1);
     e.shutdown();
 }

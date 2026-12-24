@@ -32,10 +32,10 @@ if ((Get-FileHash mesa.7z).Hash -ne "C84F03AB5732298821E9D72C9D459F5301A1F1A98CE
 foreach ($d in $app, $Tests) { Copy-Item mesa\x64\opengl32.dll, mesa\x64\libgallium_wgl.dll $d }
 $env:GALLIUM_DRIVER = "llvmpipe"
 
-# The tests, side by side. Those that look at the clock come after the ones that
-# keep the whole machine busy.
+# The tests. Those that look at the clock don't share the machine with those that
+# keep it busy, nor with each other.
 $env:PATH = "$app\tools;$env:PATH"
-foreach ($group in @("lib", "engine", "files", "unpack", "login", "proxy"), @("torrents", "videos")) {
+foreach ($group in @("lib", "unpack", "login"), @("engine", "proxy"), @("files"), @("torrents"), @("videos")) {
     $runs = foreach ($t in $group) {
         @{ name = $t; p = Start-Process "$Tests\$t.exe" -WorkingDirectory $Tests -PassThru -NoNewWindow -RedirectStandardOutput "$out\test-$t.txt" -RedirectStandardError "$out\test-$t.err.txt" }
     }
