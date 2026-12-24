@@ -133,7 +133,8 @@ jobs:
           eval "$(dbus-launch --sh-syntax)"
           # The engine for torrents starts with the first one.
           strace -f -e trace=openat -o files.txt "$HOME/.local/bin/demuse" "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Test" > log.txt 2>&1 & sleep 10
-          certificates() { grep -E "(ca-certificates.crt|ca-bundle.crt|cert.pem).*= [0-9]" files.txt | head -n1 | grep .; }
+          # With several threads, the result may be on a line of its own.
+          certificates() { grep -E "ca-certificates.crt|ca-bundle.crt|cert.pem" files.txt | grep -v ENOENT | head -n1 | grep .; }
           for i in $(seq 40); do certificates >/dev/null && break; sleep 2; done
           cat log.txt
           xwininfo -root -tree | grep -i demuse

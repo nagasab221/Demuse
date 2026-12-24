@@ -84,7 +84,8 @@ impl Demuse {
         loop {
             let r = self.row(id);
             if f(&r) { return r }
-            assert!(t.elapsed() < Duration::from_secs(20), "{what}: {r:?}, {:?}, port {}, {:?}", self.t.detail(id, Part::Peers).peers, self.t.view().port, self.t.view().deaf);
+            // After a first try that failed, libtorrent waits a minute.
+            assert!(t.elapsed() < Duration::from_secs(90), "{what}: {r:?}, {:?}, port {}, {:?}", self.t.detail(id, Part::Peers).peers, self.t.view().port, self.t.view().deaf);
             std::thread::sleep(Duration::from_millis(40));
         }
     }
