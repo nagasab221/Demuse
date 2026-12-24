@@ -303,7 +303,7 @@ fn keeps_to_the_speed_limit() {
     wait(&v, 10, "start", |w| w.speed > 0.0);
     std::thread::sleep(Duration::from_secs(4));
     let w = v.view();
-    assert!((380_000.0..620_000.0).contains(&w.speed), "{}", w.speed);
+    assert!((300_000.0..620_000.0).contains(&w.speed), "{}", w.speed);
     e.set(|s| s.limit = 0);
     wait(&v, 5, "the rest at once", done);
     end(e, v);

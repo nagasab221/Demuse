@@ -131,7 +131,8 @@ jobs:
           Xvfb :9 -screen 0 1280x800x24 & sleep 2
           export DISPLAY=:9 LIBGL_ALWAYS_SOFTWARE=1
           eval "$(dbus-launch --sh-syntax)"
-          strace -f -e trace=openat -o files.txt "$HOME/.local/bin/demuse" > log.txt 2>&1 & sleep 20
+          # The engine for torrents starts with the first one.
+          strace -f -e trace=openat -o files.txt "$HOME/.local/bin/demuse" "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Test" > log.txt 2>&1 & sleep 20
           cat log.txt
           xwininfo -root -tree | grep -i demuse
           grep -E "(ca-certificates.crt|ca-bundle.crt|cert.pem).*= [0-9]" files.txt | head -n1 | grep .

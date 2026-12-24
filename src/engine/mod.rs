@@ -1569,6 +1569,10 @@ pub(crate) fn place(part: &Path, target: &Path) -> io::Result<PathBuf> {
         fs::create_dir_all(d)?;
     }
     let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // One at a time: two that finish together would both find the name free, and
+    // the second would replace the first.
+    static MOVING: Mutex<()> = Mutex::new(());
+    let _one = MOVING.lock().unwrap_or_else(|p| p.into_inner());
     let mut to = target.to_path_buf();
     let mut n = 2;
     while to.exists() {
@@ -1649,6 +1653,32 @@ mod tests {
         drop(drive);
         e.shutdown();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn those_that_finish_together_dont_replace_each_other() {
+        let d = std::env::temp_dir().join(format!("demuse-place-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        for round in 0..30 {
+            let to = d.join(format!("{round}/Same.mp4"));
+            let start = std::sync::Barrier::new(8);
+            let mut all: Vec<PathBuf> = std::thread::scope(|s| {
+                let one = |n: usize| {
+                    let part = d.join(format!("{round}-{n}.part"));
+                    fs::write(&part, n.to_string()).unwrap();
+                    start.wait();
+                    place(&part, &to).unwrap()
+                };
+                let runs: Vec<_> = (0..8).map(|n| s.spawn(move || one(n))).collect();
+                runs.into_iter().map(|r| r.join().unwrap()).collect()
+            });
+            let mut what: Vec<String> = all.iter().map(|f| fs::read_to_string(f).unwrap_or_default()).collect();
+            what.sort();
+            all.sort();
+            all.dedup();
+            assert_eq!((all.len(), what.concat().as_str()), (8, "01234567"), "round {round}");
+        }
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
