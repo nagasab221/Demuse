@@ -1,13 +1,14 @@
-# Builds the installer for Windows and tries everything on a real Windows.
-# Runs when asked to (Actions, Windows, Run workflow) and for a new version tag,
-# which also puts the installer into a release.
+# Builds the installer for Windows and tries everything on a real Windows, and
+# builds the package for Linux that get.sh installs. Runs when asked to (Actions,
+# Windows, Run workflow) and for a new version tag, which also puts both into a
+# release.
 name: Windows
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: windows-${{ github.ref }}
   cancel-in-progress: true
@@ -70,15 +71,53 @@ jobs:
           path: out
           retention-days: 7
 
+  linux:
+    # An old one, so that it runs on newer ones too.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq libboost-dev libssl-dev cmake
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/demuse-build
+          key: linux-22.04-${{ hashFiles('scripts/torrent-engine.sh') }}
+      - run: ./scripts/linux.sh
+      - name: Install and remove it
+        run: |
+          ldd target/release/demuse
+          export HOME="$(mktemp -d)"
+          export DEMUSE_FILE="$(ls "$PWD"/target/linux/demuse-*.tar.gz)"
+          sh < get.sh
+          "$HOME/.local/bin/demuse" help
+          test -f "$HOME/.local/share/applications/demuse.desktop"
+          sh -s -- --remove < get.sh
+          test ! -e "$HOME/.local/bin/demuse"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: target/linux/demuse-*.tar.gz
+          compression-level: 0
+          retention-days: 14
+
   release:
-    needs: try
+    needs: [try, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: installer
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Demuse ${GITHUB_REF_NAME#v}" --generate-notes Demuse-Setup-*.exe
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Demuse ${GITHUB_REF_NAME#v}" --generate-notes Demuse-Setup-*.exe demuse-*-linux-x86_64.tar.gz

@@ -3,6 +3,7 @@ name = "demuse"
 version = "0.1.0"
 edition = "2021"
 description = "Demuse: a compact download manager for files, videos and MEGA"
+license = "MIT"
 publish = false
 
 [features]

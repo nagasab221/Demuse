@@ -97,6 +97,10 @@ and has these built in:
 
 libtorrent  https://github.com/arvidn/libtorrent   BSD, see libtorrent.txt
 OpenSSL     https://www.openssl.org                Apache 2.0, see OpenSSL.txt
+libdatachannel  https://github.com/paullouisageneau/libdatachannel  MPL 2.0
+libjuice    https://github.com/paullouisageneau/libjuice            MPL 2.0
+usrsctp     https://github.com/sctplab/usrsctp     BSD
+Boost       https://www.boost.org                  Boost Software License
 T
     rm -rf unpacked; touch tools.done
 fi

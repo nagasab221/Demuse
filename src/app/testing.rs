@@ -94,15 +94,15 @@ pub fn demo_videos() -> crate::video::View {
     const MB: u64 = 1 << 20;
     let set = Some((90, "MIT 6.034 Artificial Intelligence, Fall 2010".to_string()));
     let samples = [
-        ("Drugs of Abuse (Mechanism, Intoxication, Withdrawal, & Associations)", "Dirty Medicine", "YouTube", Status::Active, 45, 98, 1_270_000.0, None, None),
+        ("Caminandes 3: Llamigos", "Blender Studio", "YouTube", Status::Active, 45, 98, 1_270_000.0, None, None),
         ("1. Introduction and Scope", "MIT OpenCourseWare", "YouTube", Status::Checking, 140, 140, 0.0, None, set.clone()),
-        ("2. Reasoning: Goal Trees and Problem Solving, with a title that goes on for much longer than there is any room for in this list", "MIT OpenCourseWare", "YouTube", Status::Active, 0, 0, 0.0, None, set.clone()),
+        ("2. Reasoning: Goal Trees and Problem Solving, with the questions from the audience and a look at what the next lecture is going to be about", "MIT OpenCourseWare", "YouTube", Status::Active, 0, 0, 0.0, None, set.clone()),
         ("3. Reasoning: Goal Trees and Rule-Based Expert Systems", "MIT OpenCourseWare", "YouTube", Status::Queued, 0, 0, 0.0, None, set.clone()),
         ("4. Search: Depth-First, Hill Climbing, Beam", "MIT OpenCourseWare", "YouTube", Status::Done, 131, 131, 0.0, None, set),
-        ("A clip", "someone", "Instagram", Status::Queued, 3, 12, 0.0, Some("Can't reach the site"), None),
-        ("Paused one", "r/videos", "Reddit", Status::Paused, 20, 61, 0.0, None, None),
-        ("Members only", "Someone", "YouTube", Status::Failed, 0, 0, 0.0, Some("Needs a login. Turn on “Use my browser's login” in the settings"), None),
-        ("Song", "Artist", "SoundCloud", Status::Done, 5, 5, 0.0, None, None),
+        ("Sunrise over the harbour", "harbour.views", "Instagram", Status::Queued, 3, 12, 0.0, Some("Can't reach the site"), None),
+        ("How a mechanical watch works", "r/videos", "Reddit", Status::Paused, 20, 61, 0.0, None, None),
+        ("Behind the scenes, for members", "Blender Studio", "YouTube", Status::Failed, 0, 0, 0.0, Some("Needs a login. Turn on “Use my browser's login” in the settings"), None),
+        ("Morning walk", "Field Notes", "SoundCloud", Status::Done, 5, 5, 0.0, None, None),
     ];
     let rows = samples.into_iter().enumerate().map(|(i, s)| Row {
         speed: s.6, again: (i == 5).then_some(12), synced: (i == 1).then_some(42),
@@ -122,8 +122,8 @@ pub fn demo_files() -> crate::web::View {
     let drive = "https://drive.google.com/file/d/abcdefghijklmnopqrstuvwxyz/view";
     let samples = [
         ("debian-13.2.0-amd64-netinst.iso", "https://cdimage.debian.org/x.iso", Status::Active, 412, 783, 1_040_000.0, None, None),
-        ("Dataset of something with a very long name that has no chance of fitting into this row at all, final version.tar.zst", "https://data.example.org/x", Status::Active, 300, 2210, 236_000.0, None, None),
-        ("Old server.bin", "https://old.example.com/x", Status::Active, 80, 200, 90_000.0, None, None),
+        ("Common Voice, recordings of spoken English with all transcripts, checked and sorted by speaker, December edition.tar.zst", "https://data.example.org/x", Status::Active, 300, 2210, 236_000.0, None, None),
+        ("Router firmware 24.10.bin", "https://old.example.com/x", Status::Active, 80, 200, 90_000.0, None, None),
         ("Slides.pptx", drive, Status::Checking, 48, 48, 0.0, None, set.clone()),
         ("Lecture 2.mp4", drive, Status::Queued, 0, 731, 0.0, None, set),
         ("game-setup.exe", "https://cdn.example.net/x", Status::Failed, 5120, 8120, 0.0, Some("This link has stopped working. Paste a new one to continue"), None),
@@ -159,14 +159,14 @@ pub fn demo_torrents() -> crate::torrent::View {
     let samples = [
         ("Sintel (2010) 4K", Status::Active, 1312, 2890, 1_050_000.0, 84_000.0, 41, 58, true, false),
         ("debian-13.2.0-amd64-DVD-1.iso", Status::Active, 210, 3790, 226_000.0, 12_000.0, 12, 14, false, false),
-        ("Some magnet link", Status::Active, 0, 0, 0.0, 0.0, 0, 3, false, false),
-        ("A collection of public domain books with a very long name that can't fit into one line of this list, volumes 1 to 90", Status::Queued, 0, 8100, 0.0, 0.0, 0, 0, false, false),
-        ("Checked again", Status::Checking, 700, 700, 0.0, 0.0, 0, 0, false, false),
-        ("Paused one", Status::Paused, 81, 300, 0.0, 0.0, 0, 0, false, false),
-        ("Broken one", Status::Failed, 12, 4000, 0.0, 0.0, 0, 0, false, false),
+        ("Tears of Steel (2012) 4K", Status::Active, 0, 0, 0.0, 0.0, 0, 3, false, false),
+        ("Public domain classics in EPUB with covers and illustrations, collected and proofread by volunteers, volumes 1 to 90", Status::Queued, 0, 8100, 0.0, 0.0, 0, 0, false, false),
+        ("Cosmos Laundromat (2015)", Status::Checking, 700, 700, 0.0, 0.0, 0, 0, false, false),
+        ("Librivox, short stories", Status::Paused, 81, 300, 0.0, 0.0, 0, 0, false, false),
+        ("Open map tiles, Europe", Status::Failed, 12, 4000, 0.0, 0.0, 0, 0, false, false),
         ("Big Buck Bunny", Status::Done, 691, 691, 0.0, 311_000.0, 0, 6, true, false),
         ("Free game assets", Status::Done, 1500, 1500, 0.0, 0.0, 0, 0, false, true),
-        ("Extracted already", Status::Done, 420, 420, 0.0, 0.0, 0, 0, false, true),
+        ("Free icon set", Status::Done, 420, 420, 0.0, 0.0, 0, 0, false, true),
     ];
     let rows = samples.into_iter().enumerate().map(|(i, s)| Row {
         speed: s.4, up: s.5, again: None, running: s.1 == Status::Active || i == 7, alone: false, film: s.8, packed: s.9,
