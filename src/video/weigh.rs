@@ -92,7 +92,9 @@ pub fn weigh(link: &str, over: &AtomicBool, tell: &(dyn Fn(u64, bool) + Sync)) -
                     sizes[*i] = Some(size);
                     if !told.load(Ordering::Relaxed) && first < n && order[..first].iter().all(|i| sizes[*i].is_some()) {
                         told.store(true, Ordering::Relaxed);
-                        tell(known + guess(&all, &sizes), false);
+                        // Of the others, those there are by now are the first ones.
+                        let spread = order[..first].iter().filter_map(|i| Some((all[*i].1, sizes[*i]?)));
+                        tell(known + guess(&all, spread), false);
                     }
                 }
             });
@@ -106,10 +108,10 @@ pub fn weigh(link: &str, over: &AtomicBool, tell: &(dyn Fn(u64, bool) + Sync)) -
     told.into_inner()
 }
 
-/// What all weigh, going by those that were asked.
-fn guess(all: &[(Url, f64)], sizes: &[Option<u64>]) -> u64 {
+/// What all weigh, going by some of them: how long each lasts, and its size.
+fn guess(all: &[(Url, f64)], some: impl Iterator<Item = (f64, u64)>) -> u64 {
     let (mut bytes, mut secs) = (0, 0.0);
-    for (s, n) in all.iter().zip(sizes).filter_map(|(p, n)| Some((p.1, (*n)?))) {
+    for (s, n) in some {
         bytes += n;
         secs += s;
     }
@@ -170,7 +172,7 @@ mod tests {
         let all: Vec<(Url, f64)> = (0..400).map(|_| (u.clone(), 10.0)).collect();
         let size = |i: usize| if i < 40 { 2_500_000 } else { 6_000_000 + (i as u64 * 37 % 11) * 50_000 };
         let sum: u64 = (0..400).map(size).sum();
-        let asked: Vec<Option<u64>> = (0..400).map(|i| (i % 12 == 6).then(|| size(i))).collect();
-        assert!(guess(&all, &asked).abs_diff(sum) < sum / 25);
+        let asked = (0..400).filter(|i| i % 12 == 6).map(|i| (10.0, size(i)));
+        assert!(guess(&all, asked).abs_diff(sum) < sum / 25);
     }
 }

@@ -51,6 +51,9 @@ fn server(rate: u64, fail_first: usize) -> (String, Arc<AtomicUsize>) {
                     // By the clock, as a busy Windows wakes up late every time.
                     if rate > 0 { std::thread::sleep(Duration::from_secs_f64((all - left) as f64 / rate as f64).saturating_sub(start.elapsed())) }
                 }
+                // Closing right away could take what's still on its way with it.
+                let _ = out.shutdown(std::net::Shutdown::Write);
+                let _ = r.read_line(&mut String::new());
                 Some(())
             });
         }

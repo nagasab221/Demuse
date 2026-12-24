@@ -88,7 +88,12 @@ impl Relay {
             let _ = to.shutdown(Shutdown::Both);
         });
         let (mut buf, limiter, mut small) = (vec![0u8; 32 * 1024], self.eng.limiter(), false);
-        while let Ok(n @ 1..) = up.read(&mut buf[..limiter.step()]) {
+        let mut whole = false;
+        while let Ok(n) = up.read(&mut buf[..limiter.step()]) {
+            if n == 0 {
+                whole = true;
+                break;
+            }
             meter.received.fetch_add(n as u64, Ordering::Relaxed);
             if limiter.snail() != small {
                 small = !small;
@@ -102,7 +107,9 @@ impl Relay {
                 break;
             }
         }
-        let _ = (s.shutdown(Shutdown::Both), up.shutdown(Shutdown::Both));
+        // What yt-dlp hasn't read yet may be lost if its side is closed as well;
+        // it does that itself once it has everything.
+        let _ = (s.shutdown(if whole { Shutdown::Write } else { Shutdown::Both }), up.shutdown(Shutdown::Both));
         Ok(())
     }
 }
