@@ -80,14 +80,16 @@ $env:DEMUSE_DATA = "$out\data2"; $env:DEMUSE_SHOTS = "$out"; $env:DEMUSE_VERSION
 $env:DEMUSE_UPDATES = $from; $env:DEMUSE_UPDATE_KEY = (Get-Content "$from\key.txt").Trim()
 New-Item -ItemType Directory -Force "$out\data2" | Out-Null
 '{"torrent_asked": true}' | Set-Content "$out\data2\settings.json"
+# The installer runs the new demuse.exe for a moment too, so it has to be done.
+function Updated { !(Get-Process "Demuse-Setup*" -ErrorAction Ignore) -and (Running) -eq 1 -and (Get-FileHash "$app\demuse.exe").Hash -eq $want }
 foreach ($how in "program", "installer") {
     Copy-Item "$Tests\window.exe" "$app\demuse.exe" -Force
     if ($how -eq "installer") { "older" | Set-Content "$app\tools\set.txt" }
     $env:DEMUSE_SCRIPT = "size 980 640;wait 9000;click 694 20;wait 800;shot update-$how;click 657 368;wait 60000;quit"
     $old = Start-Process "$app\demuse.exe" -PassThru; $null = $old.Handle
     $over = $old.WaitForExit(50000)
-    for ($i = 0; $i -lt 80 -and !((Running) -eq 1 -and (Get-FileHash "$app\demuse.exe").Hash -eq $want); $i++) { Start-Sleep -Milliseconds 500 }
-    Check "it updates itself ($how)" ($over -and (Running) -eq 1 -and (Get-FileHash "$app\demuse.exe").Hash -eq $want)
+    for ($i = 0; $i -lt 80 -and !(Updated); $i++) { Start-Sleep -Milliseconds 500 }
+    Check "it updates itself ($how)" ($over -and (Updated))
     Check "the other programs fit ($how)" ((Get-Content "$app\tools\set.txt") -notmatch "older")
     # It tidies up a few seconds after its start.
     Start-Sleep 9; Picture "updated-$how"
