@@ -191,7 +191,7 @@ struct Inner {
     last_net_check: Option<Instant>,
     /// Failures since data last arrived.
     misses: usize,
-    samples: VecDeque<(Instant, u64)>,
+    gauge: crate::pace::Gauge,
     history: VecDeque<f32>,
     speed: f64,
     save_queue: bool,
@@ -505,7 +505,7 @@ impl Engine {
                 checking_net: false,
                 last_net_check: None,
                 misses: 0,
-                samples: VecDeque::new(),
+                gauge: Default::default(),
                 history: VecDeque::new(),
                 speed: 0.0,
                 save_queue: converted,
@@ -1401,13 +1401,7 @@ impl Engine {
         g.mega.pool.sample(secs);
         g.peers.pool.sample(secs);
         let total = self.received.load(Ordering::Relaxed);
-        g.samples.push_back((now, total));
-        while g.samples.len() > 2 && now.duration_since(g.samples[0].0) > Duration::from_secs(3) {
-            g.samples.pop_front();
-        }
-        let (t0, b0) = g.samples[0];
-        let span = now.duration_since(t0).as_secs_f64();
-        g.speed = if span > 0.0 { (total - b0) as f64 / span } else { 0.0 };
+        g.speed = g.gauge.add(now, total);
         let s = g.speed as f32;
         g.history.push_back(s);
         while g.history.len() > 120 {

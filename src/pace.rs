@@ -2,6 +2,7 @@
 //! however small, and an archive says beforehand how much there is of both.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// What a file is taken to cost, in seconds, until it's known better.
 const FILE: f64 = 0.001;
@@ -82,9 +83,58 @@ impl Pace {
     }
 }
 
+/// A download's speed the way it's shown: over long enough that a proxy that
+/// comes or goes doesn't make it jump, but quick to start and to stop.
+#[derive(Default)]
+pub struct Gauge {
+    seen: VecDeque<(Instant, u64)>,
+    speed: f64,
+}
+
+impl Gauge {
+    const OVER: Duration = Duration::from_secs(8);
+    const STILL: Duration = Duration::from_secs(3);
+
+    /// `total` has come in all until `now`.
+    pub fn add(&mut self, now: Instant, total: u64) -> f64 {
+        let s = &mut self.seen;
+        // Before it started doesn't count.
+        if self.speed == 0.0 && s.back().is_some_and(|b| b.1 != total) {
+            s.drain(..s.len() - 1);
+        }
+        s.push_back((now, total));
+        while s.len() > 2 && now.duration_since(s[0].0) > Self::OVER {
+            s.pop_front();
+        }
+        let still = s.iter().rev().take_while(|x| x.1 == total).last().is_none_or(|x| now.duration_since(x.0) >= Self::STILL);
+        let (from, had) = s[0];
+        let span = now.duration_since(from).as_secs_f64();
+        self.speed = if still || span <= 0.0 { 0.0 } else { total.saturating_sub(had) as f64 / span };
+        self.speed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shown_speed_is_steady_and_quick() {
+        let (mut g, from) = (Gauge::default(), Instant::now());
+        let (mut at, mut total) = (0, 0);
+        let mut tick = |bytes: u64| { at += 500; total += bytes; g.add(from + Duration::from_millis(at), total) };
+        for _ in 0..20 { assert_eq!(tick(0), 0.0) }
+        assert!((tick(500_000) - 1e6).abs() < 1.0, "the wait before doesn't count");
+        // As free proxies do it.
+        let all: Vec<f64> = (0..40).map(|i| tick([700_000, 100_000, 900_000, 300_000][i % 4])).skip(16).collect();
+        let (low, high) = all.iter().fold((f64::MAX, 0f64), |(l, h), s| (l.min(*s), h.max(*s)));
+        assert!(low > 850_000.0 && high < 1_150_000.0, "{low} {high}");
+        // A gap of two seconds isn't the end, and three are.
+        for _ in 0..4 { assert!(tick(0) > 0.0) }
+        tick(0);
+        assert_eq!((tick(0), tick(0)), (0.0, 0.0));
+        assert!(tick(500_000) > 900_000.0, "and on it goes");
+    }
 
     /// Plays an extraction of these files on a disk with these costs, and says
     /// how far off the time left was at each fifth of the way.

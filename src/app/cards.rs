@@ -241,7 +241,13 @@ impl Cards {
 
     fn part_of(&self, rows: &[&Card], whole: f64) -> f64 {
         let all: f64 = self.rows.iter().map(|r| r.speed).sum();
-        if all > 0.0 { whole * rows.iter().map(|r| r.speed).sum::<f64>() / all } else { 0.0 }
+        if all > 0.0 {
+            return whole * rows.iter().map(|r| r.speed).sum::<f64>() / all;
+        }
+        // The next file has only just begun, and has no speed of its own yet.
+        let on = |r: &Card| r.is(Status::Active);
+        let n = self.rows.iter().filter(|r| on(r)).count();
+        if n > 0 { whole * rows.iter().filter(|r| on(r)).count() as f64 / n as f64 } else { 0.0 }
     }
 }
 
@@ -850,4 +856,22 @@ pub(super) fn doable(all: &[Cards; 4], rows: &[&Card]) -> Vec<(&'static str, Do,
         (true, if all_done { "Take off the list" } else { "Remove" }, Do::Remove, Mark::Key("Del")),
         (all_done && some(&|r| !r.gone), crate::sys::TO_TRASH, Do::Trash, Mark::None),
     ].into_iter().filter(|x| x.0).map(|x| (x.1, x.2, x.3)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_speed_stays_between_two_files() {
+        let card = |status, speed| Card { side: Side::Mega, status: Some(status), speed, ..Default::default() };
+        let all = |rows| Cards { side: Side::Mega, rows, speed: 900.0, average: 800.0, history: vec![], paused: false, up: 0.0 };
+        let of = |c: &Cards| c.speed_of(&c.rows.iter().collect::<Vec<_>>());
+        // One is done, and the next has only just begun.
+        let c = all(vec![card(Status::Done, 0.0), card(Status::Active, 0.0), card(Status::Queued, 0.0)]);
+        assert_eq!((of(&c), c.speed_of(&[&c.rows[0]])), (900.0, 0.0));
+        let c = all(vec![card(Status::Active, 1.0), card(Status::Active, 2.0)]);
+        assert_eq!((of(&c), c.speed_of(&[&c.rows[0]])), (900.0, 300.0));
+        assert_eq!(of(&all(vec![card(Status::Done, 0.0)])), 0.0);
+    }
 }

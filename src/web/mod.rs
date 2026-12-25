@@ -229,7 +229,7 @@ struct Inner {
     fresh: HashMap<u64, (Instant, Source)>,
     /// What came along with links from the browser, the latest last.
     passes: Vec<(String, Pass)>,
-    samples: VecDeque<(Instant, u64)>,
+    gauge: crate::pace::Gauge,
     received: u64,
     history: VecDeque<f32>,
     speed: f64,
@@ -292,7 +292,7 @@ impl Files {
                 jobs: jobs.into_iter().map(Slot::new).collect(),
                 busy: HashSet::new(),
                 fresh: HashMap::new(),
-                samples: VecDeque::new(),
+                gauge: Default::default(),
                 received: 0,
                 history: VecDeque::new(),
                 speed: 0.0,
@@ -827,13 +827,7 @@ impl Files {
             s.j.took += (secs * 1000.0) as u64;
             s.speed = s.speed * 0.7 + new as f64 / secs * 0.3;
         }
-        g.samples.push_back((now, g.received));
-        while g.samples.len() > 2 && now.duration_since(g.samples[0].0) > Duration::from_secs(3) {
-            g.samples.pop_front();
-        }
-        let (t0, b0) = g.samples[0];
-        let span = now.duration_since(t0).as_secs_f64();
-        g.speed = if span > 0.0 { (g.received - b0) as f64 / span } else { 0.0 };
+        g.speed = g.gauge.add(now, g.received);
         g.history.push_back(g.speed as f32);
         while g.history.len() > 120 {
             g.history.pop_front();

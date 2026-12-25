@@ -227,7 +227,7 @@ struct Inner {
     next_id: u64,
     /// Work folders still in use by a yt-dlp that's stopping, or being deleted.
     busy: HashSet<PathBuf>,
-    samples: VecDeque<(Instant, u64)>,
+    gauge: crate::pace::Gauge,
     received: u64,
     history: VecDeque<f32>,
     speed: f64,
@@ -325,7 +325,7 @@ impl Videos {
                 next_id: jobs.iter().flat_map(|j| [j.id, j.set.as_ref().map_or(0, |s| s.0)]).max().unwrap_or(0) + 1,
                 jobs: jobs.into_iter().map(|j| Slot { j, run: None, sampled: 0, speed: 0.0, tries: 0, after: None }).collect(),
                 busy: HashSet::new(),
-                samples: VecDeque::new(),
+                gauge: Default::default(),
                 received: 0,
                 history: VecDeque::new(),
                 speed: 0.0,
@@ -711,13 +711,7 @@ impl Videos {
                 s.speed = 0.0;
             }
         }
-        g.samples.push_back((now, g.received));
-        while g.samples.len() > 2 && now.duration_since(g.samples[0].0) > Duration::from_secs(3) {
-            g.samples.pop_front();
-        }
-        let (t0, b0) = g.samples[0];
-        let span = now.duration_since(t0).as_secs_f64();
-        g.speed = if span > 0.0 { (g.received - b0) as f64 / span } else { 0.0 };
+        g.speed = g.gauge.add(now, g.received);
         g.history.push_back(g.speed as f32);
         while g.history.len() > 120 {
             g.history.pop_front();
