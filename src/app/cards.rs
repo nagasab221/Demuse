@@ -1,7 +1,7 @@
 //! Downloads as the list sees them. Files, videos, MEGA and torrents all
 //! become a [`Card`], and what belongs together becomes one [`Line`].
 
-use super::list::{open_path, thousands};
+use super::list::{open_path, show_files, thousands};
 use super::*;
 use crate::order::{natural, Column, Sort};
 use crate::torrent;
@@ -684,6 +684,11 @@ impl App {
     }
 
     fn open_folder(&self, rows: &[&Card]) {
+        // Before a download is done, a file of its name would be another one.
+        let files: Option<Vec<PathBuf>> = rows.iter().map(|r| self.where_it_is(r).filter(|_| r.is(Status::Done))).collect();
+        if files.is_some_and(show_files) {
+            return;
+        }
         let mut at: Option<PathBuf> = None;
         for r in rows {
             let here = match self.where_it_is(r) {

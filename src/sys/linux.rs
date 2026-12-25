@@ -318,6 +318,48 @@ pub fn open(path: &Path) {
     }
 }
 
+/// Opens the folder that these files are in, with them highlighted. They have to
+/// be in the same one.
+pub fn show(files: Vec<PathBuf>) {
+    std::thread::spawn(move || {
+        // What file managers have agreed on for this. An argument can't be endless.
+        let mut list = String::from("array:string:");
+        for f in &files {
+            let link = link_to(f);
+            if list.len() + link.len() > 100_000 {
+                break;
+            }
+            if !list.ends_with(':') {
+                list.push(',');
+            }
+            list.push_str(&link);
+        }
+        let shown = Command::new("dbus-send")
+            .args(["--session", "--print-reply", "--dest=org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems", &list, "string:"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !shown.is_ok_and(|s| s.success()) {
+            if let Some(dir) = files.first().and_then(|f| f.parent()) {
+                open(dir);
+            }
+        }
+    });
+}
+
+/// A file:// link, without the commas that dbus-send would split it at.
+fn link_to(p: &Path) -> String {
+    let mut s = String::from("file://");
+    for b in p.as_os_str().as_bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'.' | b'_' | b'~' => s.push(*b as char),
+            b => s.push_str(&format!("%{b:02X}")),
+        }
+    }
+    s
+}
+
 /// Runs what the user typed, as a terminal would.
 pub fn shell(line: &str) -> Command {
     let mut c = Command::new("sh");
@@ -399,5 +441,10 @@ mod tests {
         assert!(install_on("ID='fedora'").starts_with("sudo dnf "));
         assert!(install_on("ID=nixos").starts_with("pipx "));
         assert!(install_on("").starts_with("pipx "));
+    }
+
+    #[test]
+    fn links_to_files_are_whole() {
+        assert_eq!(link_to(Path::new("/home/a/b, c%/\u{fc} #1.mp4")), "file:///home/a/b%2C%20c%25/%C3%BC%20%231.mp4");
     }
 }

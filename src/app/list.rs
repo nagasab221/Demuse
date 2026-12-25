@@ -5,7 +5,7 @@ use super::*;
 use crate::order::{Column, Order, SortBy};
 use std::collections::HashSet;
 use std::hash::Hash;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) const ROW: f32 = 26.0;
 const HEAD: f32 = 24.0;
@@ -634,4 +634,15 @@ pub(super) fn thousands(n: usize) -> String {
 /// Opens a file or folder with whatever the desktop uses for it.
 pub(super) fn open_path(path: &Path) {
     crate::sys::open(path);
+}
+
+/// Opens the folder that these files are in, with them highlighted. False if
+/// they aren't all there, in the same one.
+pub(super) fn show_files(files: Vec<PathBuf>) -> bool {
+    let Some(dir) = files.first().and_then(|f| f.parent()) else { return false };
+    if !files.iter().all(|f| f.parent() == Some(dir) && f.is_file()) {
+        return false;
+    }
+    crate::sys::show(files);
+    true
 }

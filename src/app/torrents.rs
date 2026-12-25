@@ -2,7 +2,7 @@
 //! and a few questions.
 
 use super::pane::peers;
-use super::list::{backdrop, figure, open_path, write};
+use super::list::{backdrop, figure, open_path, show_files, write};
 use super::*;
 use crate::engine::store::{Encrypt, Share};
 use crate::torrent::meta::{prio_of, Info};
@@ -348,7 +348,9 @@ impl App {
                         Some(Did::Open(i)) if j.files.get(i).is_some_and(|n| *n >= info.files[i].size) => open_path(&j.dest.join(info.path(i, &j.names))),
                         Some(Did::Folder(i)) => {
                             let at = j.dest.join(info.path(i, &j.names));
-                            open_path(at.parent().filter(|d| d.is_dir()).unwrap_or(&j.dest));
+                            if !show_files(vec![at.clone()]) {
+                                open_path(at.parent().filter(|d| d.is_dir()).unwrap_or(&j.dest));
+                            }
                         }
                         Some(Did::Play(i)) => if let Err(e) = self.torrents.play(id, Some(i)) {
                             self.eng.notify(e);

@@ -14,7 +14,7 @@ use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Networking::WinSock as ws;
 use windows_sys::Win32::Storage::FileSystem::*;
-use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::*;
@@ -475,6 +475,35 @@ pub fn open(path: &Path) {
     let p = path.to_path_buf();
     // Takes a while when a program starts for it.
     std::thread::spawn(move || execute(&p, None));
+}
+
+/// Opens the folder that these files are in, with them highlighted. They have to
+/// be in the same one.
+pub fn show(files: Vec<PathBuf>) {
+    std::thread::spawn(move || {
+        let Some(dir) = files.first().and_then(|f| f.parent()) else { return };
+        if !highlight(dir, &files) {
+            execute(dir, None);
+        }
+    });
+}
+
+fn highlight(dir: &Path, files: &[PathBuf]) -> bool {
+    // Windows has names of its own for what's in folders.
+    let named = |p: &Path| Some(unsafe { ILCreateFromPathW(wide_path(p).as_ptr()) }).filter(|i| !i.is_null());
+    unsafe {
+        let com = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) >= 0;
+        let whole: Vec<_> = files.iter().filter_map(|f| named(f)).collect();
+        let names: Vec<_> = whole.iter().map(|i| ILFindLastID(*i).cast_const()).collect();
+        let at = named(dir);
+        // Without any names, it would highlight the folder in the one around it.
+        let ok = !names.is_empty() && at.is_some_and(|at| SHOpenFolderAndSelectItems(at, names.len() as u32, names.as_ptr(), 0) >= 0);
+        whole.into_iter().chain(at).for_each(|i| ILFree(i));
+        if com {
+            CoUninitialize();
+        }
+        ok
+    }
 }
 
 /// Opens a page of Windows' own settings.
