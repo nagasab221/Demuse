@@ -87,6 +87,18 @@ fn gone(f: &Path) -> io::Result<()> {
     }
 }
 
+/// Where the program is once it's installed.
+pub fn place() -> Option<PathBuf> {
+    let [bin, ..] = files();
+    bin.is_file().then_some(bin)
+}
+
+/// Takes the place of the one that's there, which may be running. This is how
+/// an older Demuse installs a newer one.
+pub fn over(_: &Path) -> io::Result<()> {
+    install()
+}
+
 pub fn install() -> io::Result<()> {
     let [bin, entry, icon] = files();
     for f in [&bin, &entry, &icon] {

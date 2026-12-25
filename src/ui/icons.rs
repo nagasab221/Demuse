@@ -146,17 +146,17 @@ pub fn paint_large(p: &Painter, c: Pos2, icon: Icon, k: f32, color: Color32) {
         Icon::Tick => line(&[(-4.0, 0.2), (-1.2, 3.0), (4.2, -3.2)]),
         Icon::Pause => {
             for x in [-2.8, 2.8] {
-                p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(2.6, 9.5)), 1, color);
+                p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0) * k, vec2(2.6, 9.5) * k), 1, color);
             }
         }
         Icon::Play => {
             p.add(Shape::convex_polygon(vec![c + vec2(-3.2, -5.0) * k, c + vec2(5.0, 0.0) * k, c + vec2(-3.2, 5.0) * k], color, Stroke::NONE));
         }
         Icon::Retry => {
-            let at = |a: f32| c + vec2(a.cos(), a.sin()) * 4.6;
+            let at = |a: f32| c + vec2(a.cos(), a.sin()) * 4.6 * k;
             p.add(Shape::line((0..=20).map(|i| at(-0.35 + i as f32 / 20.0 * TAU * 0.8)).collect(), s));
             let e = at(-0.35);
-            p.add(Shape::line(vec![e + vec2(-3.4, -0.2), e + vec2(0.4, 0.4), e + vec2(1.0, -3.5)], s));
+            p.add(Shape::line(vec![e + vec2(-3.4, -0.2) * k, e + vec2(0.4, 0.4) * k, e + vec2(1.0, -3.5) * k], s));
         }
         Icon::Top => {
             line(&[(-4.5, -5.0), (4.5, -5.0)]);

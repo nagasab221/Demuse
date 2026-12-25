@@ -623,7 +623,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "demuse"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64",
@@ -638,6 +638,7 @@ dependencies = [
  "md-5",
  "memmap2",
  "rfd",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

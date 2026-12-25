@@ -615,6 +615,9 @@ impl App {
             Some(Hit::Extract(id)) => if let Some(r) = of(id) {
                 self.act(ui.ctx(), all, &[r], Do::Extract);
             },
+            Some(Hit::Turn(id, t)) => if let Some(r) = of(id) {
+                self.act(ui.ctx(), all, &[r], t.does());
+            },
             None => {}
         }
         w::menu_at(ui.ctx(), "file-menu", &mut f.menu, new, 190.0, |ui| {

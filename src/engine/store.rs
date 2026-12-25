@@ -132,6 +132,8 @@ pub struct Settings {
     pub convert: Formats,
     /// How large everything in the window is, in percent.
     pub zoom: u32,
+    /// Looks for new versions by itself.
+    pub updates: bool,
 }
 
 /// The formats that files are converted into.
@@ -283,6 +285,7 @@ impl Default for Settings {
             kept: BTreeSet::new(),
             convert: Formats { video: Format::Mp4, sound: Format::Mp3, picture: Format::Jpg },
             zoom: 100,
+            updates: true,
         }
     }
 }

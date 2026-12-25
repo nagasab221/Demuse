@@ -29,6 +29,7 @@ Demuse, a downloader for videos and MEGA. The commands are for MEGA links
   demuse verify <link> <folder>  check downloaded files against MEGA's checksums
   demuse install                 add Demuse to the app menu
   demuse uninstall               remove it again
+  demuse --version               say which version this is
 ";
 
 fn list(text: &str) -> Result<Vec<Listing>, String> {

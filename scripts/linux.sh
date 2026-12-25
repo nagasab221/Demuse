@@ -26,5 +26,5 @@ Boost           https://www.boost.org                               Boost Softwa
 IBM Plex        https://github.com/IBM/plex                         OFL
 Noto Sans       https://github.com/notofonts                        OFL
 T
-tar -czf "$OUT/$NAME.tar.gz" -C "$OUT" "$NAME"
+tar --format=ustar -czf "$OUT/$NAME.tar.gz" -C "$OUT" "$NAME"
 ls -l "$OUT/$NAME.tar.gz"

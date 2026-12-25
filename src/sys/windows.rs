@@ -464,6 +464,28 @@ pub fn apart(c: &mut Command) -> io::Result<()> {
     c.creation_flags(CREATE_NO_WINDOW).spawn().map(|_| ())
 }
 
+/// Whom a program that was started by [`start_again`] has to wait for.
+const AFTER: &str = "DEMUSE_AFTER";
+
+/// Starts a program that begins once this one has ended.
+pub fn start_again(c: &mut Command) -> io::Result<()> {
+    apart(c.env(AFTER, std::process::id().to_string()))
+}
+
+/// Waits for the one that was there before. Has to be called before there are
+/// threads.
+pub fn wait_for_last() {
+    let Some(id) = std::env::var(AFTER).ok().and_then(|v| v.parse().ok()) else { return };
+    std::env::remove_var(AFTER);
+    unsafe {
+        let p = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+        if !p.is_null() {
+            WaitForSingleObject(p, 30_000);
+            CloseHandle(p);
+        }
+    }
+}
+
 fn execute(what: &Path, with: Option<&str>) -> bool {
     let (what, with) = (wide_path(what), with.map(wide));
     let r = unsafe { ShellExecuteW(null_mut(), null(), what.as_ptr(), with.as_ref().map_or(null(), |w| w.as_ptr()), null(), SW_SHOWNORMAL) };

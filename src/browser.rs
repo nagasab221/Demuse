@@ -132,7 +132,7 @@ fn pass_on(tag: &str, text: &str) -> bool {
     if sys::Door::tell(tag, text) {
         return true;
     }
-    let Ok(me) = std::env::current_exe() else { return false };
+    let Ok(me) = sys::me() else { return false };
     if sys::apart(std::process::Command::new(me).arg("--hidden")).is_err() {
         return false;
     }

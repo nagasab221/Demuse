@@ -33,6 +33,8 @@ pub enum Hit<K> {
     Menu(K, egui::Pos2),
     Open(K),
     Extract(K),
+    /// The button in place of its icon.
+    Turn(K, cards::Turn),
 }
 
 /// Where a table's columns are, which depends on its width.
@@ -76,7 +78,9 @@ impl App {
             }
             let tools = flat(&mut right, Icon::Tools, "Tools", false, true);
             self.tools_menu(&tools, p, v);
-            let mut left = ui.new_child(egui::UiBuilder::new().id_salt("top-left").max_rect(Rect::from_min_max(pos2(bar.left() + 37.0, bar.top()), pos2(tools.rect.left() - 4.0, bar.bottom()))).layout(Layout::left_to_right(Align::Center)));
+            self.update_button(&mut right, p);
+            let end = right.cursor().right();
+            let mut left = ui.new_child(egui::UiBuilder::new().id_salt("top-left").max_rect(Rect::from_min_max(pos2(bar.left() + 37.0, bar.top()), pos2(end - 4.0, bar.bottom()))).layout(Layout::left_to_right(Align::Center)));
             left.spacing_mut().item_spacing.x = 0.0;
             let tabs = [(Filter::All, "All"), (Filter::Active, "In progress"), (Filter::Waiting, "Waiting"), (Filter::Done, "Finished"), (Filter::Failed, "Failed")];
             let tabs = tabs.map(|(f, name)| (f, name, Some(lines.iter().filter(|l| l.is_in(f)).count()).filter(|n| *n > 0)));
@@ -180,6 +184,9 @@ impl App {
             },
             Some(Hit::Extract(k)) => if let Some(l) = of(k) {
                 self.act(ui.ctx(), all, &l.rows, Do::Extract);
+            },
+            Some(Hit::Turn(k, t)) => if let Some(l) = of(k) {
+                self.act(ui.ctx(), all, &l.rows, t.does());
             },
             None => {}
         }
@@ -486,7 +493,13 @@ pub fn row<K: Hash + Copy>(ui: &mut Ui, p: &Palette, c: &Cols, rect: Rect, key: 
     figure(ui, pos2(c.size, mid), l.size.clone(), p.sub);
 
     let mut x = c.left + indent;
-    icons::tile(ui.painter(), p, pos2(x + 9.0, mid), l.icon);
+    let at = pos2(x + 9.0, mid);
+    match l.turn {
+        Some(t) => if turn(ui, p, at, l.icon, t, over, id_of(&key)) {
+            hit = Some(Hit::Turn(key, t));
+        },
+        None => icons::tile(ui.painter(), p, at, l.icon),
+    }
     x += 26.0;
     if l.high {
         icons::paint(ui.painter(), pos2(x + 4.0, mid), Icon::High, p.accent);
@@ -540,7 +553,7 @@ pub(super) fn flat(ui: &mut Ui, icon: Icon, text: &str, on: bool, enabled: bool)
     let t = w::hover_t(ui, &r, enabled);
     ui.painter().rect_filled(rect, w::ROUND, if on { p.pill } else { p.pill.gamma_multiply(t) });
     let ink = if enabled { p.ink } else { p.faint.gamma_multiply(0.45) };
-    icons::paint_large(ui.painter(), pos2(rect.left() + 15.0, rect.center().y), icon, match icon { Icon::Gear => 0.78, Icon::Play => 0.8, _ => 0.9 }, if enabled { mix(p.sub, p.ink, t) } else { ink });
+    icons::paint_large(ui.painter(), pos2(rect.left() + 15.0, rect.center().y), icon, match icon { Icon::Gear => 0.78, Icon::Play => 0.8, Icon::Pause => 1.0, _ => 0.9 }, if enabled { mix(p.sub, p.ink, t) } else { ink });
     ui.painter().galley(pos2(rect.left() + 27.0, rect.center().y - g.size().y / 2.0), g, ink);
     r
 }
@@ -554,6 +567,36 @@ fn primary(ui: &mut Ui, icon: Icon, text: &str) -> egui::Response {
     icons::paint_large(ui.painter(), pos2(rect.left() + 17.0, rect.center().y), icon, 0.95, Color32::WHITE);
     ui.painter().galley(pos2(rect.left() + 29.0, rect.center().y - g.size().y / 2.0), g, Color32::WHITE);
     r
+}
+
+/// A row's icon, which turns into a round button while the pointer is over the
+/// row; whether that was clicked.
+fn turn(ui: &Ui, p: &Palette, at: egui::Pos2, icon: Icon, turn: cards::Turn, over: bool, id: u64) -> bool {
+    let id = egui::Id::new(("turn", id));
+    let t = ui.ctx().animate_bool_with_time(id.with("over"), over, 0.1);
+    if t < 1.0 {
+        let mut under = ui.painter().clone();
+        under.set_opacity(1.0 - t);
+        icons::tile(&under, p, at, icon);
+    }
+    if !over && t == 0.0 {
+        return false;
+    }
+    // A little larger than it looks, so that it's easy to hit.
+    let r = ui.interact(Rect::from_center_size(at, egui::Vec2::splat(ROW - 2.0)), id, Sense::click());
+    let h = w::hover_t(ui, &r, true);
+    let mut on = ui.painter().clone();
+    on.set_opacity(t);
+    on.circle_filled(at, 10.0, mix(p.accent, p.ink, h * 0.15));
+    let (by, k) = match turn {
+        cards::Turn::Pause => (0.0, 0.72),
+        cards::Turn::Again => (0.0, 0.9),
+        _ => (0.2, 0.8),
+    };
+    icons::paint_large(&on, at + vec2(by, 0.0), turn.icon(), k, Color32::WHITE);
+    let clicked = r.clicked();
+    r.on_hover_text(turn.name());
+    clicked && over
 }
 
 /// A small button in a row, ending at `at`; whether it was clicked.

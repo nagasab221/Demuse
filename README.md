@@ -126,8 +126,8 @@ Both install for your user only, without an administrator or root. More about
 ## More about Windows
 
 - The installer brings all that Demuse needs: yt-dlp (which keeps itself up to date),
-  FFmpeg, Deno and 7-Zip. Running a newer one updates Demuse and keeps the list and
-  the settings.
+  FFmpeg, Deno and 7-Zip. When there's a new version, "Update" appears at the top;
+  that keeps the list and the settings. So does running a newer installer.
 - The installer isn't signed, so Windows may say that it protected your PC: "More
   info", then "Run anyway".
 - With the first torrent, Windows asks whether Demuse may be reached from the
@@ -138,7 +138,7 @@ Both install for your user only, without an administrator or root. More about
 ## More about Linux
 
 The one line downloads the finished program into `~/.local/bin` and adds it to the app
-menu. The same line updates it. It needs glibc 2.35 or newer, which
+menu. When there's a new version, "Update" appears at the top. It needs glibc 2.35 or newer, which
 Ubuntu 22.04, Debian 12 and everything since have. To take it off again, put
 `-s -- --remove` after `sh`; the list and the settings stay.
 
@@ -207,7 +207,9 @@ This works on Linux and installs nothing: a compiler, OpenSSL and all else go in
 `~/.cache/demuse-build/windows`. It needs CMake, `7z`, and either `makensis` or Wine
 for the installer. The workflow "Windows" on GitHub does the same, then installs
 the result on a real Windows and runs all tests there. It also builds the package for
-Linux (`scripts/linux.sh`). A tag such as `v0.2.0` makes a release of both.
+Linux (`scripts/linux.sh`). `scripts/release.sh` has it do
+all that for a new version, then signs what came out, for `src/update.rs`, and puts it
+online.
 
 ## Development
 

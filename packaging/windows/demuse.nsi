@@ -104,6 +104,13 @@ Section
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${ENTRY}" "EstimatedSize" "$0"
+  ; Demuse updates itself with this, and then wants to be back.
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    Exec '"$INSTDIR\demuse.exe"'
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"
@@ -113,6 +120,8 @@ Section "Uninstall"
   ; Only what was installed: the folder may be somebody else's too.
   Delete "$INSTDIR\demuse.exe"
   !include "${FROM}\remove.nsh"
+  Delete "$INSTDIR\demuse-new.exe"
+  Delete "$INSTDIR\demuse-old-*.exe"
   Delete "$INSTDIR\tools\yt-dlp.exe.old"
   Delete "$INSTDIR\tools\yt-dlp.exe.new"
   RMDir "$INSTDIR\tools"

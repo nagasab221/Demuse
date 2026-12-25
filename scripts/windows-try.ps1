@@ -69,6 +69,36 @@ Check "a second start hands its link over" ($over -and (Running) -eq 1)
 Start-Sleep 3; Picture "magnet"
 Start-Process $Setup "/S" -Wait
 Check "it updates while it runs" ((Running) -eq 0 -and (Test-Path "$app\demuse.exe"))
+
+# It updates itself: a test build says it's older, finds the update in a folder,
+# and a script clicks "Update". First only the program is new, then the other
+# programs are too, which takes the installer.
+$from = "$Tests\update"
+Copy-Item $Setup, (Join-Path (Split-Path $Setup) "demuse-*-windows-x86_64.tar.gz") $from
+$want = (Get-FileHash "$app\demuse.exe").Hash
+$env:DEMUSE_DATA = "$out\data2"; $env:DEMUSE_SHOTS = "$out"; $env:DEMUSE_VERSION = "0.0.9"
+$env:DEMUSE_UPDATES = $from; $env:DEMUSE_UPDATE_KEY = (Get-Content "$from\key.txt").Trim()
+New-Item -ItemType Directory -Force "$out\data2" | Out-Null
+'{"torrent_asked": true}' | Set-Content "$out\data2\settings.json"
+foreach ($how in "program", "installer") {
+    Copy-Item "$Tests\window.exe" "$app\demuse.exe" -Force
+    if ($how -eq "installer") { "older" | Set-Content "$app\tools\set.txt" }
+    $env:DEMUSE_SCRIPT = "size 980 640;wait 9000;click 694 20;wait 800;shot update-$how;click 657 368;wait 60000;quit"
+    $old = Start-Process "$app\demuse.exe" -PassThru; $null = $old.Handle
+    $over = $old.WaitForExit(50000)
+    for ($i = 0; $i -lt 80 -and !((Running) -eq 1 -and (Get-FileHash "$app\demuse.exe").Hash -eq $want); $i++) { Start-Sleep -Milliseconds 500 }
+    Check "it updates itself ($how)" ($over -and (Running) -eq 1 -and (Get-FileHash "$app\demuse.exe").Hash -eq $want)
+    Check "the other programs fit ($how)" ((Get-Content "$app\tools\set.txt") -notmatch "older")
+    # It tidies up a few seconds after its start.
+    Start-Sleep 9; Picture "updated-$how"
+    Check "nothing is left behind ($how)" (!(Test-Path "$app\demuse-*.exe") -and !(Test-Path "$out\data2\update"))
+    if (!$over) { $old.Kill() }
+    Start-Process "$app\demuse.exe" "--quit" -Wait
+    for ($i = 0; $i -lt 60 -and (Running) -ne 0; $i++) { Start-Sleep -Milliseconds 250 }
+    if (Test-Path "$out\update-$how.ppm") { & "$app\tools\ffmpeg.exe" -v error -y -i "$out\update-$how.ppm" "$out\update-$how.png"; Remove-Item "$out\update-$how.ppm" }
+}
+Remove-Item Env:DEMUSE_DATA, Env:DEMUSE_SHOTS, Env:DEMUSE_VERSION, Env:DEMUSE_UPDATES, Env:DEMUSE_UPDATE_KEY, Env:DEMUSE_SCRIPT
+
 Start-Process "$app\demuse.exe" "--hidden"; Start-Sleep 5
 Check "it starts hidden" ((Running) -eq 1 -and (Get-Process demuse).MainWindowHandle -eq 0)
 Remove-Item "$app\opengl32.dll", "$app\libgallium_wgl.dll" -ErrorAction Ignore

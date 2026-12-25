@@ -23,6 +23,8 @@ pub mod torrent;
 pub mod trash;
 pub mod pace;
 pub mod unpack;
+#[cfg(feature = "gui")]
+pub mod update;
 pub mod video;
 pub mod web;
 

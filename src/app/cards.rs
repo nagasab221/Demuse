@@ -429,6 +429,58 @@ pub struct Look {
     pub left: String,
     pub extract: bool,
     pub added: String,
+    /// What the icon turns into under the pointer.
+    pub turn: Option<Turn>,
+}
+
+/// The button in place of a row's icon.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Turn {
+    Pause,
+    Start,
+    /// It waits for its turn, or for another try, and needn't.
+    Now,
+    Again,
+}
+
+impl Turn {
+    /// What fits these. Nothing for those that have finished, or are about to.
+    fn of(paused: bool, rows: &[&Card]) -> Option<Turn> {
+        let any = |s: Status| rows.iter().any(|r| r.is(s));
+        match () {
+            _ if rows.iter().any(|r| r.extracting().is_some()) => None,
+            _ if any(Status::Active) || any(Status::Checking) && rows[0].side == Side::Torrents && !paused => Some(Turn::Pause),
+            _ if any(Status::Queued) && !paused => Some(Turn::Now),
+            _ if any(Status::Queued) || any(Status::Paused) => Some(Turn::Start),
+            _ if any(Status::Checking) => None,
+            _ => any(Status::Failed).then_some(Turn::Again),
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Turn::Pause => Icon::Pause,
+            Turn::Start | Turn::Now => Icon::Play,
+            Turn::Again => Icon::Retry,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Turn::Pause => "Pause",
+            Turn::Start => "Start",
+            Turn::Now => "Start now",
+            Turn::Again => "Try again",
+        }
+    }
+
+    pub fn does(self) -> Do {
+        match self {
+            Turn::Pause => Do::Pause,
+            Turn::Start | Turn::Again => Do::Resume,
+            Turn::Now => Do::Now,
+        }
+    }
 }
 
 /// `all` is everything of the same kind.
@@ -450,6 +502,7 @@ pub fn look(p: &Palette, all: &Cards, name: &str, rows: &[&Card]) -> Look {
         left: String::new(),
         extract: rows.iter().any(|r| r.can_extract()),
         added: fmt::day(rows.iter().map(|r| r.added).max().unwrap_or(0)),
+        turn: Turn::of(all.paused, rows),
     };
     // The one that's being extracted has the word, however many there are.
     if let Some((r, x)) = rows.iter().filter_map(|r| Some((r, r.extracting()?))).max_by_key(|x| x.1.size) {
@@ -596,6 +649,8 @@ pub enum Do {
     Folder,
     Pause,
     Resume,
+    /// Without waiting for a turn.
+    Now,
     Restart,
     High(bool),
     Next,
@@ -762,6 +817,17 @@ impl App {
             }
             Do::Pause => each.iter().for_each(|(s, ids)| self.keeper(*s).pause(ids)),
             Do::Resume => self.start(all, rows),
+            Do::Now => {
+                let waits: Vec<&Card> = rows.iter().filter(|r| r.is(Status::Queued)).copied().collect();
+                // Those that would try again later do so at once. The others
+                // only start before their turn with high priority.
+                let (again, turn): (Vec<&Card>, Vec<&Card>) = waits.into_iter().partition(|r| r.again.is_some());
+                for (s, ids) in apart(&again) {
+                    self.keeper(s).pause(&ids);
+                    self.keeper(s).resume(&ids);
+                }
+                apart(&turn).iter().for_each(|(s, ids)| self.keeper(*s).set_high(ids, true));
+            }
             Do::High(on) => each.iter().for_each(|(s, ids)| self.keeper(*s).set_high(ids, on)),
             Do::Next => each.iter().for_each(|(s, ids)| self.keeper(*s).move_to_top(ids)),
             Do::Restart => {
@@ -861,6 +927,33 @@ pub(super) fn doable(all: &[Cards; 4], rows: &[&Card]) -> Vec<(&'static str, Do,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_button_does_what_fits() {
+        use Status::*;
+        let of = |paused, side, all: &[Status]| {
+            let c: Vec<Card> = all.iter().map(|s| Card { side, status: Some(*s), ..Default::default() }).collect();
+            Turn::of(paused, &c.iter().collect::<Vec<_>>())
+        };
+        for (paused, side, all, to) in [
+            (false, Side::Files, &[Active][..], Some(Turn::Pause)),
+            (false, Side::Files, &[Queued], Some(Turn::Now)),
+            (true, Side::Files, &[Queued], Some(Turn::Start)),
+            (false, Side::Files, &[Paused], Some(Turn::Start)),
+            (false, Side::Files, &[Failed], Some(Turn::Again)),
+            (false, Side::Files, &[Done], None),
+            // Putting a file together can't be paused, checking a torrent can.
+            (false, Side::Videos, &[Checking], None),
+            (false, Side::Torrents, &[Checking], Some(Turn::Pause)),
+            // Folders.
+            (false, Side::Mega, &[Done, Queued, Active, Failed], Some(Turn::Pause)),
+            (false, Side::Mega, &[Done, Failed], Some(Turn::Again)),
+            (false, Side::Files, &[Checking, Queued], Some(Turn::Now)),
+            (false, Side::Mega, &[Paused, Failed], Some(Turn::Start)),
+        ] {
+            assert_eq!(of(paused, side, all), to, "{paused} {side:?} {all:?}");
+        }
+    }
 
     #[test]
     fn the_speed_stays_between_two_files() {

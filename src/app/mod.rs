@@ -11,6 +11,7 @@ mod pane;
 mod panels;
 mod picker;
 mod relink;
+mod renew;
 #[cfg(debug_assertions)]
 mod testing;
 mod thumbs;
@@ -65,6 +66,8 @@ enum Tool {
     Models,
     Proxies,
     After,
+    /// Not in the menu: a new version has a button of its own.
+    Update,
 }
 
 /// The kinds of downloads. They're all on one list, but looked after apart.
@@ -186,6 +189,7 @@ pub struct App {
     custom: Option<String>,
     removing: Option<Removal>,
     list: list::List,
+    renew: Arc<renew::Renew>,
     /// Which files are gone from where they were put.
     seen: upkeep::Seen,
     /// The user's own proxy while it's being typed, and how a test of it went.
@@ -203,7 +207,7 @@ pub struct App {
 }
 
 impl App {
-    fn new(parts: Parts, link: Option<String>, inbox: Receiver<tray::Msg>, window: Arc<Mutex<Option<egui::Context>>>, tray_shown: Arc<AtomicBool>) -> App {
+    fn new(parts: Parts, renew: Arc<renew::Renew>, link: Option<String>, inbox: Receiver<tray::Msg>, window: Arc<Mutex<Option<egui::Context>>>, tray_shown: Arc<AtomicBool>) -> App {
         let Parts { eng, vids, files, torrents, unpacker, converter } = parts;
         let mut app = App {
             page: Page::List,
@@ -239,6 +243,7 @@ impl App {
             custom: None,
             removing: None,
             list: Default::default(),
+            renew,
             seen: Default::default(),
             own_proxy: None,
             proxy_test: Default::default(),
@@ -899,6 +904,7 @@ impl App {
             // It has a page in the settings.
             Tool::Proxies => vec2(0.0, 0.0),
             Tool::After => vec2(380.0, FITS),
+            Tool::Update => vec2(430.0, FITS),
         };
         let mut done = false;
         let closed = self.dialog(ctx, p, "tool", size, |me, ui| match tool {
@@ -906,6 +912,7 @@ impl App {
             Tool::Models => done = me.models(ui, p),
             Tool::Proxies => {}
             Tool::After => me.after(ui, p, v),
+            Tool::Update => done = me.update_box(ui, p),
         });
         if closed || done || !self.asking() && !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             (self.tool, self.hub) = (None, None);

@@ -3,6 +3,7 @@
 
 use crate::sys::{self, reg};
 use std::io;
+use std::path::{Path, PathBuf};
 
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 /// Where the Task Manager notes what was switched off there.
@@ -123,6 +124,44 @@ pub fn unregister() -> io::Result<()> {
     }
     sys::associations_changed();
     Ok(())
+}
+
+/// What the installer notes about itself.
+const ENTRY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Demuse";
+
+/// Where the program is, if the installer put it there.
+pub fn place() -> Option<PathBuf> {
+    let dir = PathBuf::from(reg::text(reg::HKEY_CURRENT_USER, ENTRY, "InstallLocation")?);
+    Some(dir.join("demuse.exe")).filter(|f| f.is_file())
+}
+
+/// Takes the place of the one that's there. That one may be running: then it
+/// can't be replaced or deleted, but it can be renamed. This is how an older
+/// Demuse installs a newer one.
+pub fn over(to: &Path) -> io::Result<()> {
+    let dir = to.parent().ok_or(io::ErrorKind::NotFound)?;
+    sweep(dir);
+    let (new, old) = (dir.join("demuse-new.exe"), dir.join(format!("demuse-old-{}.exe", std::process::id())));
+    std::fs::copy(std::env::current_exe()?, &new)?;
+    sys::rename(to, &old)?;
+    if let Err(e) = sys::rename(&new, to) {
+        let _ = sys::rename(&old, to);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(old);
+    // What it tells Windows depends on where it is.
+    sys::quiet(std::process::Command::new(to).arg("install")).status()?;
+    reg::set(ENTRY, "DisplayVersion", env!("CARGO_PKG_VERSION"))
+}
+
+/// Deletes what updates left behind.
+pub fn sweep(dir: &Path) {
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().to_lowercase();
+        if name == "demuse-new.exe" || name.starts_with("demuse-old-") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
 }
 
 pub fn install() -> io::Result<()> {

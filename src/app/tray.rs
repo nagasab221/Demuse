@@ -30,6 +30,8 @@ pub enum Msg {
     Toggle,
     /// Demuse was started again, maybe with a link.
     Open(String),
+    /// A new version has taken this one's place.
+    Renewed,
     Quit,
 }
 
@@ -39,6 +41,8 @@ pub enum Next {
     Hide,
     Reopen,
     Quit,
+    /// Quits, and starts again.
+    Restart,
 }
 
 /// Passes messages to the window, or to whoever waits for it to come back.
@@ -50,8 +54,12 @@ pub struct Post {
 }
 
 impl Post {
-    fn send(&self, m: Msg) {
+    pub(super) fn send(&self, m: Msg) {
         let _ = self.tx.send(m);
+        self.wake();
+    }
+
+    pub(super) fn wake(&self) {
         if let Some(c) = &*self.ctx.lock().unwrap_or_else(|p| p.into_inner()) {
             c.request_repaint();
         }
@@ -219,12 +227,22 @@ pub fn run(parts: Parts, link: Option<String>, inbox: single::Inbox, hidden: boo
             }
         });
     }
-    let app = Rc::new(RefCell::new(App::new(parts.clone(), link, rx, post.ctx.clone(), shown)));
+    let renew = super::renew::Renew::start(parts.eng.clone(), post.clone());
+    let app = Rc::new(RefCell::new(App::new(parts.clone(), renew.clone(), link, rx, post.ctx.clone(), shown)));
     let mut result = Ok(());
     let mut open = !hidden;
+    // Whether to start again, and if so with only the tray icon.
+    let mut again = None;
     loop {
-        if !open && !app.borrow_mut().wait_hidden() {
-            break;
+        if !open {
+            match app.borrow_mut().wait_hidden() {
+                Next::Quit => break,
+                Next::Restart => {
+                    again = Some(true);
+                    break;
+                }
+                _ => {}
+            }
         }
         open = true;
         let shell = Shell(app.clone(), Instant::now());
@@ -242,6 +260,10 @@ pub fn run(parts: Parts, link: Option<String>, inbox: single::Inbox, hidden: boo
         }
         match app.borrow_mut().detach() {
             Next::Quit => break,
+            Next::Restart => {
+                again = Some(false);
+                break;
+            }
             Next::Reopen => {}
             Next::Hide => open = false,
         }
@@ -257,6 +279,9 @@ pub fn run(parts: Parts, link: Option<String>, inbox: single::Inbox, hidden: boo
     parts.eng.shutdown();
     if let Some(t) = tray {
         t.close();
+    }
+    if let Some(hidden) = again {
+        crate::update::start_again(renew.setup().as_deref(), hidden);
     }
     result
 }
@@ -324,15 +349,19 @@ impl App {
         if self.eng.view().settings.tray && self.tray_shown.load(Ordering::Relaxed) { Next::Hide } else { Next::Quit }
     }
 
-    /// Sleeps until the window is wanted again; false to quit.
-    fn wait_hidden(&mut self) -> bool {
-        match self.inbox.recv() {
-            Ok(Msg::Open(link)) => {
-                self.take_in(&link);
-                true
-            }
-            Ok(Msg::Toggle) => true,
-            Ok(Msg::Quit) | Err(_) => false,
+    /// Sleeps until the window is wanted again, or it's time to end.
+    fn wait_hidden(&mut self) -> Next {
+        loop {
+            return match self.inbox.recv() {
+                Ok(Msg::Open(link)) => {
+                    self.take_in(&link);
+                    Next::Reopen
+                }
+                Ok(Msg::Toggle) => Next::Reopen,
+                Ok(Msg::Renewed) if self.may_restart(None) => Next::Restart,
+                Ok(Msg::Renewed) => continue,
+                Ok(Msg::Quit) | Err(_) => Next::Quit,
+            };
         }
     }
 
@@ -351,6 +380,7 @@ impl App {
                 Msg::Toggle if front => Some(Next::Hide),
                 Msg::Toggle => Some(Next::Reopen),
                 Msg::Quit => Some(Next::Quit),
+                Msg::Renewed => self.may_restart(Some(ctx)).then_some(Next::Restart),
             };
             match next {
                 // Elsewhere a window can be brought to the front as it is.

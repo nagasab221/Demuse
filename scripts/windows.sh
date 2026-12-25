@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds Demuse for Windows on Linux, and its installer:
-# target/windows/Demuse-Setup-x.y.z.exe. The first time takes a while, as
+# target/windows/Demuse-Setup-x.y.z.exe, and what updates fetch. The first time takes a while, as
 # everything that's needed is fetched and built; nothing gets installed here.
 # With "test", it only builds the tests, into target/windows/tests.
 set -eu
@@ -32,6 +32,8 @@ FROM=$OUT/files
 rm -rf "$FROM"; mkdir -p "$FROM/tools" "$FROM/licenses"
 cp "target/$T/release/demuse.exe" assets/demuse.ico "$FROM/"
 cp "$BASE"/tools/* "$FROM/tools/"
+# Tells an update whether it has to bring the other programs too.
+./scripts/windows-tools.sh > "$FROM/tools/set.txt"
 cp "$BASE"/licenses/* "$FROM/licenses/"
 cp LICENSE "$FROM/licenses/Demuse.txt"
 (cd "$FROM" && for f in tools/* licenses/*; do printf 'Delete "$INSTDIR\\%s"\n' "$(printf %s "$f" | tr / '\\')"; done) > "$FROM/remove.nsh"
@@ -44,4 +46,10 @@ else
     w() { printf 'Z:%s' "$1" | tr / '\\'; }
     WINEPREFIX=$BASE/wine WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" wine "$BASE/nsis/makensis.exe" /V2 "/DVERSION=$VERSION" "/DFROM=$(w "$FROM")" "/DOUT=$(w "$SETUP")" "$(w "$HERE/packaging/windows/demuse.nsi")"
 fi
-ls -l "$SETUP"
+# What an installed Demuse fetches to update itself: only the program.
+NAME=demuse-$VERSION-windows-x86_64
+rm -rf "$OUT/$NAME" "$OUT"/demuse-*-windows-x86_64.tar.gz; mkdir "$OUT/$NAME"
+cp "$FROM/demuse.exe" LICENSE "$OUT/$NAME/"
+tar --format=ustar -czf "$OUT/$NAME.tar.gz" -C "$OUT" "$NAME"
+rm -r "${OUT:?}/$NAME"
+ls -l "$SETUP" "$OUT/$NAME.tar.gz"

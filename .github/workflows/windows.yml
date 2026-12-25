@@ -1,7 +1,7 @@
 # Builds the installer for Windows and tries everything on a real Windows, and
 # builds the package for Linux that get.sh installs. Runs when asked to (Actions,
 # Windows, Run workflow) and for a new version tag, which also puts both into a
-# release.
+# release that scripts/release.sh finishes.
 name: Windows
 on:
   workflow_dispatch:
@@ -41,10 +41,23 @@ jobs:
         run: |
           ./scripts/windows.sh test
           PATH="$HOME/.cache/demuse-build/windows/llvm/bin:$PATH" llvm-strip -o target/windows/tests/window.exe target/x86_64-pc-windows-gnullvm/debug/demuse.exe
+      - name: An update to try, signed with a key for that alone
+        run: |
+          mkdir try && cd try
+          v="$(sed -n 's/^version = "\(.*\)"/\1/p' ../Cargo.toml | head -n1)"
+          item() { echo "$(basename "$1"):$(stat -c %s "$1"):$(sha256sum "$1" | cut -c1-64)"; }
+          openssl genpkey -algorithm ed25519 -out key.pem
+          openssl pkey -in key.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64 > key.txt
+          echo "- Something new" > notes
+          ../scripts/update-list.sh key.pem "$v" notes "windows-x86_64=$(item ../target/windows/demuse-"$v"-windows-x86_64.tar.gz):$(../scripts/windows-tools.sh)" "windows-x86_64-setup=$(item ../target/windows/Demuse-Setup-"$v".exe)" > update.txt
+          mkdir ../target/windows/tests/update && mv key.txt update.txt ../target/windows/tests/update/
+          cat ../target/windows/tests/update/update.txt
       - uses: actions/upload-artifact@v7
         with:
           name: installer
-          path: target/windows/Demuse-Setup-*.exe
+          path: |
+            target/windows/Demuse-Setup-*.exe
+            target/windows/demuse-*-windows-x86_64.tar.gz
           compression-level: 0
           retention-days: 14
       - uses: actions/upload-artifact@v7
@@ -175,4 +188,6 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Demuse ${GITHUB_REF_NAME#v}" --generate-notes Demuse-Setup-*.exe demuse-*-linux-x86_64.tar.gz
+        # Only a draft: scripts/release.sh signs it, with a key that isn't here,
+        # and puts it online.
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Demuse ${GITHUB_REF_NAME#v}" --generate-notes Demuse-Setup-*.exe demuse-*-x86_64.tar.gz

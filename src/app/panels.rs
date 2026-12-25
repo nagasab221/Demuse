@@ -501,6 +501,8 @@ impl App {
                 self.eng.notify(format!("Can't change what starts at login: {e}"));
             }
         }
+        group(ui, p, "Updates");
+        self.update_settings(ui, p, s.updates);
         group(ui, p, "List");
         setting(ui, p, "Take finished downloads off", "Only off the list, their files stay. “Keep on the list” in the menu makes exceptions", |ui| {
             const AFTER: [(u32, &str); 5] = [(0, "Never"), (1, "After a day"), (7, "After a week"), (30, "After a month"), (90, "After 3 months")];

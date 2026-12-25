@@ -310,6 +310,11 @@ pub fn apart(c: &mut Command) -> io::Result<()> {
     c.process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(|_| ())
 }
 
+/// Becomes another program. Only returns if that didn't work.
+pub fn start_again(c: &mut Command) -> io::Result<()> {
+    Err(c.exec())
+}
+
 /// Opens a file or folder with whatever the desktop uses for it.
 pub fn open(path: &Path) {
     let run = Command::new("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();

@@ -52,6 +52,13 @@ pub fn place(p: Place) -> PathBuf {
     known(p).unwrap_or_else(|| home().unwrap_or_else(std::env::temp_dir).join(format!("{p:?}")))
 }
 
+/// Where this program is. On Linux, one that was replaced while it runs is said
+/// to be deleted; the new one has its name.
+pub fn me() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(exe.to_str().and_then(|p| p.strip_suffix(" (deleted)")).map_or(exe.clone(), PathBuf::from))
+}
+
 /// Where a program is, if it's anywhere: with Demuse, or where the system
 /// looks for them.
 pub fn program(names: &[&str]) -> Option<PathBuf> {
