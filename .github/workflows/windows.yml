@@ -127,6 +127,8 @@ jobs:
           name: linux
       - name: Install it, and what it says that videos need
         run: |
+          # The home that GitHub gives belongs to somebody else, which pipx minds.
+          export HOME=/root
           DEMUSE_FILE="$(ls "$PWD"/demuse-*.tar.gz)" sh < get.sh > said.txt
           cat said.txt
           # Here everything runs as root already.
@@ -141,6 +143,7 @@ jobs:
           grep "curl_cffi" with.txt
       - name: Open the window, remove it
         run: |
+          export HOME=/root
           Xvfb :9 -screen 0 1280x800x24 & sleep 2
           export DISPLAY=:9 LIBGL_ALWAYS_SOFTWARE=1
           eval "$(dbus-launch --sh-syntax)"
