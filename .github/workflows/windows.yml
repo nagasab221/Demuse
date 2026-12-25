@@ -131,7 +131,8 @@ jobs:
           cat said.txt
           # Here everything runs as root already.
           command -v sudo || { printf '#!/bin/sh\nexec "$@"\n' > /usr/local/bin/sudo; chmod +x /usr/local/bin/sudo; }
-          yes "" | DEBIAN_FRONTEND=noninteractive sh -c "$(grep -A1 "^For videos" said.txt | tail -n1)"
+          # pipx installs to a place of its own if it finds that this is GitHub.
+          yes "" | env -i HOME="$HOME" PATH="$PATH" DEBIAN_FRONTEND=noninteractive sh -c "$(grep -A1 "^For videos" said.txt | tail -n1)"
           if "$HOME/.local/bin/demuse" install | grep "For videos"; then exit 1; fi
           ffmpeg -version | head -n1
           PATH="$PATH:$HOME/.local/bin" yt-dlp -v > with.txt 2>&1 || true
