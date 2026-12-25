@@ -7,7 +7,10 @@ use demuse::single::tag;
 
 fn main() {
     #[cfg(not(windows))]
-    demuse::sys::certificates();
+    {
+        demuse::sys::certificates();
+        demuse::sys::own_programs();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let word = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     #[cfg(windows)]

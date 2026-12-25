@@ -9,6 +9,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 
 /// Reading and writing at a place in a file, whatever else happens to it.
 pub use std::os::unix::fs::FileExt;
@@ -16,8 +17,44 @@ pub use std::os::unix::fs::FileExt;
 /// What the place for deleted files is called here.
 pub const TRASH: &str = "the trash";
 pub const TO_TRASH: &str = "Move to trash";
-/// What gets the programs that videos need.
-pub const INSTALL: &str = "sudo pacman -S --needed yt-dlp ffmpeg deno python-curl_cffi";
+/// What gets the programs that videos need, on this system.
+pub fn install() -> &'static str {
+    static HERE: OnceLock<&str> = OnceLock::new();
+    HERE.get_or_init(|| install_on(&fs::read_to_string("/etc/os-release").unwrap_or_default()))
+}
+
+/// The same by what a system says about itself. Only Arch keeps all of it up to
+/// date: elsewhere yt-dlp is often too old to work and deno isn't there at all,
+/// so that they come from yt-dlp's own packages.
+fn install_on(about: &str) -> &'static str {
+    let said = |key: &str| about.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('=')).unwrap_or("").trim_matches(['"', '\'']);
+    // Its own name, then those that it's made from.
+    for name in said("ID").split_whitespace().chain(said("ID_LIKE").split_whitespace()) {
+        match name {
+            "arch" => return "sudo pacman -S --needed yt-dlp ffmpeg deno python-curl_cffi",
+            "debian" | "ubuntu" => return "sudo apt install -y ffmpeg pipx && pipx install 'yt-dlp[default,curl-cffi,deno]'",
+            // By its file, as it may be there from another source already.
+            "fedora" => return "sudo dnf install -y /usr/bin/ffmpeg pipx && pipx install 'yt-dlp[default,curl-cffi,deno]'",
+            _ => {}
+        }
+    }
+    "pipx install 'yt-dlp[default,curl-cffi,deno]'"
+}
+
+/// Programs that are installed for one user only are in here, but not every
+/// desktop looks there, or only after the next login. Has to be called before
+/// there are threads.
+pub fn own_programs() {
+    let Some(dir) = home().map(|h| h.join(".local/bin")) else { return };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut all: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    if !all.contains(&dir) {
+        all.push(dir);
+        if let Ok(p) = std::env::join_paths(all) {
+            std::env::set_var("PATH", p);
+        }
+    }
+}
 
 /// The OpenSSL that's built into the package looks for certificates where the
 /// system has them that it was built on. Others have them elsewhere. Has to be
@@ -344,5 +381,23 @@ impl Door {
         let mut text = String::new();
         let _ = (&mut s).take(64 * 1024).read_to_string(&mut text);
         Some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_for_videos_fits_the_system() {
+        let arch = "NAME=\"CachyOS Linux\"\nID=cachyos\nID_LIKE=arch\n";
+        let mint = "NAME=\"Linux Mint\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\n";
+        assert!(install_on(arch).starts_with("sudo pacman "));
+        assert!(install_on("ID=arch").starts_with("sudo pacman "));
+        assert!(install_on(mint).starts_with("sudo apt "));
+        assert!(install_on("PRETTY_NAME=\"Debian\"\nVERSION_ID=\"13\"\nID=debian\n").starts_with("sudo apt "));
+        assert!(install_on("ID='fedora'").starts_with("sudo dnf "));
+        assert!(install_on("ID=nixos").starts_with("pipx "));
+        assert!(install_on("").starts_with("pipx "));
     }
 }

@@ -46,12 +46,11 @@ main() {
     "$dir/new/demuse" help >/dev/null 2>&1 || fail "Demuse doesn't start on this system. It needs glibc 2.35 or newer (such as Ubuntu 22.04 or Debian 12)."
     "$dir/new/demuse" install
 
-    # What Demuse uses, but doesn't bring along.
+    # What Demuse uses, but doesn't bring along. For videos it said so itself.
     miss=
-    for c in yt-dlp ffmpeg deno; do has "$c" || miss="$miss $c"; done
     has 7z || has 7zz || has 7za || miss="$miss 7zip"
     has bsdtar || miss="$miss bsdtar"
-    [ -z "$miss" ] || echo "For videos and archives, also install these from your system's packages:$miss"
+    [ -z "$miss" ] || echo "To extract archives, also install these from your system's packages:$miss"
     case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "To type 'demuse' in a terminal, add ~/.local/bin to your PATH. The app menu works without." ;; esac
 }
 

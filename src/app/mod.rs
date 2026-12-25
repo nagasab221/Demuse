@@ -23,6 +23,7 @@ mod vpicker;
 use crate::engine::store::{ProxyMode, Status};
 use crate::engine::{average, Engine, OpRow, RouteView, View};
 use crate::power::Power;
+use crate::sys;
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, mix, Palette, ThemeChoice};
 use crate::ui::widgets::{self as w, Kind, Mark};
@@ -43,7 +44,6 @@ const KB: u64 = 1024;
 const EDGE: f32 = 16.0;
 /// A dialog's height when it's up to what's in it.
 const FITS: f32 = 0.0;
-use crate::sys::INSTALL;
 /// How large everything can be, in percent.
 const SIZES: [u32; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
 
@@ -1061,8 +1061,8 @@ impl App {
         let many = missing.len() > 1;
         slot.label(RichText::new(format!("{} {} needed for videos, but {} installed.", missing.join(" and "), if many { "are" } else { "is" }, if many { "aren't" } else { "isn't" })).color(p.warn));
         slot.add_space(6.0);
-        if w::button(&mut slot, "Copy the command to install", Kind::Link, true).on_hover_text(INSTALL).clicked() {
-            ui.ctx().copy_text(INSTALL.into());
+        if w::button(&mut slot, "Copy the command to install", Kind::Link, true).on_hover_text(sys::install()).clicked() {
+            ui.ctx().copy_text(sys::install().into());
         }
     }
 }

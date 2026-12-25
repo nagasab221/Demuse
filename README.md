@@ -142,14 +142,18 @@ menu. The same line updates it. It needs glibc 2.35 or newer, which
 Ubuntu 22.04, Debian 12 and everything since have. To take it off again, put
 `-s -- --remove` after `sh`; the list and the settings stay.
 
-It uses these programs from your system, and tells you which are missing:
+It uses these programs from your system. If the ones for videos are missing, it shows the
+command that gets them on yours:
 
 | Program | For |
 |---|---|
 | `yt-dlp`, `ffmpeg` | Videos, converting |
 | `deno` | YouTube |
-| `python-curl_cffi` | Some other sites |
+| `curl_cffi` for Python | Some other sites |
 | `7z` (7zip), `bsdtar` | Extracting archives |
+
+Sites change often, so keep yt-dlp new: with the rest of the system on Arch, and with
+`pipx upgrade yt-dlp` elsewhere.
 
 To build it yourself, you need [Rust](https://rustup.rs), a C++ compiler, CMake and the
 headers of OpenSSL (Boost's are fetched if they're missing):

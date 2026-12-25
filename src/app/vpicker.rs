@@ -355,7 +355,7 @@ impl App {
             _ if page && *t != Trouble::Missing => "This link leads to a web page, not to a file. For a file, copy the link of its download button instead.".to_string(),
             Trouble::Login if on => format!("The site wants a login, and the one from {browser} didn't do. Check that you're logged in to it there, then try again."),
             Trouble::Login => format!("The site only shows this to people who are logged in. If you're logged in to it in {browser}, Demuse can use that login. It only goes to the site itself, and only when the site asks for one."),
-            Trouble::Missing => format!("yt-dlp isn't installed. It's what downloads the videos. Install it with:\n{}", INSTALL),
+            Trouble::Missing => format!("yt-dlp isn't installed. It's what downloads the videos. Install it with:\n{}", sys::install()),
             t => t.to_string(),
         };
         ui.set_max_width(ui.available_width().min(520.0));
@@ -395,7 +395,7 @@ impl App {
                 return true;
             }
             if *t == Trouble::Missing && w::button(ui, "Copy command", Kind::Soft, true).clicked() {
-                ui.ctx().copy_text(INSTALL.into());
+                ui.ctx().copy_text(sys::install().into());
             }
             w::button(ui, "Back", Kind::Soft, true).clicked()
         })

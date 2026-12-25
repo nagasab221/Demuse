@@ -125,9 +125,21 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: linux
-      - name: Install it, open the window, remove it
+      - name: Install it, and what it says that videos need
         run: |
-          DEMUSE_FILE="$(ls "$PWD"/demuse-*.tar.gz)" sh < get.sh
+          DEMUSE_FILE="$(ls "$PWD"/demuse-*.tar.gz)" sh < get.sh > said.txt
+          cat said.txt
+          # Here everything runs as root already.
+          command -v sudo || { printf '#!/bin/sh\nexec "$@"\n' > /usr/local/bin/sudo; chmod +x /usr/local/bin/sudo; }
+          yes "" | DEBIAN_FRONTEND=noninteractive sh -c "$(grep -A1 "^For videos" said.txt | tail -n1)"
+          if "$HOME/.local/bin/demuse" install | grep "For videos"; then exit 1; fi
+          ffmpeg -version | head -n1
+          PATH="$PATH:$HOME/.local/bin" yt-dlp -v > with.txt 2>&1 || true
+          cat with.txt
+          grep "JS runtimes: deno" with.txt
+          grep "curl_cffi" with.txt
+      - name: Open the window, remove it
+        run: |
           Xvfb :9 -screen 0 1280x800x24 & sleep 2
           export DISPLAY=:9 LIBGL_ALWAYS_SOFTWARE=1
           eval "$(dbus-launch --sh-syntax)"

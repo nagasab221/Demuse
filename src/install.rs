@@ -124,6 +124,9 @@ pub fn install() -> io::Result<()> {
         .args(["--session", "--type=signal", "/KIconLoader", "org.kde.KIconLoader.iconChanged", "int32:0"])
         .status();
     println!("Installed. Find Demuse in your app menu, or run: demuse");
+    if !crate::video::ytdlp::Tools::default().missing().is_empty() {
+        println!("For videos, run this as well:\n  {}", crate::sys::install());
+    }
     Ok(())
 }
 

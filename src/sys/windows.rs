@@ -28,7 +28,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW
 pub const TRASH: &str = "the Recycle Bin";
 pub const TO_TRASH: &str = "Move to Recycle Bin";
 /// What gets the programs that videos need.
-pub const INSTALL: &str = "winget install yt-dlp.yt-dlp";
+pub fn install() -> &'static str {
+    "winget install yt-dlp.yt-dlp"
+}
 
 /// Text the way Windows takes it.
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
