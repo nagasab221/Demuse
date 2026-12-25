@@ -1,6 +1,6 @@
 [package]
 name = "demuse"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Demuse: a compact download manager for files, videos and MEGA"
 license = "MIT"
