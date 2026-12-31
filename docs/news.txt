@@ -1,6 +1,10 @@
 What's new in each version, newest first. scripts/release.sh puts it into the
 release and into the update that an installed Demuse shows.
 
+0.2.1
+- Recordings from Kick and Twitch stay in sync in video editors, even where the stream is missing some of its picture.
+- The speed of torrents is steady instead of jumping up and down.
+
 0.2.0
 - Demuse updates itself. It looks for a new version when it starts, and "Update" appears at the top when there is one. You can also check in Settings > General.
 - Hover over a download and its icon turns into a pause button. Paused and waiting ones get a start button, failed ones try again.
