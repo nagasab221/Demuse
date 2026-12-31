@@ -278,6 +278,10 @@ Dict status(Session& s) {
         o["up"] = t.upload_payload_rate;
         o["got"] = t.all_time_download;
         o["given"] = t.all_time_upload;
+        // Those two only move once a second, which is no good for a speed.
+        // These count all along, but only for as long as the torrent is here.
+        o["came"] = t.total_payload_download;
+        o["went"] = t.total_payload_upload;
         o["wasted"] = t.total_failed_bytes + t.total_redundant_bytes;
         o["peers"] = t.num_peers;
         o["seeds"] = t.num_seeds;

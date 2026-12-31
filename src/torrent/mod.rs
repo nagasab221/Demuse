@@ -9,6 +9,7 @@ pub mod stream;
 
 use crate::engine::store::{safe_name, Encrypt, OwnProxy, ProxyMode, Settings, Share, Status, Store};
 use crate::engine::{average, disk_error, free_space, spawn, Engine, Stage};
+use crate::pace::Gauge;
 use meta::{prio_of, wants, Info, There};
 use native::{Dict, Session, Value};
 use serde::{Deserialize, Serialize};
@@ -155,7 +156,7 @@ struct Slot {
     live: Live,
     speed: f64,
     up: f64,
-    /// What libtorrent last counted.
+    /// What libtorrent last counted since it has this torrent.
     counted: Option<(u64, u64)>,
     /// When data last came.
     fed: Instant,
@@ -271,6 +272,9 @@ struct Inner {
     port: u16,
     /// Why nobody can connect to us, if so.
     deaf: Option<String>,
+    /// What came and went in all, and how fast.
+    moved: (u64, u64),
+    gauges: (Gauge, Gauge),
     history: VecDeque<f32>,
     speed: f64,
     up: f64,
@@ -440,6 +444,8 @@ impl Torrents {
                 unused: None,
                 port: 0,
                 deaf: None,
+                moved: (0, 0),
+                gauges: Default::default(),
                 history: VecDeque::new(),
                 speed: 0.0,
                 up: 0.0,
@@ -1267,6 +1273,7 @@ impl Torrents {
         let set = self.eng.with_settings(Clone::clone);
         let ses = self.lock().session.clone();
         let st = ses.as_ref().and_then(|s| s.ask("status", Dict::default()).ok()).unwrap_or_default();
+        let now = Instant::now();
         let mut g = self.lock();
         let g = &mut *g;
         if ses.is_some() {
@@ -1291,7 +1298,7 @@ impl Torrents {
             let Some(i) = g.jobs.iter().position(|s| s.j.id == id) else { continue };
             let s = &mut g.jobs[i];
             let (got, given) = (t.many("got"), t.many("given"));
-            let (a, b) = s.counted.replace((got, given)).map_or((0, 0), |(x, y)| (got.saturating_sub(x), given.saturating_sub(y)));
+            let (a, b) = s.counted.replace((t.many("came"), t.many("went"))).map_or((0, 0), |(x, y)| (t.many("came").saturating_sub(x), t.many("went").saturating_sub(y)));
             if s.mode == Mode::Look {
                 s.live = live;
                 continue;
@@ -1349,13 +1356,8 @@ impl Torrents {
                 }
             }
         }
-        g.speed = g.speed * 0.6 + down as f64 / secs * 0.4;
-        g.up = g.up * 0.6 + up as f64 / secs * 0.4;
-        for v in [&mut g.speed, &mut g.up] {
-            if *v < 64.0 {
-                *v = 0.0;
-            }
-        }
+        (g.moved.0, g.moved.1) = (g.moved.0 + down, g.moved.1 + up);
+        (g.speed, g.up) = (g.gauges.0.add(now, g.moved.0), g.gauges.1.add(now, g.moved.1));
         g.history.push_back(g.speed as f32);
         while g.history.len() > 120 {
             g.history.pop_front();

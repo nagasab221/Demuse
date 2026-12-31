@@ -120,7 +120,7 @@ fn free(d: &Path) -> u64 {
     demuse::sys::free_space(d).unwrap()
 }
 
-/// tar itself calls these fine. They're packed so weakly that a wrong byte
+/// tar calls these fine, before libarchive 3.8.12. They're packed so weakly that a wrong byte
 /// only shows in the sum at the end.
 #[test]
 fn a_quietly_damaged_tar_stays() {
@@ -133,7 +133,7 @@ fn a_quietly_damaged_tar_stays() {
     b[1_500_000] ^= 1;
     std::fs::write(d.join("a.tar.gz"), &b).unwrap();
     let r = go(&d.join("a.tar.gz"), "");
-    assert!(matches!(&r, Err(Trouble::Failed(s)) if s.contains("damaged")), "{r:?}");
+    assert!(matches!(&r, Err(Trouble::Failed(s)) if s.contains("kept")), "{r:?}");
     assert_eq!(names(&d), ["a.tar.gz", "in"]);
     std::fs::write(d.join("a.tar.gz"), &good).unwrap();
     assert_eq!(go(&d.join("a.tar.gz"), "").unwrap().folder, d.join("a"));

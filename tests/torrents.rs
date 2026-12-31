@@ -217,6 +217,30 @@ fn survives_a_restart_and_obeys_the_limits() {
 }
 
 #[test]
+fn an_even_download_shows_an_even_speed() {
+    let a = data(18_000_000, 9);
+    let tor = make("even.bin", &[("even.bin", &a)], &[]);
+    let (s, d) = (Demuse::new("seed-even"), Demuse::new("get-even"));
+    s.put("even.bin", &a);
+    s.share(&tor);
+    d.eng.set(|x| x.limit = 1 << 20);
+    let id = d.t.add(d.new_one(&tor, Some(&s))).unwrap();
+    d.until(id, "doesn't start", |r| r.j.got > 0);
+    // The speed is shown over eight seconds.
+    std::thread::sleep(Duration::from_secs(9));
+    let (mut low, mut high) = (f64::MAX, 0f64);
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(100));
+        let v = d.t.view().speed;
+        (low, high) = (low.min(v), high.max(v));
+    }
+    assert!(d.row(id).running, "it was over too soon");
+    assert!(low > 800e3 && high < low * 1.4, "between {low:.0} and {high:.0}, with a limit of 1048576");
+    gone(&d.close());
+    gone(&s.close());
+}
+
+#[test]
 fn a_magnet_link_and_nothing_overwritten() {
     let (a, b) = (data(400_000, 5), data(200_000, 6));
     let tor = make("Pair", &[("a.bin", &a), ("b.bin", &b)], &[]);
