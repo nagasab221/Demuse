@@ -104,9 +104,10 @@ Both install for your user only, without an administrator or root. More about
 - Files that play everywhere (H.264 in MP4) unless you'd rather have the best.
 - Recordings of live streams from Twitch and Kick come out ready for editing: one
   MP4 that starts at zero, with sound and picture in sync. Pauses in the stream
-  are cut out of both, silence fills what's missing from only the sound, and
-  Kick's opening advert is left out. The picture isn't encoded again. Their size
-  is asked for piece by piece, so it's right from the start.
+  are cut out of both, and so are moments where only the picture is missing.
+  Silence fills what's missing from only the sound, and Kick's opening advert is
+  left out. The picture isn't encoded again. Their size is asked for piece by
+  piece, so it's right from the start.
 - Every file is checked to play until its end.
 
 **MEGA**:

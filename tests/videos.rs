@@ -405,18 +405,48 @@ fn a_recording_comes_out_in_sync() {
         let n: Vec<f64> = l.split(',').map(|n| n.parse().unwrap()).collect();
         assert!(n[0].abs() < 0.03 && (n[1] - 22.0).abs() < 0.1, "{about}");
     }
-    // An editor lays the sound end to end: every beep is under its picture.
+    in_sync(&b, &mp4, 1100);
+    end(e, v);
+}
+
+/// An editor lays the sound end to end, and the pictures: every beep is under
+/// its white picture, of which there are 50 a second.
+fn in_sync(b: &Bench, mp4: &Path, pictures: i64) {
     let raw = b.0.join("raw");
-    run("ffmpeg", "-i @0 -map 0:a -ac 1 -ar 1000 -f s16le @1", &[&mp4, &raw]);
+    run("ffmpeg", "-y -i @0 -map 0:a -ac 1 -ar 1000 -f s16le @1", &[mp4, &raw]);
     let sound: Vec<i16> = std::fs::read(&raw).unwrap().chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
     let beeps: Vec<usize> = (100..sound.len()).filter(|i| sound[*i].unsigned_abs() > 6000 && sound[i - 100..*i].iter().all(|s| s.unsigned_abs() < 6000)).collect();
     let raw = b.0.join("raw2");
-    run("ffmpeg", "-i @0 -map 0:v -vf scale=1:1 -pix_fmt gray -fps_mode passthrough -f rawvideo @1", &[&mp4, &raw]);
+    run("ffmpeg", "-y -i @0 -map 0:v -vf scale=1:1 -pix_fmt gray -fps_mode passthrough -f rawvideo @1", &[mp4, &raw]);
     let picture = std::fs::read(&raw).unwrap();
-    assert!((picture.len() as i64 - 1100).abs() <= 1, "all the pictures are there: {}", picture.len());
+    assert!((picture.len() as i64 - pictures).abs() <= 1, "all the pictures are there: {}", picture.len());
     let flashes: Vec<usize> = (1..picture.len()).filter(|i| picture[*i] > 128 && picture[i - 1] < 128).map(|i| i * 20).collect();
-    assert!(flashes.len() >= 20);
+    assert!(flashes.len() as i64 >= pictures / 50 - 2);
     assert!(flashes.iter().all(|f| beeps.iter().any(|s| s.abs_diff(*f) <= 45)), "{flashes:?} {beeps:?}");
+}
+
+#[test]
+fn a_recording_without_some_pictures_is_in_sync() {
+    let b = Bench::new("gaps");
+    // As Kick has it: one picture, and the next one 2 s later, while the sound
+    // is there all the time. The same again after 10 s.
+    let to = b.0.join("vod.ts");
+    run("ffmpeg", "-f lavfi -i color=black:s=320x180:r=50:d=20,geq=lum='255*lt(mod(N,50),5)':cb=128:cr=128,select='not(between(n,1,99)+between(n,500,599))' -f lavfi -i aevalsrc=sin(2500*t)*lt(mod(t\\,1)\\,0.1):s=48000:d=20 -c:v libx264 -preset ultrafast -bf 2 -g 50 -force_key_frames 2,12 -fps_mode passthrough -c:a aac -b:a 128k -output_ts_offset 62 -f mpegts @0", &[&to]);
+
+    let store = Store::open(b.0.join("data")).unwrap();
+    let e = Engine::start_with(store.clone(), Api::at("http://127.0.0.1:1"), vec![], |_| {}).unwrap();
+    let v = Videos::start_with(store, e.clone(), Tools { ffprobe: "ffprobe".into(), ..tools() }).unwrap();
+    let one = Item { vod: true, ..item("http://127.0.0.1:1/vod".into(), "Stream") };
+    v.add(std::slice::from_ref(&one), &b.wish());
+    v.add(std::slice::from_ref(&one), &Wish { quality: Quality::Mp3, ..b.wish() });
+    let w = wait(&v, 40, "end", |w| w.rows.iter().all(|r| matches!(r.j.status, Status::Done | Status::Failed)));
+    assert!(done(&w), "{:#?}", w.rows);
+    let info = w.rows[0].j.info.clone().unwrap();
+    assert!(info.contains("in sync") && info.contains("4 s without picture cut"), "{info}");
+    in_sync(&b, &b.out().join("Stream.mp4"), 800);
+    // Who only wants the sound gets all of it.
+    let long: f64 = run("ffprobe", "-show_entries format=duration -of csv=p=0 @0", &[&b.out().join("Stream.mp3")]).trim().parse().unwrap();
+    assert!((long - 20.0).abs() < 0.2, "{long}");
     end(e, v);
 }
 

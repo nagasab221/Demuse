@@ -5,7 +5,9 @@
 //! advert in front that's built differently from the rest. Players cope, but
 //! editors lay the sound end to end, so everything after a hole is out of
 //! sync. Here the holes are taken out of both at once, what's missing from
-//! only the sound becomes silence, and the clock starts at zero. The picture
+//! only the sound becomes silence, and the clock starts at zero. Where only
+//! the picture is missing, as Kick has it seconds after many a start, the
+//! sound goes too: editors lay the pictures end to end as well. The picture
 //! is copied as it is.
 
 use super::ytdlp::{self, Tools};
@@ -26,6 +28,11 @@ const BASE: i64 = 10 * SEC;
 const ADVERT: i64 = 20 * SEC;
 /// What's left over of a stream that was just ending or starting.
 const SCRAP: i64 = 2 * SEC;
+/// Until the picture runs steadily, a recording hasn't really begun. Only
+/// this long, though.
+const OPENING: i64 = 5 * SEC;
+/// What counts as a hole there. One picture that's late isn't.
+const GLITCH: i64 = SEC / 10;
 
 type Span = (i64, i64);
 
@@ -50,7 +57,24 @@ struct Section {
     a: Vec<Span>,
     /// Holes: how much goes, for everything after a time.
     cuts: Vec<(i64, i64)>,
+    /// Sound that goes, as it has no picture: from when to when it starts.
+    mute: Vec<Span>,
+    /// Pictures that don't need others, by their time.
+    keys: Vec<i64>,
+    /// Pictures before this time go.
+    skip: Option<i64>,
+    /// How long a picture is shown, if that's always the same.
+    step: Option<i64>,
     add: i64,
+}
+
+/// Holes found in a section.
+#[derive(Default, Debug, PartialEq)]
+struct Holes {
+    /// How long each pause was.
+    pauses: Vec<i64>,
+    /// How much sound without picture there was.
+    blank: i64,
 }
 
 impl Section {
@@ -63,10 +87,84 @@ impl Section {
         self.v.first().or(self.a.first()).map(|s| s.0)
     }
 
-    /// Finds the holes that picture and sound share. Returns their lengths.
-    fn mend(&mut self) -> Vec<i64> {
+    /// Whether a picture or a piece of sound that starts then stays.
+    fn keeps(&self, picture: bool, t: i64) -> bool {
+        if picture { self.skip.is_none_or(|s| t >= s) } else { !self.mute.iter().any(|m| m.0 <= t && t < m.1) }
+    }
+
+    /// Leaves out the sound between two times. A piece can be a fifth of a
+    /// second, so it goes with where most of it is; ffmpeg evens out the rest.
+    fn silence(&mut self, from: i64, to: i64) {
+        let mut inside = self.a.iter().filter(|a| (from..to).contains(&((a.0 + a.1) / 2))).map(|a| a.0);
+        if let Some(first) = inside.next() {
+            let last = inside.next_back().unwrap_or(first);
+            self.mute.push((first, last + 1));
+        }
+    }
+
+    /// Where the picture stops, and where it goes on, if that's more than
+    /// `least` later.
+    fn blanks(&self, least: i64) -> Vec<Span> {
+        let mut end = None::<i64>;
+        let mut out = vec![];
+        for s in &self.v {
+            out.extend(end.filter(|e| s.0 - e > least).map(|e| (e, s.0)));
+            end = Some(end.map_or(s.1, |e| e.max(s.1)));
+        }
+        out
+    }
+
+    /// Whether there's sound for most of a time.
+    fn heard(&self, (from, to): Span) -> bool {
+        self.a.iter().map(|a| (a.1.min(to) - a.0.max(from)).max(0)).sum::<i64>() > (to - from) / 2
+    }
+
+    /// Whether so little sound may go for the sake of the picture. If there's
+    /// hardly any picture, the sound is what the recording is about.
+    fn little(&self, n: i64) -> bool {
+        let ends = |v: &[Span]| v.first().map(|f| (f.0, v.iter().map(|s| s.1).max().unwrap_or(f.1)));
+        n <= ends(&self.v).map_or(0, |(from, to)| (to - from) / 5)
+    }
+
+    /// Finds the holes in the sorted lists, and what has to go because of
+    /// them. With `picture`, sound without one goes. With `opening`, this is
+    /// what the new file starts with.
+    fn mend(&mut self, picture: bool, opening: bool) -> Holes {
         self.v.sort_unstable();
         self.a.sort_unstable();
+        if !picture || self.v.is_empty() {
+            return Holes { pauses: self.shared(), blank: 0 };
+        }
+        let mut found = Holes::default();
+        if opening {
+            let first = self.v[0].0;
+            let steady = self.blanks(GLITCH).into_iter().filter(|b| b.1 - first <= OPENING && self.heard(*b)).map(|b| b.1).rfind(|t| self.keys.contains(t));
+            if let Some(t) = steady {
+                self.skip = Some(t);
+                self.v.retain(|x| x.0 >= t);
+                self.silence(i64::MIN, t);
+                self.a = self.a.iter().copied().filter(|x| self.keeps(false, x.0)).collect();
+                found.blank += t - first;
+            }
+        }
+        let blanks = self.blanks(HOLE);
+        let silly: i64 = blanks.iter().filter(|b| self.heard(**b)).map(|b| b.1 - b.0).sum();
+        if !self.little(silly) {
+            found.pauses = self.shared();
+            return found;
+        }
+        for b in blanks {
+            let n = b.1 - b.0;
+            if self.heard(b) { found.blank += n } else { found.pauses.push(n) }
+            self.cuts.push((b.0 + n / 2, n));
+            self.silence(b.0, b.1);
+        }
+        found
+    }
+
+    /// Takes out only the holes that picture and sound share. Returns their
+    /// lengths.
+    fn shared(&mut self) -> Vec<i64> {
         let (mut i, mut k) = (0, 0);
         let (mut end, mut shown) = (None::<i64>, None::<i64>);
         let mut holes = vec![];
@@ -103,6 +201,8 @@ struct Part {
     sections: Vec<Section>,
     /// How long it will be.
     length: i64,
+    /// How long a picture is shown, if that's always the same.
+    step: Option<i64>,
 }
 
 /// What's in a recording, and what has to be done about it.
@@ -114,13 +214,15 @@ pub struct Plan {
     pub advert: f64,
     /// Seconds of each pause taken out.
     pub pauses: Vec<f64>,
+    /// Seconds taken out where there was sound, but no picture.
+    pub blank: f64,
 }
 
 impl Plan {
     /// Seconds in the new files, and before what was missing was taken out.
     pub fn length(&self) -> (f64, f64) {
         let n = self.parts.iter().map(|p| p.length).sum::<i64>() as f64 / SEC as f64;
-        (n, n + self.advert + self.pauses.iter().sum::<f64>())
+        (n, n + self.advert + self.blank + self.pauses.iter().sum::<f64>())
     }
 
     /// What was done, for the user.
@@ -134,6 +236,9 @@ impl Plan {
             0 => {}
             1 => s.push(format!("a pause of {} cut", length(long))),
             n => s.push(format!("{n} pauses cut, {} in all", length(long))),
+        }
+        if self.blank > 0.0 {
+            s.push(format!("{} without picture cut", length(self.blank)));
         }
         if self.parts.len() > 1 {
             s.push(format!("{} files, as the stream's format changed", self.parts.len()));
@@ -168,8 +273,8 @@ fn odd<T>(why: &str) -> Result<T, Hitch> {
 }
 
 /// Reads the whole recording and works out what to do. `tell` is given how
-/// far it is, from 0 to 1.
-pub fn plan(file: &Path, cancel: &AtomicBool, tell: &dyn Fn(f64)) -> Result<Plan, Hitch> {
+/// far it is, from 0 to 1. Without `picture`, only the sound is wanted.
+pub fn plan(file: &Path, picture: bool, cancel: &AtomicBool, tell: &dyn Fn(f64)) -> Result<Plan, Hitch> {
     let mut f = File::open(file)?;
     let size = f.metadata()?.len();
     let mut head = [0; 189];
@@ -182,37 +287,57 @@ pub fn plan(file: &Path, cancel: &AtomicBool, tell: &dyn Fn(f64)) -> Result<Plan
     } else {
         return odd("an unknown kind of file");
     };
-    let (parts, advert, pauses) = arrange(sections);
+    // In MP4, one piece of sound may be there for a hole and what's around it,
+    // so it can't go alone.
+    let (parts, advert, holes) = arrange(sections, picture && kind == Kind::Ts);
     if parts.is_empty() {
         return odd("no picture or sound in it");
     }
     let secs = |n: i64| n as f64 / SEC as f64;
-    Ok(Plan { kind, parts, advert: secs(advert), pauses: pauses.into_iter().map(secs).collect() })
+    Ok(Plan { kind, parts, advert: secs(advert), pauses: holes.pauses.into_iter().map(secs).collect(), blank: secs(holes.blank) })
 }
 
-/// Puts the sections after one another, without the holes.
-fn arrange(sections: Vec<Section>) -> (Vec<Part>, i64, Vec<i64>) {
-    let mut parts: Vec<(Part, Vec<i64>)> = vec![];
+/// Puts the sections after one another, without the holes. With `picture`,
+/// those in the picture alone count too.
+fn arrange(sections: Vec<Section>, picture: bool) -> (Vec<Part>, i64, Holes) {
+    let mut parts: Vec<(Part, Holes)> = vec![];
     // Where the picture, and everything, ends so far.
     let (mut shown, mut end) = (BASE, BASE);
     for mut s in sections {
-        let holes = s.mend();
-        let Some(first) = s.first() else { continue };
         let same = parts.last().and_then(|p| p.0.sections.last()).is_some_and(|l| l.config == s.config && l.hevc == s.hevc && l.v.is_empty() == s.v.is_empty());
+        let mut holes = s.mend(picture, !same);
+        let Some(first) = s.first() else { continue };
         if !same {
             (shown, end) = (BASE, BASE);
-            parts.push((Part { sections: vec![], length: 0 }, vec![]));
+            parts.push((Part { sections: vec![], length: 0, step: s.step }, Holes::default()));
         }
-        let early = first - s.a.first().map_or(first, |a| a.0.min(first));
+        let (p, all) = parts.last_mut().expect("there is one");
+        let mut early = first - s.a.first().map_or(first, |a| a.0.min(first));
+        if picture && !s.v.is_empty() {
+            // Sound that goes on after the last picture, or is there before
+            // the first one, would keep the pictures apart.
+            if let Some(l) = p.sections.last_mut().filter(|l| end - shown > HOLE && l.little(end - shown)) {
+                let stop = l.v.iter().map(|x| x.1).max().unwrap_or(0);
+                l.silence(stop, i64::MAX);
+                holes.blank += end - shown;
+                end = shown;
+            }
+            if same && early > HOLE && s.little(early) {
+                s.silence(i64::MIN, first);
+                holes.blank += early;
+                early = 0;
+            }
+        }
         s.add = if !same || (end - shown + early).abs() < SEC / 8 { shown } else { end + early } - first;
         // In order of time, the last one may not be the one that ends last.
         let last = |v: &[Span]| v.iter().rev().take(200).map(|x| x.1).max();
         shown = last(&s.v).or(last(&s.a)).map_or(shown, |t| s.at(t));
         end = shown.max(last(&s.a).map_or(shown, |t| s.at(t)));
-        let (p, cut) = parts.last_mut().expect("there is one");
         p.length = shown - BASE;
+        p.step = p.step.filter(|n| Some(*n) == s.step);
         p.sections.push(s);
-        cut.extend(holes);
+        all.pauses.extend(holes.pauses);
+        all.blank += holes.blank;
     }
     let mut advert = 0;
     if parts.len() > 1 && parts[0].0.length <= ADVERT && parts[0].0.sections[0].layout != parts[1].0.sections[0].layout {
@@ -221,8 +346,13 @@ fn arrange(sections: Vec<Section>) -> (Vec<Part>, i64, Vec<i64>) {
     if parts.iter().any(|p| p.0.length >= SCRAP) {
         parts.retain(|p| p.0.length >= SCRAP);
     }
-    let pauses = parts.iter().flat_map(|p| p.1.clone()).collect();
-    (parts.into_iter().map(|p| p.0).collect(), advert, pauses)
+    let mut holes = Holes::default();
+    let parts = parts.into_iter().map(|(p, h)| {
+        holes.pauses.extend(h.pauses);
+        holes.blank += h.blank;
+        p
+    }).collect();
+    (parts, advert, holes)
 }
 
 /// What the new files are to be.
@@ -234,10 +364,19 @@ pub struct Make<'a> {
     pub url: &'a str,
 }
 
-/// Writes the new files into `dir`. Returns them, and by how many seconds
-/// sound or picture miss the length they should have: next to nothing.
-pub fn make(t: &Tools, file: &Path, plan: &Plan, m: &Make, dir: &Path, cancel: &AtomicBool, tell: &dyn Fn(f64)) -> Result<(Vec<PathBuf>, f64), Hitch> {
-    let (mut files, mut off) = (vec![], 0f64);
+/// How far the new files are from what they should be, in seconds: next to
+/// nothing.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Off {
+    /// By how much sound or picture miss their length.
+    pub length: f64,
+    /// How much shorter the pictures are, laid end to end as in an editor.
+    pub lack: f64,
+}
+
+/// Writes the new files into `dir`. Returns them, and how far off they are.
+pub fn make(t: &Tools, file: &Path, plan: &Plan, m: &Make, dir: &Path, cancel: &AtomicBool, tell: &dyn Fn(f64)) -> Result<(Vec<PathBuf>, Off), Hitch> {
+    let (mut files, mut off) = (vec![], Off::default());
     let all: u64 = plan.parts.iter().flat_map(|p| &p.sections).map(|s| s.to - s.from).sum::<u64>().max(1);
     let mut before = 0;
     for (n, part) in plan.parts.iter().enumerate() {
@@ -276,7 +415,8 @@ pub fn make(t: &Tools, file: &Path, plan: &Plan, m: &Make, dir: &Path, cancel: &
             Err(Hitch::Disk(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
             r => r?,
         }
-        off = off.max(differ(t, &out, part.length as f64 / SEC as f64, m.sound.is_some(), cancel));
+        let o = differ(t, &out, part, m.sound.is_some(), cancel);
+        off = Off { length: off.length.max(o.length), lack: off.lack.max(o.lack) };
         before += part.sections.iter().map(|s| s.to - s.from).sum::<u64>();
         files.push(out);
     }
@@ -314,11 +454,12 @@ fn command(t: &Tools, kind: Kind, part: &Part, m: &Make, out: &Path) -> Command 
     c
 }
 
-/// How far the picture, and the sound laid end to end, are from `length`.
-fn differ(t: &Tools, file: &Path, length: f64, only_sound: bool, cancel: &AtomicBool) -> f64 {
+/// How far picture and sound are from what `part` says.
+fn differ(t: &Tools, file: &Path, part: &Part, only_sound: bool, cancel: &AtomicBool) -> Off {
+    let length = part.length as f64 / SEC as f64;
     let mut c = Command::new(&t.ffprobe);
     c.args(["-v", "error", "-show_entries", "stream=codec_type,sample_rate,nb_frames,duration", "-of", "json"]).arg(file);
-    let Some(text) = ytdlp::ask(&mut c, cancel) else { return 0.0 };
+    let Some(text) = ytdlp::ask(&mut c, cancel) else { return Off::default() };
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
     let of = |kind: &str| v["streams"].as_array().into_iter().flatten().find(|s| s["codec_type"] == kind);
     let num = |s: &serde_json::Value, k: &str| s[k].as_str().and_then(|n| n.parse::<f64>().ok());
@@ -327,7 +468,10 @@ fn differ(t: &Tools, file: &Path, length: f64, only_sound: bool, cancel: &Atomic
         None => num(a, "duration"),
     });
     let picture = of("video").and_then(|v| num(v, "duration")).filter(|_| !only_sound);
-    [sound, picture].into_iter().flatten().map(|n| (n - length).abs()).fold(0.0, f64::max)
+    // The length alone doesn't tell: a picture that's held counts in full.
+    let laid = of("video").and_then(|v| num(v, "nb_frames")).zip(part.step).map(|(n, step)| n * step as f64 / SEC as f64);
+    let lack = picture.zip(laid).map_or(0.0, |(p, l)| (p - l).max(0.0));
+    Off { length: [sound, picture].into_iter().flatten().map(|n| (n - length).abs()).fold(0.0, f64::max), lack }
 }
 
 /// MPEG transport streams, as Kick and Twitch mostly send them.
@@ -545,7 +689,8 @@ mod ts {
             if at <= old.from {
                 return;
             }
-            let new = Section { from: at, layout: old.layout.clone(), config: old.config.clone(), hevc: old.hevc, v: old.v.split_off(v.min(old.v.len())), a: old.a.split_off(a.min(old.a.len())), ..Default::default() };
+            let mut new = Section { from: at, layout: old.layout.clone(), config: old.config.clone(), hevc: old.hevc, v: old.v.split_off(v.min(old.v.len())), a: old.a.split_off(a.min(old.a.len())), ..Default::default() };
+            new.keys = old.keys.iter().copied().filter(|k| new.v.iter().any(|v| v.0 == *k)).collect();
             old.to = at;
             self.done.push(std::mem::replace(&mut self.now, new));
             (self.last_v, self.last_a, self.mark) = (None, None, (at, 0, 0));
@@ -604,6 +749,9 @@ mod ts {
                 r.last = Some(pts);
                 if picture { r.last_v = Some(order) } else { r.last_a = Some(order) }
                 if picture { r.now.v.push((pts, pts)) } else { r.now.a.push((pts, pts)) }
+                if picture && p[3] & 0x20 != 0 && p[4] > 0 && p[5] & 0x40 != 0 {
+                    r.now.keys.push(pts);
+                }
             }
             if !picture {
                 continue;
@@ -638,6 +786,11 @@ mod ts {
                 let step = if gaps.is_empty() { SEC / 30 } else { *gaps.select_nth_unstable(mid).1 };
                 list.iter_mut().filter(|x| x.1 == x.0).for_each(|x| x.1 += step);
             }
+            // Times are rounded, some to a thousandth of a second.
+            let gaps: Vec<i64> = s.v.windows(2).map(|w| w[1].0 - w[0].0).filter(|d| *d < GLITCH).collect();
+            let long = gaps.iter().sum::<i64>() / gaps.len().max(1) as i64;
+            let even = gaps.iter().filter(|d| (**d - long).abs() <= SEC / 500).count();
+            s.step = (even > 0 && even >= gaps.len() / 20 * 19).then(|| s.v[0].1 - s.v[0].0);
         }
         Ok(r.done)
     }
@@ -684,6 +837,15 @@ mod ts {
                         if let Some(at) = t.pts {
                             let pts = near(get(&p, at), last);
                             last = Some(pts);
+                            if !s.keeps(picture, pts) {
+                                // And all that belongs to it.
+                                if picture {
+                                    flush(w, &mut frame, s.hevc, &mut count[0])?;
+                                } else {
+                                    hearing = false;
+                                }
+                                continue;
+                            }
                             let by = s.at(pts) - pts;
                             put(&mut p, at, pts + by);
                             if let Some(at) = t.dts {
@@ -1075,8 +1237,8 @@ mod tests {
     fn takes_out_pauses_and_adverts() {
         // An advert, 10 s with a hole of 8 s, and then a clock that starts over.
         let s = vec![section(1, 1, 0, &[0..350]), section(2, 2, 62 * SEC, &[0..500, 900..1000]), section(2, 2, 0, &[0..100])];
-        let (parts, advert, pauses) = arrange(s);
-        assert_eq!((parts.len(), advert, pauses), (1, 7 * SEC, vec![8 * SEC]));
+        let (parts, advert, holes) = arrange(s, true);
+        assert_eq!((parts.len(), advert, holes), (1, 7 * SEC, Holes { pauses: vec![8 * SEC], blank: 0 }));
         let p = &parts[0];
         assert_eq!(p.length, 14 * SEC);
         assert_eq!(p.sections[0].at(62 * SEC), BASE);
@@ -1091,17 +1253,75 @@ mod tests {
     fn keeps_what_only_one_of_them_lacks() {
         let mut s = section(1, 1, 0, &[0..1000]);
         s.a.drain(200..700);
-        let (parts, _, pauses) = arrange(vec![s]);
-        assert!(pauses.is_empty() && parts[0].length == 20 * SEC);
+        let (parts, _, holes) = arrange(vec![s], true);
+        assert!(holes == Holes::default() && parts[0].length == 20 * SEC);
+        // Half of it has no picture: the sound is worth more than that.
         let mut s = section(1, 1, 0, &[0..1000]);
         s.v.drain(200..700);
-        assert!(arrange(vec![s]).2.is_empty());
+        let (parts, _, holes) = arrange(vec![s], true);
+        assert!(holes == Holes::default() && parts[0].length == 20 * SEC);
+        // And if only the sound is wanted, all of it stays.
+        let mut s = section(1, 1, 0, &[0..1000]);
+        s.v.drain(200..300);
+        assert_eq!(arrange(vec![s], false).2, Holes::default());
+    }
+
+    /// Whether every picture that's kept follows the last one, and the sound
+    /// that's kept is as far from them as it was.
+    fn seamless(p: &Part) {
+        let kept = |picture: bool| -> Vec<i64> {
+            p.sections.iter().flat_map(|s| if picture { &s.v } else { &s.a }.iter().filter(move |x| s.keeps(picture, x.0)).map(|x| s.at(x.0))).collect()
+        };
+        let (v, a) = (kept(true), kept(false));
+        assert_eq!((v[0], v.len() as i64 * SEC / 50), (BASE, p.length));
+        assert!(v.windows(2).all(|w| w[1] - w[0] == SEC / 50));
+        assert!(a.windows(2).all(|w| w[1] > w[0]) && a.iter().all(|a| (a - 900 - BASE) % (SEC / 50) == 0));
+        assert!(v.len().abs_diff(a.len()) < 5, "{} {}", v.len(), a.len());
+    }
+
+    #[test]
+    fn sound_without_a_picture_goes_too() {
+        // 2 s in the middle.
+        let mut s = section(1, 1, 0, &[0..1000]);
+        s.v.drain(500..600);
+        let (parts, _, holes) = arrange(vec![s], true);
+        assert_eq!(holes, Holes { pauses: vec![], blank: 2 * SEC });
+        assert_eq!(parts[0].length, 18 * SEC);
+        seamless(&parts[0]);
+        // After the last picture and before the next first one, each 1 s.
+        let (mut s, mut t) = (section(1, 1, 0, &[0..550]), section(1, 1, 0, &[0..550]));
+        s.v.truncate(500);
+        t.v.drain(..50);
+        let (parts, _, holes) = arrange(vec![s, t], true);
+        assert_eq!((parts.len(), holes), (1, Holes { pauses: vec![], blank: 2 * SEC }));
+        assert_eq!(parts[0].length, 20 * SEC);
+        seamless(&parts[0]);
+    }
+
+    #[test]
+    fn begins_when_the_picture_does() {
+        // As Kick sends it: one picture, and the next one 2 s later.
+        let kick = || {
+            let mut s = section(1, 1, 62 * SEC, &[0..1000]);
+            s.v.drain(1..100);
+            s
+        };
+        let mut s = kick();
+        s.keys = vec![62 * SEC, 64 * SEC, 66 * SEC];
+        let (parts, _, holes) = arrange(vec![s], true);
+        assert_eq!(holes, Holes { pauses: vec![], blank: 2 * SEC });
+        assert_eq!((parts[0].length, parts[0].sections[0].at(64 * SEC)), (18 * SEC, BASE));
+        seamless(&parts[0]);
+        // Without a picture to start at, the first one stays.
+        let (parts, _, _) = arrange(vec![kick()], true);
+        assert_eq!(parts[0].length, 18 * SEC + SEC / 50);
+        seamless(&parts[0]);
     }
 
     #[test]
     fn a_new_format_gets_a_new_file() {
         let s = vec![section(1, 1, 0, &[0..5000]), section(1, 2, 200 * SEC, &[0..5000])];
-        let (parts, advert, _) = arrange(s);
+        let (parts, advert, _) = arrange(s, true);
         assert_eq!((parts.len(), advert), (2, 0));
         assert!(parts.iter().all(|p| p.length == 100 * SEC && p.sections[0].at(p.sections[0].v[0].0) == BASE));
     }
@@ -1112,9 +1332,9 @@ mod tests {
     fn real_one() {
         for f in std::env::var("DEMUSE_VOD").unwrap().split(',').map(PathBuf::from) {
             let (no, t) = (AtomicBool::new(false), std::time::Instant::now());
-            let p = plan(&f, &no, &|_| {}).unwrap();
+            let p = plan(&f, true, &no, &|_| {}).unwrap();
             for s in p.parts.iter().flat_map(|p| &p.sections) {
-                println!("{}..{} {:?} {} v {:?} a {:?} cuts {:?}", s.from, s.to, s.layout, s.v.len(), s.v.first(), s.a.first(), s.cuts);
+                println!("{}..{} {:?} {} v {:?} a {:?} cuts {:?} mute {:?} skip {:?} step {:?}", s.from, s.to, s.layout, s.v.len(), s.v.first(), s.a.first(), s.cuts, s.mute, s.skip, s.step);
             }
             let dir = PathBuf::from(format!("{}.fixed", f.display()));
             std::fs::create_dir_all(&dir).unwrap();

@@ -892,7 +892,7 @@ impl Videos {
         }
         let sound = j.quality.sound();
         let work = || -> Result<Result<Got, Trouble>, vod::Hitch> {
-            let plan = vod::plan(&file, cancel, &tell(1.0, 10.0))?;
+            let plan = vod::plan(&file, sound.is_none(), cancel, &tell(1.0, 10.0))?;
             if secs.is_some_and(|s| s > 60.0 && plan.length().1 < s * 0.8) {
                 return Ok(Err(Trouble::Incomplete));
             }
@@ -902,7 +902,12 @@ impl Videos {
             }
             let make = vod::Make { sound, title: &j.title, by: &j.by, url: &j.url };
             let (files, off) = vod::make(&self.tools, &file, &plan, &make, &j.work, cancel, &tell(10.0, 100.0))?;
-            let note = (off > 0.2).then(|| format!("Sound and picture may be {off:.1} s apart at the end"));
+            let note = if off.length > 0.2 {
+                Some(format!("Sound and picture may be {:.1} s apart at the end", off.length))
+            } else {
+                // Players hold the last picture, so nobody notices there.
+                (off.lack > 0.5).then(|| format!("Pictures are missing in the stream: in an editor, sound and picture may be {:.1} s apart at the end", off.lack))
+            };
             Ok(Ok(Got { files, info: note.is_none().then(|| plan.note(sound.is_none())).filter(|s| !s.is_empty()), note }))
         };
         match work() {
